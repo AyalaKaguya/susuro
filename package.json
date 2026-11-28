@@ -1,0 +1,23 @@
+{
+  "name": "civilis",
+  "version": "0.2.0",
+  "private": true,
+  "description": "QQ OneBot v11 connector plugins for DSH",
+  "type": "module",
+  "engines": { "node": ">=24.9.0" },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node --env-file-if-exists=.env start.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.1.0",
+    "@deepseek-ai/dsh": "0.2.2-rc.5",
+    "ws": "8.22.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "@types/ws": "8.18.1",
+    "typescript": "5.9.3"
+  }
+}

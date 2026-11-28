@@ -1,0 +1,23 @@
+- id: agent-loop
+  config:
+    agents: []
+
+- id: persistent-bash
+  disabled: true
+
+- id: persistent-pwsh
+  disabled: true
+
+- id: tool-fs
+  disabled: true
+
+- id: tool-working-directory
+  disabled: true
+
+- insert:
+    - id: civilis-qq-config
+      name: './dist/plugins/qq-config.plugin.js'
+      required: true
+    - id: civilis-onebot-v11
+      name: './dist/plugins/onebot-v11.plugin.js'
+      required: true
