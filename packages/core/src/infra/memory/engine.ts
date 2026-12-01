@@ -1,0 +1,1412 @@
+import { randomUUID } from 'node:crypto';
+import type { z } from 'zod';
+import { gatewayChatCompletion, gatewayCreateEmbeddings } from '../gateway/client.js';
+import { mergeGraphExtraction, type VectorEntityCandidate } from './graph-merger.js';
+import {
+  runMockEpisodesStage,
+  runMockGraphStage,
+  runMockSocialStage,
+} from './mock-provider.js';
+import {
+  MEMORY_PROMPT_VERSION,
+  buildEpisodesPrompt,
+  buildGraphPrompt,
+  buildSocialPrompt,
+} from './prompts.js';
+import { sliceMessagesIntoBatches } from './slicer.js';
+import { applySocialDiffs } from './social-reducer.js';
+import type { MemoryConsolidationStore } from './store.js';
+import {
+  EpisodesStageOutputSchema,
+  GraphStageOutputSchema,
+  SocialStageOutputSchema,
+  extractJsonText,
+  validateEvidenceIds,
+  type EpisodesStageOutput,
+  type GraphStageOutput,
+  type MemoryBatchSummary,
+  type MemoryDiscardedRecord,
+  type MemoryEntityRecord,
+  type MemoryEntityType,
+  type MemoryEpisodeRecord,
+  type MemoryParseStatus,
+  type MemoryProfileSnapshotRecord,
+  type MemoryRawMessage,
+  type MemoryRecallTestInput,
+  type MemoryRecallTestResult,
+  type MemoryRelationRecord,
+  type MemoryRunDetailResponse,
+  type MemoryRunMode,
+  type MemorySlangEntryRecord,
+  type MemoryStageName,
+  type MemoryTraceRetryEntry,
+  type MemoryVectorEntityHit,
+  type MemoryVectorEpisodeHit,
+  type MemoryVectorSearchResponse,
+  type MemoryWindowStrategy,
+  type SocialStageOutput,
+} from './types.js';
+import { localDeterministicEmbed } from './vector-index.js';
+
+export interface MemoryChatCompletionAdapter {
+  complete(input: {
+    readonly stage: MemoryStageName;
+    readonly batchId: string;
+    readonly model: string;
+    readonly systemPrompt: string;
+    readonly userPrompt: string;
+  }): Promise<{
+    readonly content: string;
+    readonly durationMs: number;
+    readonly promptTokens?: number;
+    readonly completionTokens?: number;
+    readonly totalTokens?: number;
+  }>;
+}
+
+export interface MemoryEmbeddingAdapter {
+  embed(inputs: readonly string[]): Promise<readonly Float32Array[]>;
+}
+
+export interface MemoryLlmEndpointConfig {
+  readonly baseUrl: string;
+  readonly apiKey?: string;
+  readonly model: string;
+}
+
+export interface MemoryEmbeddingEndpointConfig {
+  readonly baseUrl: string;
+  readonly apiKey?: string;
+  readonly model: string;
+}
+
+export interface MemoryBatchExecutionResult {
+  readonly run: MemoryRunDetailResponse;
+  readonly batch: MemoryBatchSummary;
+}
+
+export interface RunBatchExecutionOptions {
+  readonly llmEndpoint?: MemoryLlmEndpointConfig;
+  readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
+  readonly chatAdapter?: MemoryChatCompletionAdapter;
+  readonly embeddingAdapter?: MemoryEmbeddingAdapter;
+  readonly keepRunStatusRunning?: boolean;
+  readonly replyContextById?: Readonly<Record<string, MemoryRawMessage>>;
+}
+
+export interface MemoryPromptRecallInput {
+  readonly query: string;
+  readonly senderName?: string;
+  readonly recentSpeakers?: readonly string[];
+  readonly topK?: number;
+  readonly minScore?: number;
+  readonly maxChars?: number;
+}
+
+export interface MemoryPromptRecallResult {
+  readonly formattedSection: string;
+  readonly hitCount: number;
+  readonly degraded: boolean;
+  readonly mode: 'semantic' | 'lexical-fallback' | 'empty';
+  readonly durationMs: number;
+}
+
+const MAX_JSON_RETRIES = 2;
+
+export function createGatewayChatAdapter(endpoint: MemoryLlmEndpointConfig): MemoryChatCompletionAdapter {
+  return {
+    async complete(input) {
+      const res = await gatewayChatCompletion({
+        baseUrl: endpoint.baseUrl,
+        apiKey: endpoint.apiKey,
+        model: input.model || endpoint.model,
+        systemPrompt: input.systemPrompt,
+        userPrompt: input.userPrompt,
+        jsonMode: true,
+        temperature: 0.2,
+      });
+      return {
+        content: res.content,
+        durationMs: res.durationMs,
+        promptTokens: res.usage?.promptTokens,
+        completionTokens: res.usage?.completionTokens,
+        totalTokens: res.usage?.totalTokens,
+      };
+    },
+  };
+}
+
+export function createGatewayEmbeddingAdapter(
+  endpoint?: MemoryEmbeddingEndpointConfig,
+  timeoutMs?: number,
+): MemoryEmbeddingAdapter {
+  if (!endpoint) {
+    return {
+      async embed(inputs) {
+        return inputs.map(text => localDeterministicEmbed(text));
+      },
+    };
+  }
+  return {
+    async embed(inputs) {
+      if (inputs.length === 0) return [];
+      const res = await gatewayCreateEmbeddings({
+        baseUrl: endpoint.baseUrl,
+        apiKey: endpoint.apiKey,
+        model: endpoint.model,
+        inputs,
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      });
+      return res.vectors.map(v => Float32Array.from(v));
+    },
+  };
+}
+
+function extractLexicalTerms(text: string): string[] {
+  const cleaned = text.trim().toLowerCase();
+  if (!cleaned) return [];
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const push = (term: string) => {
+    if (!term || seen.has(term) || terms.length >= 32) return;
+    seen.add(term);
+    terms.push(term);
+  };
+
+  for (const m of cleaned.matchAll(/[\p{Script=Latin}\d][\p{Script=Latin}\d_.-]{1,}/gu)) {
+    push(m[0]);
+  }
+  for (const m of cleaned.matchAll(/[\p{Script=Han}]{2,}/gu)) {
+    const run = m[0];
+    if (run.length <= 4) push(run);
+    for (let i = 0; i + 1 < run.length; i += 1) {
+      push(run.slice(i, i + 2));
+    }
+  }
+  return terms;
+}
+
+function scoreTextLexically(haystack: string, terms: readonly string[]): number {
+  if (terms.length === 0) return 0;
+  const lower = haystack.toLowerCase();
+  let score = 0;
+  for (const term of terms) {
+    if (lower.includes(term)) {
+      score += term.length >= 3 ? 2 : 1;
+    }
+  }
+  return score;
+}
+
+function appendBudgetedBlock(
+  blocks: string[],
+  heading: string,
+  lines: readonly string[],
+  remaining: { value: number },
+): void {
+  if (lines.length === 0 || remaining.value <= heading.length + 4) return;
+  const accepted: string[] = [heading];
+  let used = heading.length + 1;
+  for (const line of lines) {
+    const cost = line.length + 1;
+    if (used + cost > remaining.value) break;
+    accepted.push(line);
+    used += cost;
+  }
+  if (accepted.length > 1) {
+    const block = accepted.join('\n');
+    blocks.push(block);
+    remaining.value -= block.length + 2;
+  }
+}
+
+function normalizeAndVerifyEpisodes(raw: EpisodesStageOutput, validIds: ReadonlySet<string>): EpisodesStageOutput {
+  const episodes: EpisodesStageOutput['episodes'] = [];
+  for (const ep of raw.episodes) {
+    const validEv = validateEvidenceIds(ep.evidence_ids, validIds);
+    if (validEv.length === 0) {
+      throw new Error(`Episode "${ep.title}" contains zero valid evidence_ids from current batch`);
+    }
+    episodes.push({ ...ep, evidence_ids: validEv });
+  }
+
+  const discarded: EpisodesStageOutput['discarded'] = [];
+  for (const d of raw.discarded) {
+    if (!validIds.has(d.msg_id.trim())) {
+      throw new Error(`Discarded item references unknown msg_id "${d.msg_id}"`);
+    }
+    const validEv = validateEvidenceIds(d.evidence_ids, validIds, d.msg_id.trim());
+    if (validEv.length === 0) {
+      throw new Error(`Discarded item "${d.msg_id}" has no valid evidence_ids`);
+    }
+    discarded.push({ ...d, msg_id: d.msg_id.trim(), evidence_ids: validEv });
+  }
+
+  if (episodes.length === 0 && discarded.length === 0) {
+    throw new Error('Episodes stage returned neither episodes nor discarded items');
+  }
+  return { episodes, discarded };
+}
+
+function normalizeAndVerifyGraph(raw: GraphStageOutput, validIds: ReadonlySet<string>): GraphStageOutput {
+  const entities = raw.entities.map(ent => {
+    const validEv = validateEvidenceIds(ent.evidence_ids, validIds);
+    if (validEv.length === 0) {
+      throw new Error(`Entity "${ent.canonical_name}" contains zero valid evidence_ids from current batch`);
+    }
+    return { ...ent, evidence_ids: validEv };
+  });
+
+  const relations = raw.relations.map(rel => {
+    const validEv = validateEvidenceIds(rel.evidence_ids, validIds);
+    if (validEv.length === 0) {
+      throw new Error(`Relation "${rel.source} -> ${rel.target}" contains zero valid evidence_ids from current batch`);
+    }
+    return { ...rel, evidence_ids: validEv };
+  });
+
+  return { entities, relations };
+}
+
+function normalizeAndVerifySocial(raw: SocialStageOutput, validIds: ReadonlySet<string>): SocialStageOutput {
+  const profile_diffs = raw.profile_diffs.map(diff => {
+    const validEv = validateEvidenceIds(diff.evidence_ids, validIds);
+    if (validEv.length === 0) {
+      throw new Error(`Profile diff "${diff.person_name}.${diff.field}" contains zero valid evidence_ids`);
+    }
+    return { ...diff, evidence_ids: validEv };
+  });
+
+  const slang_diffs = raw.slang_diffs.map(diff => {
+    const validEv = validateEvidenceIds(diff.evidence_ids, validIds);
+    if (validEv.length === 0) {
+      throw new Error(`Slang diff "${diff.term}" contains zero valid evidence_ids`);
+    }
+    return { ...diff, evidence_ids: validEv };
+  });
+
+  return { profile_diffs, slang_diffs };
+}
+
+export class MemoryConsolidationEngine {
+  constructor(readonly store: MemoryConsolidationStore) {}
+
+  createRun(input: {
+    readonly datasetId: string;
+    readonly mode: MemoryRunMode;
+    readonly providerId?: string | null;
+    readonly model: string;
+    readonly embeddingModel?: string | null;
+    readonly windowStrategy: MemoryWindowStrategy;
+    readonly windowSize: number;
+    readonly silenceGapMs?: number;
+  }): MemoryRunDetailResponse {
+    const dataset = this.store.getDataset(input.datasetId);
+    if (!dataset) {
+      throw new Error(`Dataset "${input.datasetId}" not found`);
+    }
+    const messages = this.store.getDatasetMessages(input.datasetId);
+    const silenceGapMs = input.silenceGapMs ?? 20 * 60_000;
+    const batches = sliceMessagesIntoBatches(messages, {
+      strategy: input.windowStrategy,
+      windowSize: input.windowSize,
+      silenceGapMs,
+    });
+    return this.store.createRunWithBatches({
+      datasetId: input.datasetId,
+      mode: input.mode,
+      providerId: input.providerId,
+      model: input.model,
+      embeddingModel: input.embeddingModel,
+      promptVersion: MEMORY_PROMPT_VERSION,
+      windowStrategy: input.windowStrategy,
+      windowSize: input.windowSize,
+      silenceGapMs,
+      batches,
+    });
+  }
+
+  private async runJsonStageWithRetries<T>(input: {
+    readonly runId: string;
+    readonly batchId: string;
+    readonly stage: MemoryStageName;
+    readonly mode: MemoryRunMode;
+    readonly model: string;
+    readonly systemPrompt: string;
+    readonly userPrompt: string;
+    readonly schema: z.ZodType<T>;
+    readonly verify: (parsed: T) => T;
+    readonly chatAdapter: MemoryChatCompletionAdapter;
+  }): Promise<T> {
+    const retries: MemoryTraceRetryEntry[] = [];
+    let currentUserPrompt = input.userPrompt;
+    let totalDurationMs = 0;
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalTokens = 0;
+    let hasUsage = false;
+    let lastRawResponse = '';
+
+    for (let attempt = 1; attempt <= 1 + MAX_JSON_RETRIES; attempt += 1) {
+      try {
+        const res = await input.chatAdapter.complete({
+          stage: input.stage,
+          batchId: input.batchId,
+          model: input.model,
+          systemPrompt: input.systemPrompt,
+          userPrompt: currentUserPrompt,
+        });
+        totalDurationMs += res.durationMs;
+        if (typeof res.promptTokens === 'number') {
+          promptTokens += res.promptTokens;
+          hasUsage = true;
+        }
+        if (typeof res.completionTokens === 'number') {
+          completionTokens += res.completionTokens;
+          hasUsage = true;
+        }
+        if (typeof res.totalTokens === 'number') {
+          totalTokens += res.totalTokens;
+          hasUsage = true;
+        }
+
+        lastRawResponse = res.content;
+        const jsonText = extractJsonText(res.content);
+        const parsedJson = JSON.parse(jsonText) as unknown;
+        const validated = input.schema.parse(parsedJson);
+        const verified = input.verify(validated);
+
+        const parseStatus: MemoryParseStatus = attempt === 1 ? 'ok' : 'repaired';
+        this.store.saveTrace({
+          runId: input.runId,
+          batchId: input.batchId,
+          stage: input.stage,
+          providerMode: input.mode,
+          model: input.model,
+          promptVersion: MEMORY_PROMPT_VERSION,
+          systemPrompt: input.systemPrompt,
+          userPrompt: input.userPrompt,
+          rawResponse: lastRawResponse,
+          parseStatus,
+          retryCount: retries.length,
+          retries,
+          durationMs: totalDurationMs,
+          promptTokens: hasUsage ? promptTokens : null,
+          completionTokens: hasUsage ? completionTokens : null,
+          totalTokens: hasUsage ? (totalTokens || promptTokens + completionTokens) : null,
+          errorMessage: null,
+        });
+
+        return verified;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        retries.push({
+          attempt,
+          error: message,
+          rawResponse: lastRawResponse,
+        });
+
+        if (attempt > MAX_JSON_RETRIES) {
+          this.store.saveTrace({
+            runId: input.runId,
+            batchId: input.batchId,
+            stage: input.stage,
+            providerMode: input.mode,
+            model: input.model,
+            promptVersion: MEMORY_PROMPT_VERSION,
+            systemPrompt: input.systemPrompt,
+            userPrompt: input.userPrompt,
+            rawResponse: lastRawResponse,
+            parseStatus: 'failed',
+            retryCount: retries.length - 1,
+            retries,
+            durationMs: totalDurationMs,
+            promptTokens: hasUsage ? promptTokens : null,
+            completionTokens: hasUsage ? completionTokens : null,
+            totalTokens: hasUsage ? (totalTokens || promptTokens + completionTokens) : null,
+            errorMessage: message,
+          });
+          throw error;
+        }
+
+        currentUserPrompt = [
+          input.userPrompt,
+          `你上一次的输出未通过 JSON/Schema 校验，具体错误：${message}`,
+          '请严格修复错误并返回纯 JSON，所有 evidence_ids 必须准确来自本批次真实 msg_id。',
+        ].join('\n\n');
+      }
+    }
+
+    throw new Error(`Stage ${input.stage} exhausted retries`);
+  }
+
+  async runSingleBatch(
+    runId: string,
+    targetBatchId?: string,
+    options: RunBatchExecutionOptions = {},
+  ): Promise<MemoryBatchExecutionResult> {
+    const detail = this.store.getRunDetail(runId);
+    if (!detail) {
+      throw new Error(`Run "${runId}" not found`);
+    }
+    const batch = targetBatchId
+      ? this.store.getBatch(runId, targetBatchId)
+      : this.store.getNextPendingBatch(runId);
+
+    if (!batch) {
+      throw new Error(targetBatchId ? `Batch "${targetBatchId}" not found` : 'No pending batches remaining');
+    }
+
+    const batchMessages = this.store.getBatchMessages(runId, batch.batchId);
+    if (batchMessages.length === 0) {
+      throw new Error(`Batch "${batch.batchId}" has 0 messages`);
+    }
+
+    const replyIds = [...new Set(
+      batchMessages
+        .map(m => m.reply_to)
+        .filter((id): id is string => Boolean(id)),
+    )];
+    const localReplies = this.store.getMessagesByIds(detail.run.datasetId, replyIds);
+    const replyContextById: Record<string, MemoryRawMessage> = {
+      ...localReplies,
+      ...(options.replyContextById ?? {}),
+    };
+
+    const mode = detail.run.mode;
+    const validMsgIds = new Set(batchMessages.map(m => m.msg_id));
+    const embeddingAdapter = options.embeddingAdapter
+      ?? createGatewayEmbeddingAdapter(mode === 'mock' ? undefined : options.embeddingEndpoint);
+
+    let chatAdapter = options.chatAdapter;
+    if (!chatAdapter && mode !== 'mock') {
+      if (!options.llmEndpoint) {
+        throw new Error(`Run mode "${mode}" requires an LLM endpoint configuration`);
+      }
+      chatAdapter = createGatewayChatAdapter(options.llmEndpoint);
+    }
+
+    this.store.updateRunStatus(runId, 'running', null);
+    this.store.updateBatchStatus(runId, batch.batchId, 'running', null);
+    this.store.clearBatchArtifacts(runId, batch.batchId);
+
+    try {
+      // Stage 1: Episodes & Discarded
+      const epPrompt = buildEpisodesPrompt(batch.batchId, batchMessages, replyContextById);
+      let episodesStage: EpisodesStageOutput;
+      if (chatAdapter) {
+        episodesStage = await this.runJsonStageWithRetries({
+          runId,
+          batchId: batch.batchId,
+          stage: 'episodes',
+          mode,
+          model: detail.run.model,
+          systemPrompt: epPrompt.systemPrompt,
+          userPrompt: epPrompt.userPrompt,
+          schema: EpisodesStageOutputSchema,
+          verify: parsed => normalizeAndVerifyEpisodes(parsed, validMsgIds),
+          chatAdapter,
+        });
+      } else {
+        const mockEp = runMockEpisodesStage(batch.batchId, batchMessages);
+        episodesStage = normalizeAndVerifyEpisodes(mockEp.output, validMsgIds);
+        this.store.saveTrace({
+          runId,
+          batchId: batch.batchId,
+          stage: 'episodes',
+          providerMode: 'mock',
+          model: detail.run.model,
+          promptVersion: MEMORY_PROMPT_VERSION,
+          systemPrompt: epPrompt.systemPrompt,
+          userPrompt: epPrompt.userPrompt,
+          rawResponse: mockEp.rawResponse,
+          parseStatus: 'ok',
+          retryCount: 0,
+          retries: [],
+          durationMs: mockEp.durationMs,
+          promptTokens: mockEp.promptTokens,
+          completionTokens: mockEp.completionTokens,
+          totalTokens: mockEp.totalTokens,
+          errorMessage: null,
+        });
+      }
+
+      const episodeInputs: Array<Omit<MemoryEpisodeRecord, 'createdAt'>> = episodesStage.episodes.map(ep => {
+        const evMsgs = batchMessages.filter(m => ep.evidence_ids.includes(m.msg_id));
+        const fallbackStart = evMsgs[0]?.timestamp ?? batch.startTs;
+        const fallbackEnd = evMsgs[evMsgs.length - 1]?.timestamp ?? batch.endTs;
+        return {
+          id: `ep-${randomUUID().slice(0, 8)}`,
+          runId,
+          batchId: batch.batchId,
+          title: ep.title,
+          summary: ep.summary,
+          participants: ep.participants.length > 0
+            ? ep.participants
+            : [...new Set(evMsgs.map(m => m.sender_name))],
+          startTs: ep.start_ts ?? fallbackStart,
+          endTs: ep.end_ts ?? fallbackEnd,
+          importance: ep.importance,
+          evidenceIds: ep.evidence_ids,
+          reason: ep.reason,
+        };
+      });
+
+      const discardedInputs: Array<Omit<MemoryDiscardedRecord, 'createdAt'>> = episodesStage.discarded.map(d => ({
+        id: `dis-${randomUUID().slice(0, 8)}`,
+        runId,
+        batchId: batch.batchId,
+        msgId: d.msg_id,
+        category: d.category,
+        evidenceIds: d.evidence_ids && d.evidence_ids.length > 0 ? d.evidence_ids : [d.msg_id],
+        reason: d.reason,
+      }));
+
+      const savedEpStage = this.store.saveEpisodesStage(runId, batch.batchId, episodeInputs, discardedInputs);
+
+      // Upsert episode vectors into embedded sqlite-vec store
+      if (savedEpStage.episodes.length > 0) {
+        const texts = savedEpStage.episodes.map(e => `${e.title}\n${e.summary}`);
+        const epVecs = await embeddingAdapter.embed(texts);
+        savedEpStage.episodes.forEach((ep, idx) => {
+          const vec = epVecs[idx];
+          if (vec) {
+            this.store.vectorIndex.upsert(runId, 'episode', ep.id, vec, `${ep.title}: ${ep.summary}`);
+          }
+        });
+      }
+
+      // Prepare Stage 2 (Graph) and Stage 3 (Social) inputs from current snapshots & vector recall
+      const existingGraph = this.store.queryGraph(runId);
+      const socialSnapshot = this.store.querySocial(runId);
+
+      // Vector recall for candidate existing entities based on current batch summary + participants
+      const recallQuery = [
+        ...savedEpStage.episodes.map(e => e.title),
+        ...[...new Set(batchMessages.map(m => m.sender_name))],
+      ].join(' ');
+      const [recallVec] = recallQuery ? await embeddingAdapter.embed([recallQuery]) : [];
+      const recalledHits = recallVec
+        ? this.store.vectorIndex.searchTopK(runId, 'entity', recallVec, 12, 0.25)
+        : [];
+      const candidateEntityIds = [...new Set([
+        ...recalledHits.map(h => h.itemId),
+        ...existingGraph.entities.slice(0, 12).map(e => e.entityId),
+      ])];
+      const candidateEntities = this.store.getEntitiesByIds(runId, candidateEntityIds);
+
+      const graphPrompt = buildGraphPrompt({
+        batchId: batch.batchId,
+        messages: batchMessages,
+        episodesStage,
+        candidateEntities,
+        replyContextById,
+      });
+      const socialPrompt = buildSocialPrompt({
+        batchId: batch.batchId,
+        messages: batchMessages,
+        episodesStage,
+        currentProfiles: socialSnapshot.profileSnapshots,
+        currentSlang: socialSnapshot.slangEntries,
+        replyContextById,
+      });
+
+      const [graphStage, socialStage] = await Promise.all([
+        (async (): Promise<GraphStageOutput> => {
+          if (chatAdapter) {
+            return this.runJsonStageWithRetries({
+              runId,
+              batchId: batch.batchId,
+              stage: 'graph',
+              mode,
+              model: detail.run.model,
+              systemPrompt: graphPrompt.systemPrompt,
+              userPrompt: graphPrompt.userPrompt,
+              schema: GraphStageOutputSchema,
+              verify: parsed => normalizeAndVerifyGraph(parsed, validMsgIds),
+              chatAdapter,
+            });
+          }
+          const mockGraph = runMockGraphStage(batch.batchId, batchMessages, episodesStage);
+          const verified = normalizeAndVerifyGraph(mockGraph.output, validMsgIds);
+          this.store.saveTrace({
+            runId,
+            batchId: batch.batchId,
+            stage: 'graph',
+            providerMode: 'mock',
+            model: detail.run.model,
+            promptVersion: MEMORY_PROMPT_VERSION,
+            systemPrompt: graphPrompt.systemPrompt,
+            userPrompt: graphPrompt.userPrompt,
+            rawResponse: mockGraph.rawResponse,
+            parseStatus: 'ok',
+            retryCount: 0,
+            retries: [],
+            durationMs: mockGraph.durationMs,
+            promptTokens: mockGraph.promptTokens,
+            completionTokens: mockGraph.completionTokens,
+            totalTokens: mockGraph.totalTokens,
+            errorMessage: null,
+          });
+          return verified;
+        })(),
+        (async (): Promise<SocialStageOutput> => {
+          if (chatAdapter) {
+            return this.runJsonStageWithRetries({
+              runId,
+              batchId: batch.batchId,
+              stage: 'social',
+              mode,
+              model: detail.run.model,
+              systemPrompt: socialPrompt.systemPrompt,
+              userPrompt: socialPrompt.userPrompt,
+              schema: SocialStageOutputSchema,
+              verify: parsed => normalizeAndVerifySocial(parsed, validMsgIds),
+              chatAdapter,
+            });
+          }
+          const mockSocial = runMockSocialStage(
+            batch.batchId,
+            batchMessages,
+            socialSnapshot.profileSnapshots,
+            socialSnapshot.slangEntries,
+          );
+          const verified = normalizeAndVerifySocial(mockSocial.output, validMsgIds);
+          this.store.saveTrace({
+            runId,
+            batchId: batch.batchId,
+            stage: 'social',
+            providerMode: 'mock',
+            model: detail.run.model,
+            promptVersion: MEMORY_PROMPT_VERSION,
+            systemPrompt: socialPrompt.systemPrompt,
+            userPrompt: socialPrompt.userPrompt,
+            rawResponse: mockSocial.rawResponse,
+            parseStatus: 'ok',
+            retryCount: 0,
+            retries: [],
+            durationMs: mockSocial.durationMs,
+            promptTokens: mockSocial.promptTokens,
+            completionTokens: mockSocial.completionTokens,
+            totalTokens: mockSocial.totalTokens,
+            errorMessage: null,
+          });
+          return verified;
+        })(),
+      ]);
+
+      // Vector similarity lookup per newly extracted entity name for cross-batch dedup
+      const vectorCandidatesByName = new Map<string, VectorEntityCandidate[]>();
+      if (graphStage.entities.length > 0 && existingGraph.entities.length > 0) {
+        const queryTexts = graphStage.entities.map(e => `${e.canonical_name} ${e.aliases.join(' ')} ${e.description}`);
+        const vecs = await embeddingAdapter.embed(queryTexts);
+        graphStage.entities.forEach((ent, idx) => {
+          const qv = vecs[idx];
+          if (!qv) return;
+          const hits = this.store.vectorIndex.searchTopK(runId, 'entity', qv, 3, 0.72);
+          if (hits.length > 0) {
+            vectorCandidatesByName.set(
+              ent.canonical_name,
+              hits.map(h => ({ entityId: h.itemId, score: h.score })),
+            );
+          }
+        });
+      }
+
+      const mergedGraph = mergeGraphExtraction({
+        runId,
+        batchId: batch.batchId,
+        existingEntities: existingGraph.entities,
+        existingRelations: existingGraph.relations,
+        extracted: graphStage,
+        vectorCandidatesByName,
+      });
+      this.store.saveGraphStage(runId, mergedGraph.entities, mergedGraph.relations);
+
+      // Update entity vectors for touched entities
+      const touchedEntities = mergedGraph.entities.filter(e => mergedGraph.touchedEntityIds.includes(e.entityId));
+      if (touchedEntities.length > 0) {
+        const entTexts = touchedEntities.map(e => `${e.canonicalName} ${e.aliases.join(' ')} ${e.description}`);
+        const entVecs = await embeddingAdapter.embed(entTexts);
+        touchedEntities.forEach((ent, idx) => {
+          const vec = entVecs[idx];
+          if (vec) {
+            this.store.vectorIndex.upsert(
+              runId,
+              'entity',
+              ent.entityId,
+              vec,
+              `${ent.canonicalName} [${ent.entityType}] ${ent.aliases.join('/')}`,
+            );
+          }
+        });
+      }
+
+      const mergedSocial = applySocialDiffs({
+        runId,
+        batchId: batch.batchId,
+        currentProfiles: socialSnapshot.profileSnapshots,
+        currentSlang: socialSnapshot.slangEntries,
+        extracted: socialStage,
+      });
+      this.store.saveSocialStage(
+        runId,
+        batch.batchId,
+        mergedSocial.profileDiffs,
+        mergedSocial.profileSnapshots,
+        mergedSocial.slangDiffs,
+        mergedSocial.slangEntries,
+      );
+
+      this.store.updateBatchStatus(runId, batch.batchId, 'completed', null);
+      const nextPending = this.store.getNextPendingBatch(runId);
+      const nextRunStatus = nextPending
+        ? (options.keepRunStatusRunning ? 'running' : 'created')
+        : 'completed';
+      this.store.updateRunStatus(runId, nextRunStatus, null);
+
+      const updatedDetail = this.store.getRunDetail(runId)!;
+      const updatedBatch = updatedDetail.batches.find(b => b.batchId === batch.batchId)!;
+      return { run: updatedDetail, batch: updatedBatch };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.store.updateBatchStatus(runId, batch.batchId, 'failed', message);
+      this.store.updateRunStatus(runId, 'failed', message);
+      throw error;
+    }
+  }
+
+  async searchMemory(
+    runId: string,
+    query: string,
+    options?: {
+      readonly topK?: number;
+      readonly minScore?: number;
+      readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
+      readonly embeddingAdapter?: MemoryEmbeddingAdapter;
+    },
+  ): Promise<MemoryVectorSearchResponse> {
+    const cleanQuery = query.trim();
+    const detail = this.store.getRunDetail(runId);
+    if (!detail) {
+      throw new Error(`Run "${runId}" not found`);
+    }
+    if (!cleanQuery) {
+      return {
+        runId,
+        query: cleanQuery,
+        vectorBackend: this.store.vectorIndex.backend,
+        episodes: [],
+        entities: [],
+      };
+    }
+
+    const adapter = options?.embeddingAdapter
+      ?? createGatewayEmbeddingAdapter(detail.run.mode === 'mock' ? undefined : options?.embeddingEndpoint);
+    const [qVec] = await adapter.embed([cleanQuery]);
+    if (!qVec) {
+      return {
+        runId,
+        query: cleanQuery,
+        vectorBackend: this.store.vectorIndex.backend,
+        episodes: [],
+        entities: [],
+      };
+    }
+
+    const topK = options?.topK ?? 6;
+    const minScore = options?.minScore ?? 0.2;
+    const epHits = this.store.vectorIndex.searchTopK(runId, 'episode', qVec, topK, minScore);
+    const entHits = this.store.vectorIndex.searchTopK(runId, 'entity', qVec, topK, minScore);
+
+    const epMap = new Map(
+      this.store.getEpisodesByIds(runId, epHits.map(h => h.itemId)).map(e => [e.id, e]),
+    );
+    const allEntities = this.store.queryGraph(runId).entities;
+    const entById = new Map(allEntities.map(e => [e.entityId, e]));
+
+    const episodes = epHits
+      .map(hit => {
+        const episode = epMap.get(hit.itemId);
+        if (!episode) return null;
+        const evSet = new Set(episode.evidenceIds);
+        const linkedEntities = allEntities.filter(ent => ent.evidenceIds.some(id => evSet.has(id)));
+        return {
+          score: Number(hit.score.toFixed(4)),
+          episode,
+          linkedEntities: linkedEntities.slice(0, 6),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const entities = entHits
+      .map(hit => {
+        const entity = entById.get(hit.itemId);
+        return entity ? { score: Number(hit.score.toFixed(4)), entity } : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    return {
+      runId,
+      query: cleanQuery,
+      vectorBackend: this.store.vectorIndex.backend,
+      episodes,
+      entities,
+    };
+  }
+
+  getEpisodesWithCoverage(runId: string, batchId?: string): {
+    readonly totalBatchMessages: number;
+    readonly coveredMessageIds: string[];
+    readonly episodes: MemoryEpisodeRecord[];
+    readonly discarded: MemoryDiscardedRecord[];
+    readonly evidenceMessages: Record<string, MemoryRawMessage>;
+  } {
+    const detail = this.store.getRunDetail(runId);
+    if (!detail) throw new Error(`Run "${runId}" not found`);
+    const result = this.store.queryEpisodesAndDiscarded(runId, batchId);
+
+    const totalBatchMessages = batchId
+      ? (detail.batches.find(b => b.batchId === batchId)?.msgCount ?? 0)
+      : detail.batches.reduce((acc, b) => acc + (b.status === 'completed' ? b.msgCount : 0), 0);
+
+    const covered = new Set<string>();
+    for (const ep of result.episodes) {
+      for (const id of ep.evidenceIds) covered.add(id);
+    }
+    for (const dis of result.discarded) {
+      covered.add(dis.msgId);
+    }
+
+    const evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...covered]);
+    return {
+      totalBatchMessages,
+      coveredMessageIds: [...covered],
+      episodes: result.episodes,
+      discarded: result.discarded,
+      evidenceMessages,
+    };
+  }
+
+  async recallTest(
+    runId: string,
+    input: MemoryRecallTestInput,
+    options?: {
+      readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
+      readonly embeddingAdapter?: MemoryEmbeddingAdapter;
+    },
+  ): Promise<MemoryRecallTestResult> {
+    const started = Date.now();
+    const cleanQuery = input.query.trim();
+    const detail = this.store.getRunDetail(runId);
+    if (!detail) {
+      throw new Error(`Run "${runId}" not found`);
+    }
+    const scopeId = runId.startsWith('scope:') ? runId.slice('scope:'.length) : runId;
+    const useGatewayEmbedding = detail.run.mode !== 'mock' && Boolean(options?.embeddingEndpoint);
+    const embeddingMode: 'gateway' | 'local-fallback' = useGatewayEmbedding ? 'gateway' : 'local-fallback';
+
+    if (!cleanQuery) {
+      return {
+        scopeId,
+        query: cleanQuery,
+        durationMs: Math.max(0, Date.now() - started),
+        vectorBackend: this.store.vectorIndex.backend,
+        embeddingMode,
+        episodes: [],
+        entities: [],
+        relations: [],
+        neighborEntities: [],
+        profiles: [],
+        slang: [],
+        evidenceMessages: {},
+        promptContextPreview: '（请输入查询语句以执行多路记忆召回测试）',
+        estimatedTokens: 0,
+      };
+    }
+
+    const includeEpisodes = input.includeEpisodes ?? true;
+    const includeGraph = input.includeGraph ?? true;
+    const includeProfiles = input.includeProfiles ?? true;
+    const includeSlang = input.includeSlang ?? true;
+    const topK = Math.max(1, Math.min(20, Math.floor(input.topK ?? 6)));
+    const minScore = Math.max(0, Math.min(0.95, input.minScore ?? 0.15));
+
+    const adapter = options?.embeddingAdapter
+      ?? createGatewayEmbeddingAdapter(useGatewayEmbedding ? options?.embeddingEndpoint : undefined);
+    const [qVec] = await adapter.embed([cleanQuery]);
+
+    const { entities: allEntities, relations: allRelations } = this.store.queryGraph(runId);
+    const entById = new Map(allEntities.map(e => [e.entityId, e]));
+
+    // 1. Episode vector retrieval
+    let episodeHits: MemoryVectorEpisodeHit[] = [];
+    if (includeEpisodes && qVec) {
+      const vecEp = this.store.vectorIndex.searchTopK(runId, 'episode', qVec, topK, minScore);
+      const epMap = new Map(
+        this.store.getEpisodesByIds(runId, vecEp.map(h => h.itemId)).map(e => [e.id, e]),
+      );
+      episodeHits = vecEp
+        .map((hit): MemoryVectorEpisodeHit | null => {
+          const episode = epMap.get(hit.itemId);
+          if (!episode) return null;
+          const evSet = new Set(episode.evidenceIds);
+          const linkedEntities = allEntities.filter(ent => ent.evidenceIds.some(id => evSet.has(id))).slice(0, 6);
+          return {
+            score: Number(hit.score.toFixed(4)),
+            episode,
+            linkedEntities,
+          };
+        })
+        .filter((x): x is MemoryVectorEpisodeHit => x !== null);
+    }
+
+    // 2. Entity vector retrieval + keyword/alias exact boost + 1-hop graph expansion
+    let entityHits: MemoryVectorEntityHit[] = [];
+    let matchedRelations: MemoryRelationRecord[] = [];
+    let neighborEntities: MemoryEntityRecord[] = [];
+    const lowerQuery = cleanQuery.toLowerCase();
+
+    if (includeGraph) {
+      const scoreByEntityId = new Map<string, number>();
+      if (qVec) {
+        const vecEnt = this.store.vectorIndex.searchTopK(runId, 'entity', qVec, topK, minScore);
+        for (const h of vecEnt) {
+          scoreByEntityId.set(h.itemId, h.score);
+        }
+      }
+      for (const ent of allEntities) {
+        const names = [ent.canonicalName, ...ent.aliases];
+        const hitName = names.some(n => n.trim().length >= 2 && lowerQuery.includes(n.trim().toLowerCase()));
+        if (hitName) {
+          scoreByEntityId.set(ent.entityId, Math.max(scoreByEntityId.get(ent.entityId) ?? 0, 0.96));
+        }
+      }
+
+      entityHits = [...scoreByEntityId.entries()]
+        .map(([entityId, score]) => {
+          const entity = entById.get(entityId);
+          return entity ? { score: Number(score.toFixed(4)), entity } : null;
+        })
+        .filter((x): x is MemoryVectorEntityHit => x !== null)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, topK);
+
+      const seedIds = new Set(entityHits.map(h => h.entity.entityId));
+      matchedRelations = allRelations
+        .filter(r => seedIds.has(r.sourceEntityId) || seedIds.has(r.targetEntityId))
+        .sort((a, b) => (b.confidence - a.confidence) || (b.weight - a.weight))
+        .slice(0, 24);
+
+      const neighborSet = new Map<string, MemoryEntityRecord>();
+      for (const r of matchedRelations) {
+        const s = entById.get(r.sourceEntityId);
+        const t = entById.get(r.targetEntityId);
+        if (s && !seedIds.has(s.entityId)) neighborSet.set(s.entityId, s);
+        if (t && !seedIds.has(t.entityId)) neighborSet.set(t.entityId, t);
+      }
+      neighborEntities = [...neighborSet.values()];
+    }
+
+    // 3. Profiles & Slang matching
+    const social = this.store.querySocial(runId);
+    let profiles: MemoryProfileSnapshotRecord[] = [];
+    if (includeProfiles) {
+      const senderNeedle = input.senderName?.trim().toLowerCase();
+      const matchedPersonNames = new Set<string>();
+      for (const hit of entityHits) {
+        if (hit.entity.entityType === 'Person') {
+          matchedPersonNames.add(hit.entity.canonicalName.toLowerCase());
+          for (const a of hit.entity.aliases) matchedPersonNames.add(a.toLowerCase());
+        }
+      }
+      for (const ep of episodeHits) {
+        for (const p of ep.episode.participants) matchedPersonNames.add(p.toLowerCase());
+      }
+      profiles = social.profileSnapshots.filter(snap => {
+        const pName = snap.personName.toLowerCase();
+        if (senderNeedle && pName === senderNeedle) return true;
+        if (lowerQuery.includes(pName)) return true;
+        if (matchedPersonNames.has(pName)) return true;
+        return lowerQuery.includes(snap.field.toLowerCase()) || lowerQuery.includes(snap.value.toLowerCase().slice(0, 12));
+      });
+    }
+
+    let slang: MemorySlangEntryRecord[] = [];
+    if (includeSlang) {
+      const epCorpus = episodeHits.map(h => `${h.episode.title} ${h.episode.summary}`).join(' ').toLowerCase();
+      slang = social.slangEntries.filter(entry => {
+        const term = entry.term.toLowerCase();
+        return lowerQuery.includes(term) || epCorpus.includes(term);
+      });
+    }
+
+    // 4. Hydrate evidence messages
+    const evIds = new Set<string>();
+    for (const h of episodeHits) h.episode.evidenceIds.forEach(id => evIds.add(id));
+    for (const h of entityHits) h.entity.evidenceIds.forEach(id => evIds.add(id));
+    for (const r of matchedRelations) r.evidenceIds.forEach(id => evIds.add(id));
+    for (const p of profiles) p.evidenceIds.forEach(id => evIds.add(id));
+    for (const s of slang) s.evidenceIds.forEach(id => evIds.add(id));
+    const evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...evIds]);
+
+    // 5. Build simulated Agent prompt context preview
+    const sections: string[] = [];
+    if (episodeHits.length > 0) {
+      sections.push([
+        '### 相关历史情景 (Episodes)',
+        ...episodeHits.map(h =>
+          `- [${h.score.toFixed(2)}] **${h.episode.title}**（参与：${h.episode.participants.join('、') || '未知'}）：${h.episode.summary}`,
+        ),
+      ].join('\n'));
+    }
+    if (matchedRelations.length > 0 || entityHits.length > 0) {
+      const lines: string[] = [];
+      for (const h of entityHits.slice(0, 6)) {
+        const aliases = h.entity.aliases.length ? `（别名：${h.entity.aliases.join('/')}）` : '';
+        lines.push(`- 实体 **${h.entity.canonicalName}** [${h.entity.entityType}]${aliases}：${h.entity.description || '无描述'}`);
+      }
+      for (const r of matchedRelations.slice(0, 10)) {
+        const src = entById.get(r.sourceEntityId)?.canonicalName ?? r.sourceEntityId;
+        const dst = entById.get(r.targetEntityId)?.canonicalName ?? r.targetEntityId;
+        lines.push(`- 关系：${src} —[${r.predicate}]→ ${dst}（置信度 ${r.confidence.toFixed(2)}）`);
+      }
+      sections.push(['### 知识图谱事实 (1-Hop)', ...lines].join('\n'));
+    }
+    if (profiles.length > 0) {
+      sections.push([
+        '### 群友长期画像',
+        ...profiles.slice(0, 10).map(p => `- **${p.personName}** · ${p.field}：${p.value}`),
+      ].join('\n'));
+    }
+    if (slang.length > 0) {
+      sections.push([
+        '### 群内黑话与梗',
+        ...slang.slice(0, 8).map(s => `- 「${s.term}」：${s.meaning}`),
+      ].join('\n'));
+    }
+
+    const promptContextPreview = sections.length > 0
+      ? `[Susuro 记忆召回预览 · scope=${scopeId}]\n\n${sections.join('\n\n')}`
+      : `[Susuro 记忆召回预览 · scope=${scopeId}]\n（未召回高于阈值 minScore=${minScore} 的记忆片段）`;
+
+    return {
+      scopeId,
+      query: cleanQuery,
+      durationMs: Math.max(0, Date.now() - started),
+      vectorBackend: this.store.vectorIndex.backend,
+      embeddingMode,
+      episodes: episodeHits,
+      entities: entityHits,
+      relations: matchedRelations,
+      neighborEntities,
+      profiles,
+      slang,
+      evidenceMessages,
+      promptContextPreview,
+      estimatedTokens: Math.ceil(promptContextPreview.length / 2.2),
+    };
+  }
+
+  /**
+   * Proactive MaiBot-style multi-channel memory recall for live conversation prompts.
+   * Skips embedding calls when consolidated memory is absent and degrades gracefully to
+   * lexical/keyword matching whenever vector retrieval or embedding fails.
+   */
+  async recallForPrompt(
+    runId: string,
+    input: MemoryPromptRecallInput,
+    options?: {
+      readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
+      readonly embeddingAdapter?: MemoryEmbeddingAdapter;
+      readonly embeddingTimeoutMs?: number;
+    },
+  ): Promise<MemoryPromptRecallResult> {
+    const started = Date.now();
+    const cleanQuery = input.query.trim();
+    if (!cleanQuery) {
+      return { formattedSection: '', hitCount: 0, degraded: false, mode: 'empty', durationMs: 0 };
+    }
+
+    const detail = this.store.getRunDetail(runId);
+    const social = detail ? this.store.querySocial(runId) : undefined;
+    if (
+      !detail
+      || !social
+      || (
+        detail.stats.episodeCount === 0
+        && detail.stats.entityCount === 0
+        && detail.stats.relationCount === 0
+        && social.profileSnapshots.length === 0
+        && social.slangEntries.length === 0
+      )
+    ) {
+      return {
+        formattedSection: '',
+        hitCount: 0,
+        degraded: false,
+        mode: 'empty',
+        durationMs: Math.max(0, Date.now() - started),
+      };
+    }
+
+    let degraded = false;
+    let qVec: Float32Array | undefined;
+    if (options?.embeddingAdapter || (detail.run.mode !== 'mock' && options?.embeddingEndpoint)) {
+      try {
+        const adapter = options?.embeddingAdapter
+          ?? createGatewayEmbeddingAdapter(options.embeddingEndpoint, options.embeddingTimeoutMs ?? 1500);
+        const [vec] = await adapter.embed([cleanQuery]);
+        if (vec && vec.length > 0) {
+          qVec = vec;
+        } else {
+          degraded = true;
+          qVec = localDeterministicEmbed(cleanQuery);
+        }
+      } catch {
+        degraded = true;
+        qVec = localDeterministicEmbed(cleanQuery);
+      }
+    } else {
+      degraded = detail.run.mode !== 'mock';
+      qVec = localDeterministicEmbed(cleanQuery);
+    }
+
+    const topK = Math.max(1, Math.min(8, Math.floor(input.topK ?? 4)));
+    const minScore = Math.max(0, Math.min(0.95, input.minScore ?? 0.22));
+    const maxChars = Math.max(200, Math.min(4000, Math.floor(input.maxChars ?? 1800)));
+    const lowerQuery = cleanQuery.toLowerCase();
+
+    const { entities: allEntities, relations: allRelations } = this.store.queryGraph(runId);
+    const entById = new Map(allEntities.map(e => [e.entityId, e]));
+
+    // 1. Episode retrieval (semantic vector first, lexical fallback when empty/degraded)
+    let episodeHits: MemoryVectorEpisodeHit[] = [];
+    if (detail.stats.episodeCount > 0 && qVec) {
+      const vecEp = this.store.vectorIndex.searchTopK(runId, 'episode', qVec, topK, minScore);
+      const epMap = new Map(
+        this.store.getEpisodesByIds(runId, vecEp.map(h => h.itemId)).map(e => [e.id, e]),
+      );
+      episodeHits = vecEp
+        .map((hit): MemoryVectorEpisodeHit | null => {
+          const episode = epMap.get(hit.itemId);
+          if (!episode) return null;
+          const evSet = new Set(episode.evidenceIds);
+          const linkedEntities = allEntities.filter(ent => ent.evidenceIds.some(id => evSet.has(id))).slice(0, 4);
+          return { score: Number(hit.score.toFixed(4)), episode, linkedEntities };
+        })
+        .filter((x): x is MemoryVectorEpisodeHit => x !== null);
+    }
+
+    if (episodeHits.length === 0 && detail.stats.episodeCount > 0) {
+      const terms = extractLexicalTerms(cleanQuery);
+      if (terms.length > 0) {
+        const allEpisodes = this.store.queryEpisodesAndDiscarded(runId).episodes;
+        episodeHits = allEpisodes
+          .map(episode => {
+            const haystack = `${episode.title} ${episode.summary} ${episode.participants.join(' ')}`;
+            const lexScore = scoreTextLexically(haystack, terms);
+            return { episode, lexScore };
+          })
+          .filter(x => x.lexScore > 0)
+          .sort((a, b) => (b.lexScore - a.lexScore) || (b.episode.importance - a.episode.importance))
+          .slice(0, topK)
+          .map(({ episode, lexScore }) => {
+            const evSet = new Set(episode.evidenceIds);
+            const linkedEntities = allEntities.filter(ent => ent.evidenceIds.some(id => evSet.has(id))).slice(0, 4);
+            return {
+              score: Number(Math.min(0.95, lexScore / Math.max(2, terms.length)).toFixed(4)),
+              episode,
+              linkedEntities,
+            };
+          });
+      }
+    }
+
+    // 2. Entity vector + exact/alias match + 1-hop graph relations
+    let entityHits: MemoryVectorEntityHit[] = [];
+    let matchedRelations: MemoryRelationRecord[] = [];
+    if (allEntities.length > 0) {
+      const scoreByEntityId = new Map<string, number>();
+      if (qVec) {
+        const vecEnt = this.store.vectorIndex.searchTopK(runId, 'entity', qVec, topK, minScore);
+        for (const h of vecEnt) {
+          scoreByEntityId.set(h.itemId, h.score);
+        }
+      }
+      for (const ent of allEntities) {
+        const names = [ent.canonicalName, ...ent.aliases];
+        if (names.some(n => n.trim().length >= 2 && lowerQuery.includes(n.trim().toLowerCase()))) {
+          scoreByEntityId.set(ent.entityId, Math.max(scoreByEntityId.get(ent.entityId) ?? 0, 0.96));
+        }
+      }
+      entityHits = [...scoreByEntityId.entries()]
+        .map(([entityId, score]) => {
+          const entity = entById.get(entityId);
+          return entity ? { score: Number(score.toFixed(4)), entity } : null;
+        })
+        .filter((x): x is MemoryVectorEntityHit => x !== null)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, topK);
+
+      const seedIds = new Set(entityHits.map(h => h.entity.entityId));
+      matchedRelations = allRelations
+        .filter(r => seedIds.has(r.sourceEntityId) || seedIds.has(r.targetEntityId))
+        .sort((a, b) => (b.confidence - a.confidence) || (b.weight - a.weight))
+        .slice(0, 6);
+    }
+
+    // 3. Profiles (prioritize current sender & recent speakers)
+    const senderNeedle = input.senderName?.trim().toLowerCase();
+    const recentNeedles = new Set(
+      (input.recentSpeakers ?? [])
+        .map(s => s.trim().toLowerCase())
+        .filter(s => s.length > 0),
+    );
+    const matchedPersonNames = new Set<string>();
+    for (const hit of entityHits) {
+      if (hit.entity.entityType === 'Person') {
+        matchedPersonNames.add(hit.entity.canonicalName.toLowerCase());
+        for (const a of hit.entity.aliases) matchedPersonNames.add(a.toLowerCase());
+      }
+    }
+    for (const ep of episodeHits) {
+      for (const p of ep.episode.participants) matchedPersonNames.add(p.toLowerCase());
+    }
+
+    const profiles = social.profileSnapshots
+      .map(snap => {
+        const pName = snap.personName.toLowerCase();
+        let rank = 0;
+        if (senderNeedle && pName === senderNeedle) rank = 3;
+        else if (recentNeedles.has(pName)) rank = 2;
+        else if (
+          lowerQuery.includes(pName)
+          || matchedPersonNames.has(pName)
+          || lowerQuery.includes(snap.field.toLowerCase())
+          || (snap.value.trim().length >= 3 && lowerQuery.includes(snap.value.trim().toLowerCase().slice(0, 12)))
+        ) {
+          rank = 1;
+        }
+        return { snap, rank };
+      })
+      .filter(item => item.rank > 0)
+      .sort((a, b) => b.rank - a.rank)
+      .slice(0, 6)
+      .map(item => item.snap);
+
+    // 4. Group slang
+    const epCorpus = episodeHits.map(h => `${h.episode.title} ${h.episode.summary}`).join(' ').toLowerCase();
+    const slang = social.slangEntries
+      .filter(entry => {
+        const term = entry.term.trim().toLowerCase();
+        return term.length >= 1 && (lowerQuery.includes(term) || epCorpus.includes(term));
+      })
+      .slice(0, 5);
+
+    // 5. Budgeted MaiBot-style section assembly
+    const blocks: string[] = [];
+    const remaining = { value: maxChars };
+
+    appendBudgetedBlock(
+      blocks,
+      '群内黑话与梗：',
+      slang.map(s => `- 「${s.term}」：${s.meaning}`),
+      remaining,
+    );
+    appendBudgetedBlock(
+      blocks,
+      '成员印象：',
+      profiles.map(p => `- ${p.personName} · ${p.field}：${p.value}`),
+      remaining,
+    );
+    appendBudgetedBlock(
+      blocks,
+      '相关历史情景：',
+      episodeHits.map(h =>
+        `- ${h.episode.title}（${h.episode.participants.join('、') || '群聊'}）：${h.episode.summary}`,
+      ),
+      remaining,
+    );
+
+    const factLines: string[] = [];
+    for (const h of entityHits.slice(0, 4)) {
+      const aliases = h.entity.aliases.length > 0 ? `（别名：${h.entity.aliases.slice(0, 3).join('/')}）` : '';
+      factLines.push(`- ${h.entity.canonicalName}${aliases}：${h.entity.description || h.entity.entityType}`);
+    }
+    for (const r of matchedRelations) {
+      const src = entById.get(r.sourceEntityId)?.canonicalName ?? r.sourceEntityId;
+      const dst = entById.get(r.targetEntityId)?.canonicalName ?? r.targetEntityId;
+      factLines.push(`- ${src} —[${r.predicate}]→ ${dst}`);
+    }
+    appendBudgetedBlock(blocks, '关联事实：', factLines, remaining);
+
+    const formattedSection = blocks.join('\n\n');
+    const hitCount = slang.length + profiles.length + episodeHits.length + entityHits.length + matchedRelations.length;
+    if (hitCount === 0 || !formattedSection) {
+      return {
+        formattedSection: '',
+        hitCount: 0,
+        degraded,
+        mode: 'empty',
+        durationMs: Math.max(0, Date.now() - started),
+      };
+    }
+
+    return {
+      formattedSection,
+      hitCount,
+      degraded,
+      mode: degraded ? 'lexical-fallback' : 'semantic',
+      durationMs: Math.max(0, Date.now() - started),
+    };
+  }
+
+  getGraphWithEvidence(
+    runId: string,
+    filters?: {
+      readonly q?: string;
+      readonly entityType?: MemoryEntityType;
+      readonly minConfidence?: number;
+      readonly upToBatchId?: string;
+    },
+  ): {
+    readonly entities: MemoryEntityRecord[];
+    readonly relations: ReturnType<MemoryConsolidationStore['queryGraph']>['relations'];
+    readonly evidenceMessages: Record<string, MemoryRawMessage>;
+  } {
+    const detail = this.store.getRunDetail(runId);
+    if (!detail) throw new Error(`Run "${runId}" not found`);
+    const { entities, relations } = this.store.queryGraph(runId, filters);
+    const ids = new Set<string>();
+    for (const e of entities) {
+      for (const id of e.evidenceIds) ids.add(id);
+    }
+    for (const r of relations) {
+      for (const id of r.evidenceIds) ids.add(id);
+    }
+    const evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...ids]);
+    return { entities, relations, evidenceMessages };
+  }
+
+  getSocialWithEvidence(runId: string, batchId?: string) {
+    const detail = this.store.getRunDetail(runId);
+    if (!detail) throw new Error(`Run "${runId}" not found`);
+    const social = this.store.querySocial(runId, batchId);
+    const ids = new Set<string>();
+    for (const d of social.profileDiffs) {
+      for (const id of d.evidenceIds) ids.add(id);
+    }
+    for (const s of social.profileSnapshots) {
+      for (const id of s.evidenceIds) ids.add(id);
+    }
+    for (const d of social.slangDiffs) {
+      for (const id of d.evidenceIds) ids.add(id);
+    }
+    for (const e of social.slangEntries) {
+      for (const id of e.evidenceIds) ids.add(id);
+    }
+    const evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...ids]);
+    return { ...social, evidenceMessages };
+  }
+}

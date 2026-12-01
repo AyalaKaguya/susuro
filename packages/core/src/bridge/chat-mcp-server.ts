@@ -1,0 +1,1245 @@
+import { randomBytes } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AcpMcpServerDeclaration } from '../acp/client.js';
+import type { RoleName } from '../infra/config/schema.js';
+import type { ActorIdentity } from '../infra/permission/types.js';
+import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
+import { faceNameToId, listKnownFaces } from '../onebot/qq-faces.js';
+import type { ChatContextStore } from './chat-context-store.js';
+import {
+  QQ_SINGLE_MESSAGE_MAX_CHARS,
+  countVisibleChars,
+  formatMarkdownKindsZh,
+  stripMarkdownFormatting,
+} from './reply-format.js';
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+export interface WorkspaceWritePermissionCheck {
+  readonly allowed: boolean;
+  readonly role?: RoleName;
+  readonly sandboxLevel?: string;
+  readonly reason: string;
+}
+
+export interface WorkspaceAuditRecord {
+  readonly kind: 'workspace_read' | 'workspace_write';
+  readonly scopeId: string;
+  readonly actor?: ActorIdentity;
+  readonly action: string;
+  readonly allowed: boolean;
+  readonly reason: string;
+  readonly meta?: Record<string, unknown>;
+}
+
+export interface ChatMcpOutboundCallbacks {
+  sendSegments(params: {
+    readonly scopeId: string;
+    readonly segments: readonly QQSendSegment[];
+    readonly summaryText: string;
+    readonly replyToMsgId?: string;
+    readonly replyToText?: string;
+    readonly targetUserId?: number;
+  }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }>;
+
+  sendForwardBundle(params: {
+    readonly scopeId: string;
+    readonly nodes: readonly ForwardNode[];
+    readonly summaryText: string;
+    readonly forwardReferenceTexts?: Readonly<Record<string, string>>;
+    readonly targetUserId?: number;
+  }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }>;
+
+  sendFile(params: {
+    readonly scopeId: string;
+    readonly fileDataUri: string;
+    readonly fileName: string;
+    readonly bytes: number;
+    readonly targetUserId?: number;
+  }): Promise<{ readonly sent: boolean; readonly fileName?: string; readonly reason?: string }>;
+
+  canWriteWorkspace?: (params: {
+    readonly scopeId: string;
+    readonly actor?: ActorIdentity;
+  }) => WorkspaceWritePermissionCheck;
+
+  recordWorkspaceAudit?: (event: WorkspaceAuditRecord) => void;
+}
+
+interface SessionState {
+  readonly token: string;
+  readonly scopeId: string;
+  actor?: ActorIdentity;
+  triggerInbound?: QQInbound;
+  turnSentCount: number;
+}
+
+interface JsonRpcRequest {
+  readonly jsonrpc?: string;
+  readonly id?: string | number | null;
+  readonly method?: string;
+  readonly params?: Record<string, unknown>;
+}
+
+type ToolContentBlock =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly data: string; readonly mimeType: string };
+
+interface ToolAnnotations {
+  readonly readOnlyHint?: boolean;
+  readonly destructiveHint?: boolean;
+  readonly idempotentHint?: boolean;
+  readonly openWorldHint?: boolean;
+}
+
+interface ToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly annotations?: ToolAnnotations;
+}
+
+const READ_ONLY_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const OUTBOUND_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  openWorldHint: false,
+};
+
+const WORKSPACE_WRITE_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  openWorldHint: false,
+};
+
+const WORKSPACE_DELETE_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  openWorldHint: false,
+};
+
+const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
+  {
+    name: 'search_chat_messages',
+    description: '检索当前会话中的历史消息（按关键词、发言成员 user_ref、消息类型或游标过滤）。所有编号均为不透明句柄（msg_ref/user_ref/asset_ref）。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '关键词过滤' },
+        user_ref: { type: 'string', description: '限定某成员句柄，如 u1、bot' },
+        kind: { type: 'string', enum: ['all', 'text', 'image', 'file', 'forward', 'reply'], default: 'all' },
+        before_msg_ref: { type: 'string', description: '向上翻页：仅返回该消息之前的记录' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_chat_message',
+    description: '获取指定 msg_ref 的完整消息详情、引用上下文链与关联附件列表。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['msg_ref'],
+      properties: {
+        msg_ref: { type: 'string', description: '消息句柄，如 m12' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_chat_members',
+    description: '列出或搜索当前会话中的成员与活跃状态，返回不透明 user_ref 供 @ 提及或筛选使用。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '按称呼或角色搜索' },
+        only_active: { type: 'boolean', description: '仅看近期活跃成员', default: false },
+        limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_chat_assets',
+    description: '列出当前会话中的图片、群文件与合并转发集合消息，返回 asset_ref 句柄。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['all', 'image', 'file', 'forward'], default: 'all' },
+        user_ref: { type: 'string', description: '按发送者 user_ref 筛选' },
+        query: { type: 'string', description: '按名称筛选' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_chat_asset',
+    description: '读取图片（自动落入只读工作区 inbox/ 并直接返回图像）、文件（文本返回预览）或展开合并转发集合消息中的全部子消息。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['asset_ref'],
+      properties: {
+        asset_ref: { type: 'string', description: '资源句柄，如 a1' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_workspace_files',
+    description: '只读列出当前会话媒体/文件工作区内的文件（例如 inbox/ 下已拉取的群图片与群文件）。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subdir: { type: 'string', description: '工作区相对子目录，默认根目录', default: '.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read_workspace_file',
+    description: '只读读取当前会话工作区内的图片或文本文件内容，支持 start_line / max_lines 分页读取。严禁越权访问工作区外部路径。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: '相对于当前会话工作区的路径' },
+        start_line: { type: 'integer', minimum: 1, description: '可选，文本起始行号（从 1 开始）' },
+        max_lines: { type: 'integer', minimum: 1, maximum: 500, description: '可选，最多读取行数（默认 200，最大 500）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'find_workspace_files',
+    description: '递归查找当前会话工作区内的文件与目录（按通配符或扩展名过滤，自动跳过符号链接）。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subdir: { type: 'string', description: '起始相对子目录，默认根目录', default: '.' },
+        pattern: { type: 'string', description: '文件名或路径通配符/关键词（如 *.ts、report）' },
+        extension: { type: 'string', description: '按扩展名筛选（如 .md、.json）' },
+        max_depth: { type: 'integer', minimum: 1, maximum: 8, default: 5 },
+        limit: { type: 'integer', minimum: 1, maximum: 200, default: 80 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'search_workspace_files',
+    description: '在当前会话工作区的文本文件中全文搜索关键词或正则表达式，返回匹配文件路径、行号、列号与上下文行。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['query'],
+      properties: {
+        query: { type: 'string', description: '搜索关键词或正则表达式' },
+        subdir: { type: 'string', description: '限定检索子目录，默认根目录', default: '.' },
+        file_pattern: { type: 'string', description: '按文件名/路径过滤，如 *.md' },
+        is_regex: { type: 'boolean', description: '是否将 query 作为正则表达式', default: false },
+        case_sensitive: { type: 'boolean', description: '是否区分大小写', default: false },
+        context_lines: { type: 'integer', minimum: 0, maximum: 5, default: 1 },
+        limit: { type: 'integer', minimum: 1, maximum: 100, default: 30 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'stat_workspace_file',
+    description: '获取当前会话工作区内文件或目录的元信息（大小、修改时间、MIME、行数、SHA-256 摘要）。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: '相对于当前会话工作区的路径' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'write_workspace_file',
+    description: '在当前会话工作区内创建、覆盖或追加写入文件（建议输出到 outbox/；inbox/ 为只读区禁止写入，所有写入受配额约束并自动审计）。文本文件使用默认 encoding="utf8"，PNG/GIF/PDF 等二进制文件直接传 base64（或 data URI）并设 encoding="base64"。',
+    annotations: WORKSPACE_WRITE_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['path', 'content'],
+      properties: {
+        path: { type: 'string', description: '工作区相对路径，例如 outbox/summary.md 或 outbox/arrow.gif' },
+        content: { type: 'string', description: 'UTF-8 文本内容；当 encoding="base64" 时为纯 base64 字符串或 data URI' },
+        mode: { type: 'string', enum: ['overwrite', 'create_only', 'append'], default: 'overwrite' },
+        encoding: { type: 'string', enum: ['utf8', 'base64'], default: 'utf8', description: '内容编码：文本用 utf8（默认），PNG/GIF/PDF 等二进制文件用 base64（支持纯 base64 或 data URI）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edit_workspace_file',
+    description: '对当前会话工作区内的文本文件执行精确字符串替换编辑（禁止修改 inbox/，自动审计）。',
+    annotations: WORKSPACE_WRITE_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['path', 'target', 'replacement'],
+      properties: {
+        path: { type: 'string', description: '工作区相对路径' },
+        target: { type: 'string', description: '需匹配的精确原文本片段' },
+        replacement: { type: 'string', description: '替换后的文本片段' },
+        replace_all: { type: 'boolean', description: '是否替换全部匹配项', default: false },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'delete_workspace_file',
+    description: '删除当前会话工作区内的单个普通文件（禁止删除 inbox/ 或目录，自动审计）。',
+    annotations: WORKSPACE_DELETE_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: '待删除的工作区相对文件路径' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'make_workspace_dir',
+    description: '在当前会话工作区内创建子目录（禁止修改 inbox/，自动审计）。',
+    annotations: WORKSPACE_WRITE_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: { type: 'string', description: '要创建的相对目录路径，例如 outbox/reports' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_qq_faces',
+    description: '查询可用的 QQ 系统表情名称与别名（例如：微笑、doge、吃瓜、捂脸、666），用于发送 face 消息段。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '按表情名称或别名搜索' },
+        limit: { type: 'integer', minimum: 1, maximum: 250, default: 60 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'send_message',
+    description: `向当前会话发送消息（send_message / send_forward_bundle / send_file 是唯一对群聊/私聊发言的渠道；不调用发消息工具则代表本轮选择不回复、保持沉默）。规则：1) 优先简洁口语回话，单条 send_message 纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝；确需长回复时请拆成多条短句分次调用 send_message，或改用 send_forward_bundle 回复容器；2) 严禁使用任何 Markdown 符号，工具会自动清理并提示；3) 除非群友明确要求，否则不要主动发送链接。日常聊天默认不要填写 reply_to_msg_ref。`,
+    annotations: OUTBOUND_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['segments'],
+      properties: {
+        reply_to_msg_ref: { type: 'string', description: '可选，仅在确需引用某条特定消息时填写 msg_ref；日常连续聊天请留空' },
+        segments: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 30,
+          items: {
+            type: 'object',
+            required: ['type'],
+            properties: {
+              type: { type: 'string', enum: ['text', 'at', 'face', 'image'] },
+              text: { type: 'string' },
+              user_ref: { type: 'string', description: '成员句柄，如 u1' },
+              name: { type: 'string', description: 'QQ 表情名称，如 微笑、doge、捂脸' },
+              asset_ref: { type: 'string', description: '图片资源句柄，如 a1' },
+              workspace_path: { type: 'string', description: '工作区内图片相对路径' },
+              base64: { type: 'string', description: '可选，直接发送生成的二进制图片（纯 base64 或 data URI，上限 2MB），无需先落盘' },
+            },
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'send_forward_bundle',
+    description: '构建并发送一条合并转发批量消息回复容器（用于容纳超过 100 字的长说明、代码块、多条总结或转发已有 msg_ref），最多 30 个节点。同样禁止使用 Markdown 符号（将自动清理为纯文本）且非明确需求不要主动附带链接。',
+    annotations: OUTBOUND_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['items'],
+      properties: {
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 30,
+          items: {
+            type: 'object',
+            properties: {
+              msg_ref: { type: 'string', description: '引用转发已有的会话消息 msg_ref' },
+              sender_name: { type: 'string', description: '自定义节点显示昵称，默认 Susuro(Bot)' },
+              user_ref: { type: 'string', description: '可选，节点头像对应的成员 user_ref，默认 bot' },
+              segments: {
+                type: 'array',
+                minItems: 1,
+                maxItems: 15,
+                items: {
+                  type: 'object',
+                  required: ['type'],
+                  properties: {
+                    type: { type: 'string', enum: ['text', 'at', 'face', 'image'] },
+                    text: { type: 'string' },
+                    user_ref: { type: 'string' },
+                    name: { type: 'string' },
+                    asset_ref: { type: 'string' },
+                    workspace_path: { type: 'string' },
+                    base64: { type: 'string', description: '可选，直接传入图片 base64 / data URI（上限 2MB）' },
+                  },
+                  additionalProperties: false,
+                },
+              },
+            },
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'send_file',
+    description: '将当前会话工作区内的文件（或已接收的群文件 asset_ref）作为附件发送到当前群聊或私聊。',
+    annotations: OUTBOUND_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace_path: { type: 'string', description: '工作区内文件的相对路径' },
+        asset_ref: { type: 'string', description: '已有文件资产句柄' },
+        name: { type: 'string', description: '可选，发送时显示的文件名' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+function asPlainObj(val: unknown): Record<string, unknown> {
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    return val as Record<string, unknown>;
+  }
+  return {};
+}
+
+function asStr(val: unknown): string | undefined {
+  return typeof val === 'string' && val.trim() ? val.trim() : undefined;
+}
+
+/**
+ * Local loopback Streamable HTTP MCP server exposing safe, opaque-ID chat context,
+ * read-only workspace media inspection, and rich message composition tools.
+ */
+export class ChatMcpServer {
+  private readonly authToken = randomBytes(24).toString('hex');
+  private readonly sessions = new Map<string, SessionState>();
+  private server: Server | undefined;
+  private listenUrl: string | undefined;
+  private startPromise: Promise<void> | undefined;
+
+  constructor(
+    private readonly contextStore: ChatContextStore,
+    private readonly callbacks: ChatMcpOutboundCallbacks,
+  ) {}
+
+  async start(): Promise<void> {
+    if (this.listenUrl) return;
+    if (this.startPromise) {
+      await this.startPromise;
+      return;
+    }
+
+    this.startPromise = new Promise<void>((resolve, reject) => {
+      const server = createServer((req, res) => {
+        void this.handleHttpRequest(req, res);
+      });
+      server.once('error', err => reject(err));
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address();
+        if (!addr || typeof addr === 'string') {
+          reject(new Error('ChatMcpServer failed to bind loopback port'));
+          return;
+        }
+        this.server = server;
+        this.listenUrl = `http://127.0.0.1:${addr.port}/mcp`;
+        resolve();
+      });
+    }).finally(() => {
+      this.startPromise = undefined;
+    });
+
+    await this.startPromise;
+  }
+
+  async stop(): Promise<void> {
+    this.sessions.clear();
+    const srv = this.server;
+    this.server = undefined;
+    this.listenUrl = undefined;
+    if (!srv) return;
+    await new Promise<void>(resolve => {
+      srv.close(() => resolve());
+    });
+  }
+
+  get url(): string | undefined {
+    return this.listenUrl;
+  }
+
+  registerSession(scopeId: string): string {
+    const token = randomBytes(20).toString('hex');
+    this.sessions.set(token, { token, scopeId, turnSentCount: 0 });
+    return token;
+  }
+
+  unregisterSession(sessionToken: string | undefined): void {
+    if (sessionToken) {
+      this.sessions.delete(sessionToken);
+    }
+  }
+
+  beginTurn(sessionToken: string | undefined, meta: { actor?: ActorIdentity; triggerInbound?: QQInbound }): void {
+    if (!sessionToken) return;
+    const session = this.sessions.get(sessionToken);
+    if (!session) return;
+    session.actor = meta.actor;
+    session.triggerInbound = meta.triggerInbound;
+    session.turnSentCount = 0;
+  }
+
+  getTurnSentCount(sessionToken: string | undefined): number {
+    if (!sessionToken) return 0;
+    return this.sessions.get(sessionToken)?.turnSentCount ?? 0;
+  }
+
+  getMcpDeclaration(sessionToken: string): AcpMcpServerDeclaration {
+    if (!this.listenUrl) {
+      throw new Error('ChatMcpServer has not been started');
+    }
+    return {
+      type: 'http',
+      name: 'susuro_chat',
+      url: this.listenUrl,
+      headers: [
+        { name: 'Authorization', value: `Bearer ${this.authToken}` },
+        { name: 'X-Susuro-Session', value: sessionToken },
+      ],
+    };
+  }
+
+  private writeJson(res: ServerResponse, statusCode: number, body: unknown): void {
+    const payload = JSON.stringify(body);
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(payload),
+    });
+    res.end(payload);
+  }
+
+  async handleRpcEnvelope(input: {
+    readonly method?: string;
+    readonly url?: string;
+    readonly authorization?: string;
+    readonly sessionToken?: string;
+    readonly rawBody?: string;
+  }): Promise<{ readonly status: number; readonly body?: unknown }> {
+    if ((input.url ?? '/mcp') !== '/mcp') {
+      return { status: 404, body: { error: 'not_found' } };
+    }
+
+    if ((input.authorization ?? '') !== `Bearer ${this.authToken}`) {
+      return { status: 401, body: { error: 'unauthorized' } };
+    }
+
+    const sessionToken = input.sessionToken ?? '';
+    const session = this.sessions.get(sessionToken);
+    if (!session) {
+      return { status: 401, body: { error: 'invalid_session' } };
+    }
+
+    const method = input.method ?? 'POST';
+    if (method === 'DELETE') {
+      this.sessions.delete(sessionToken);
+      return { status: 204 };
+    }
+    if (method !== 'POST') {
+      return { status: 405, body: { error: 'method_not_allowed' } };
+    }
+
+    let rpc: JsonRpcRequest;
+    try {
+      rpc = JSON.parse(input.rawBody ?? '') as JsonRpcRequest;
+    } catch {
+      return {
+        status: 400,
+        body: {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32700, message: 'Parse error' },
+        },
+      };
+    }
+
+    if (rpc.method === 'notifications/initialized') {
+      return { status: 202 };
+    }
+
+    const id = rpc.id ?? null;
+    try {
+      const result = await this.dispatchRpc(session, rpc.method ?? '', rpc.params ?? {});
+      return { status: 200, body: { jsonrpc: '2.0', id, result } };
+    } catch (error) {
+      return {
+        status: 200,
+        body: {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32603,
+            message: error instanceof Error ? error.message : String(error),
+          },
+        },
+      };
+    }
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.url !== '/mcp') {
+      this.writeJson(res, 404, { error: 'not_found' });
+      return;
+    }
+
+    let rawBody = '';
+    if (req.method === 'POST') {
+      try {
+        rawBody = await new Promise<string>((resolve, reject) => {
+          const chunks: Buffer[] = [];
+          let size = 0;
+          req.on('data', (chunk: Buffer) => {
+            size += chunk.byteLength;
+            if (size > MAX_BODY_BYTES) {
+              reject(new Error('Request body too large'));
+              req.destroy();
+              return;
+            }
+            chunks.push(chunk);
+          });
+          req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+          req.on('error', err => reject(err));
+        });
+      } catch {
+        this.writeJson(res, 413, { error: 'payload_too_large' });
+        return;
+      }
+    }
+
+    const sessionHeader = req.headers['x-susuro-session'];
+    const result = await this.handleRpcEnvelope({
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization,
+      sessionToken: typeof sessionHeader === 'string' ? sessionHeader : '',
+      rawBody,
+    });
+
+    if (result.body === undefined) {
+      res.writeHead(result.status);
+      res.end();
+      return;
+    }
+    this.writeJson(res, result.status, result.body);
+  }
+
+  private async dispatchRpc(
+    session: SessionState,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    switch (method) {
+      case 'initialize':
+        return {
+          protocolVersion: '2025-03-26',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'susuro_chat', version: '0.4.0' },
+        };
+      case 'ping':
+        return {};
+      case 'tools/list':
+        return { tools: TOOL_DEFINITIONS };
+      case 'tools/call': {
+        const name = asStr(params.name);
+        if (!name) throw new Error('Tool name is required');
+        const args = asPlainObj(params.arguments);
+        try {
+          const content = await this.callTool(session, name, args);
+          return { content, isError: false };
+        } catch (error) {
+          return {
+            content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+            isError: true,
+          };
+        }
+      }
+      default:
+        throw new Error(`Unsupported MCP method: ${method}`);
+    }
+  }
+
+  private async resolveInputSegments(
+    scopeId: string,
+    rawSegments: unknown,
+  ): Promise<{
+    segments: QQSendSegment[];
+    summaryText: string;
+    plainTextChars: number;
+    markdownStripped: boolean;
+    detectedMarkdownKinds: string[];
+  }> {
+    if (!Array.isArray(rawSegments) || rawSegments.length === 0) {
+      throw new Error('segments must be a non-empty array');
+    }
+    const mapper = this.contextStore.getMapper(scopeId);
+    const out: QQSendSegment[] = [];
+    const summaryParts: string[] = [];
+    const plainTextParts: string[] = [];
+    let markdownStripped = false;
+    const detectedKinds = new Set<string>();
+
+    for (const rawItem of rawSegments) {
+      const seg = asPlainObj(rawItem);
+      const segType = asStr(seg.type);
+      switch (segType) {
+        case 'text': {
+          const text = typeof seg.text === 'string' ? seg.text : '';
+          if (!text) break;
+          const cleaned = stripMarkdownFormatting(text);
+          if (cleaned.stripped) {
+            markdownStripped = true;
+            for (const kind of cleaned.detectedKinds) detectedKinds.add(kind);
+          }
+          if (!cleaned.text) break;
+          out.push({ type: 'text', data: { text: cleaned.text } });
+          summaryParts.push(cleaned.text);
+          plainTextParts.push(cleaned.text);
+          break;
+        }
+        case 'at': {
+          const userRef = asStr(seg.user_ref);
+          if (!userRef) throw new Error('at segment requires user_ref');
+          const uid = mapper.resolveUserId(userRef);
+          if (!uid) throw new Error(`Unknown user_ref: ${userRef}`);
+          out.push({ type: 'at', data: { qq: String(uid) } });
+          summaryParts.push(`@${userRef}`);
+          break;
+        }
+        case 'face': {
+          const name = asStr(seg.name);
+          if (!name) throw new Error('face segment requires name');
+          const faceId = faceNameToId(name);
+          if (!faceId) {
+            throw new Error(`Unknown QQ face "${name}". Call list_qq_faces to discover supported emoji names.`);
+          }
+          out.push({ type: 'face', data: { id: faceId } });
+          summaryParts.push(`[表情:${name}]`);
+          break;
+        }
+        case 'image': {
+          const img = await this.contextStore.resolveOutboundImage(scopeId, {
+            assetRef: asStr(seg.asset_ref),
+            workspacePath: asStr(seg.workspace_path),
+            base64: typeof seg.base64 === 'string' && seg.base64.trim() ? seg.base64 : undefined,
+          });
+          out.push({ type: 'image', data: { file: img.base64DataUri } });
+          summaryParts.push(`[图片:${img.label}]`);
+          break;
+        }
+        default:
+          throw new Error(`Unsupported segment type: ${String(segType)}`);
+      }
+    }
+
+    if (out.length === 0) {
+      throw new Error('segments produced no deliverable content');
+    }
+    return {
+      segments: out,
+      summaryText: summaryParts.join(' '),
+      plainTextChars: countVisibleChars(plainTextParts.join('')),
+      markdownStripped,
+      detectedMarkdownKinds: [...detectedKinds],
+    };
+  }
+
+  private async runAuditedWorkspaceOp<T>(
+    session: SessionState,
+    kind: 'workspace_read' | 'workspace_write',
+    action: string,
+    baseMeta: Record<string, unknown>,
+    fn: () => Promise<{ readonly result: T; readonly meta?: Record<string, unknown> }>,
+  ): Promise<T> {
+    if (kind === 'workspace_write' && this.callbacks.canWriteWorkspace) {
+      const check = this.callbacks.canWriteWorkspace({
+        scopeId: session.scopeId,
+        actor: session.actor,
+      });
+      if (!check.allowed) {
+        this.callbacks.recordWorkspaceAudit?.({
+          kind: 'workspace_write',
+          scopeId: session.scopeId,
+          actor: session.actor,
+          action,
+          allowed: false,
+          reason: check.reason,
+          meta: {
+            ...baseMeta,
+            ...(check.sandboxLevel ? { sandboxLevel: check.sandboxLevel } : {}),
+          },
+        });
+        throw new Error(`Workspace write denied: ${check.reason}`);
+      }
+    }
+
+    try {
+      const { result, meta } = await fn();
+      this.callbacks.recordWorkspaceAudit?.({
+        kind,
+        scopeId: session.scopeId,
+        actor: session.actor,
+        action,
+        allowed: true,
+        reason: 'ok',
+        meta: { ...baseMeta, ...meta },
+      });
+      return result;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.callbacks.recordWorkspaceAudit?.({
+        kind,
+        scopeId: session.scopeId,
+        actor: session.actor,
+        action,
+        allowed: false,
+        reason: msg,
+        meta: baseMeta,
+      });
+      throw error;
+    }
+  }
+
+  async callTool(
+    session: SessionState,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<ToolContentBlock[]> {
+    const scopeId = session.scopeId;
+    const mapper = this.contextStore.getMapper(scopeId);
+
+    switch (name) {
+      case 'search_chat_messages': {
+        const kindRaw = asStr(args.kind);
+        const kind = kindRaw === 'text' || kindRaw === 'image' || kindRaw === 'file' || kindRaw === 'forward' || kindRaw === 'reply'
+          ? kindRaw
+          : 'all';
+        const rows = this.contextStore.searchMessages(scopeId, {
+          query: asStr(args.query),
+          user_ref: asStr(args.user_ref),
+          kind,
+          before_msg_ref: asStr(args.before_msg_ref),
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+        });
+        return [{ type: 'text', text: JSON.stringify({ count: rows.length, messages: rows }, null, 2) }];
+      }
+
+      case 'get_chat_message': {
+        const msgRef = asStr(args.msg_ref);
+        if (!msgRef) throw new Error('msg_ref is required');
+        const detail = await this.contextStore.getMessageAsync(scopeId, msgRef);
+        return [{ type: 'text', text: JSON.stringify(detail, null, 2) }];
+      }
+
+      case 'list_chat_members': {
+        const members = await this.contextStore.listMembers(scopeId, {
+          query: asStr(args.query),
+          only_active: args.only_active === true,
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+        });
+        return [{ type: 'text', text: JSON.stringify({ count: members.length, members }, null, 2) }];
+      }
+
+      case 'list_chat_assets': {
+        const kindRaw = asStr(args.kind);
+        const kind = kindRaw === 'image' || kindRaw === 'file' || kindRaw === 'forward' ? kindRaw : 'all';
+        const assets = await this.contextStore.listAssets(scopeId, {
+          kind,
+          user_ref: asStr(args.user_ref),
+          query: asStr(args.query),
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+        });
+        return [{ type: 'text', text: JSON.stringify({ count: assets.length, assets }, null, 2) }];
+      }
+
+      case 'read_chat_asset': {
+        const assetRef = asStr(args.asset_ref);
+        if (!assetRef) throw new Error('asset_ref is required');
+        const res = await this.contextStore.readAsset(scopeId, assetRef);
+        if (res.kind === 'image' && res.inline_base64) {
+          const { inline_base64, ...meta } = res;
+          return [
+            { type: 'text', text: JSON.stringify(meta, null, 2) },
+            { type: 'image', data: inline_base64, mimeType: res.mime_type },
+          ];
+        }
+        return [{ type: 'text', text: JSON.stringify(res, null, 2) }];
+      }
+
+      case 'list_workspace_files': {
+        const subdir = asStr(args.subdir) ?? '.';
+        return await this.runAuditedWorkspaceOp(session, 'workspace_read', 'list_workspace_files', { subdir }, async () => {
+          const files = await this.contextStore.listWorkspaceFiles(scopeId, subdir);
+          return {
+            result: [{ type: 'text', text: JSON.stringify({ count: files.length, files }, null, 2) }],
+            meta: { count: files.length },
+          };
+        });
+      }
+
+      case 'read_workspace_file': {
+        const relPath = asStr(args.path) ?? '';
+        const startLine = typeof args.start_line === 'number' ? args.start_line : undefined;
+        const maxLines = typeof args.max_lines === 'number' ? args.max_lines : undefined;
+        return await this.runAuditedWorkspaceOp(
+          session,
+          'workspace_read',
+          'read_workspace_file',
+          { path: relPath, ...(startLine !== undefined ? { start_line: startLine } : {}), ...(maxLines !== undefined ? { max_lines: maxLines } : {}) },
+          async () => {
+            if (!relPath) throw new Error('path is required');
+            const res = await this.contextStore.readWorkspaceFile(scopeId, relPath, { startLine, maxLines });
+            if (res.kind === 'image' && res.inline_base64) {
+              const { inline_base64, ...meta } = res;
+              return {
+                result: [
+                  { type: 'text', text: JSON.stringify(meta, null, 2) },
+                  { type: 'image', data: inline_base64, mimeType: res.mime_type },
+                ],
+                meta: { kind: res.kind, bytes: res.bytes },
+              };
+            }
+            return {
+              result: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+              meta: { kind: res.kind, bytes: res.bytes },
+            };
+          },
+        );
+      }
+
+      case 'find_workspace_files': {
+        const subdir = asStr(args.subdir) ?? '.';
+        const pattern = asStr(args.pattern);
+        const extension = asStr(args.extension);
+        const maxDepth = typeof args.max_depth === 'number' ? args.max_depth : undefined;
+        const limit = typeof args.limit === 'number' ? args.limit : undefined;
+        return await this.runAuditedWorkspaceOp(
+          session,
+          'workspace_read',
+          'find_workspace_files',
+          { subdir, ...(pattern ? { pattern } : {}), ...(extension ? { extension } : {}) },
+          async () => {
+            const files = await this.contextStore.findWorkspaceFiles(scopeId, { subdir, pattern, extension, maxDepth, limit });
+            return {
+              result: [{ type: 'text', text: JSON.stringify({ count: files.length, files }, null, 2) }],
+              meta: { count: files.length },
+            };
+          },
+        );
+      }
+
+      case 'search_workspace_files': {
+        const query = asStr(args.query) ?? '';
+        const subdir = asStr(args.subdir) ?? '.';
+        const filePattern = asStr(args.file_pattern);
+        const isRegex = args.is_regex === true;
+        const caseSensitive = args.case_sensitive === true;
+        const contextLines = typeof args.context_lines === 'number' ? args.context_lines : undefined;
+        const limit = typeof args.limit === 'number' ? args.limit : undefined;
+        return await this.runAuditedWorkspaceOp(
+          session,
+          'workspace_read',
+          'search_workspace_files',
+          { query: query.slice(0, 120), subdir, ...(filePattern ? { file_pattern: filePattern } : {}), is_regex: isRegex },
+          async () => {
+            const res = await this.contextStore.searchWorkspaceFiles(scopeId, {
+              query,
+              subdir,
+              filePattern,
+              isRegex,
+              caseSensitive,
+              contextLines,
+              limit,
+            });
+            return {
+              result: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+              meta: { files_scanned: res.files_scanned, total_matches: res.total_matches, truncated: res.truncated },
+            };
+          },
+        );
+      }
+
+      case 'stat_workspace_file': {
+        const relPath = asStr(args.path) ?? '';
+        return await this.runAuditedWorkspaceOp(session, 'workspace_read', 'stat_workspace_file', { path: relPath }, async () => {
+          if (!relPath) throw new Error('path is required');
+          const res = await this.contextStore.statWorkspaceFile(scopeId, relPath);
+          return {
+            result: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            meta: { type: res.type, bytes: res.bytes },
+          };
+        });
+      }
+
+      case 'write_workspace_file': {
+        const relPath = asStr(args.path) ?? '';
+        const modeRaw = asStr(args.mode);
+        const mode = modeRaw === 'create_only' || modeRaw === 'append' ? modeRaw : 'overwrite';
+        const encRaw = asStr(args.encoding);
+        if (encRaw !== undefined && encRaw !== 'utf8' && encRaw !== 'base64') {
+          throw new Error('encoding must be "utf8" or "base64"');
+        }
+        const encoding = encRaw === 'base64' ? 'base64' : 'utf8';
+        const content = typeof args.content === 'string' ? args.content : '';
+        return await this.runAuditedWorkspaceOp(
+          session,
+          'workspace_write',
+          'write_workspace_file',
+          { path: relPath, mode, encoding },
+          async () => {
+            if (!relPath) throw new Error('path is required');
+            if (typeof args.content !== 'string') throw new Error('content must be a string');
+            const res = await this.contextStore.writeWorkspaceFile(scopeId, { path: relPath, content, mode, encoding });
+            return {
+              result: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+              meta: { created: res.created, encoding: res.encoding, bytes: res.bytes, previous_bytes: res.previous_bytes, sha256: res.sha256 },
+            };
+          },
+        );
+      }
+
+      case 'edit_workspace_file': {
+        const relPath = asStr(args.path) ?? '';
+        const target = typeof args.target === 'string' ? args.target : '';
+        const replacement = typeof args.replacement === 'string' ? args.replacement : '';
+        const replaceAll = args.replace_all === true;
+        return await this.runAuditedWorkspaceOp(
+          session,
+          'workspace_write',
+          'edit_workspace_file',
+          { path: relPath, replace_all: replaceAll },
+          async () => {
+            if (!relPath) throw new Error('path is required');
+            if (!target) throw new Error('target is required');
+            if (typeof args.replacement !== 'string') throw new Error('replacement must be a string');
+            const res = await this.contextStore.editWorkspaceFile(scopeId, { path: relPath, target, replacement, replaceAll });
+            return {
+              result: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+              meta: { replacements: res.replacements, bytes: res.bytes, previous_bytes: res.previous_bytes, sha256: res.sha256 },
+            };
+          },
+        );
+      }
+
+      case 'delete_workspace_file': {
+        const relPath = asStr(args.path) ?? '';
+        return await this.runAuditedWorkspaceOp(session, 'workspace_write', 'delete_workspace_file', { path: relPath }, async () => {
+          if (!relPath) throw new Error('path is required');
+          const res = await this.contextStore.deleteWorkspaceFile(scopeId, relPath);
+          return {
+            result: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+            meta: { previous_bytes: res.previous_bytes },
+          };
+        });
+      }
+
+      case 'make_workspace_dir': {
+        const relPath = asStr(args.path) ?? '';
+        return await this.runAuditedWorkspaceOp(session, 'workspace_write', 'make_workspace_dir', { path: relPath }, async () => {
+          if (!relPath) throw new Error('path is required');
+          const res = await this.contextStore.makeWorkspaceDir(scopeId, relPath);
+          return {
+            result: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
+          };
+        });
+      }
+
+      case 'list_qq_faces': {
+        const faces = listKnownFaces(asStr(args.query) ?? '', typeof args.limit === 'number' ? args.limit : 60);
+        return [{ type: 'text', text: JSON.stringify({ count: faces.length, faces }, null, 2) }];
+      }
+
+      case 'send_message': {
+        const replyRef = asStr(args.reply_to_msg_ref);
+        let replyToMsgId: string | undefined;
+        let replyToText: string | undefined;
+        if (replyRef) {
+          replyToMsgId = mapper.resolveMessageId(replyRef);
+          if (!replyToMsgId) {
+            throw new Error(`Unknown reply_to_msg_ref: ${replyRef}`);
+          }
+          replyToText = this.contextStore.getMessage(scopeId, replyRef).message?.text;
+        }
+        const targetUserId = session.triggerInbound?.userId ?? session.actor?.userId;
+        const resolved = await this.resolveInputSegments(scopeId, args.segments);
+        if (resolved.plainTextChars > QQ_SINGLE_MESSAGE_MAX_CHARS) {
+          const mdSuffix = resolved.markdownStripped
+            ? ` 另外检测到并禁止使用 Markdown 符号（${formatMarkdownKindsZh(resolved.detectedMarkdownKinds)}），请一律改用纯文本。`
+            : '';
+          throw new Error(
+            `单条 send_message 回复正文共 ${resolved.plainTextChars} 字，超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字上限，本次消息未发送。请优先精简为 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字以内的简洁口语回复；如确实需要表达较多内容，请拆成多条短消息分次调用 send_message，或改用 send_forward_bundle 创建回复容器发送。${mdSuffix}`,
+          );
+        }
+        const sendRes = await this.callbacks.sendSegments({
+          scopeId,
+          segments: resolved.segments,
+          summaryText: resolved.summaryText,
+          replyToMsgId,
+          replyToText,
+          targetUserId,
+        });
+        if (!sendRes.sent) {
+          throw new Error(sendRes.reason ?? 'Message send failed or was blocked');
+        }
+        session.turnSentCount += 1;
+        const msgRef = sendRes.messageId ? mapper.toMsgRef(sendRes.messageId) : undefined;
+        const markdownNotice = resolved.markdownStripped
+          ? `检测到回复包含 Markdown 符号（${formatMarkdownKindsZh(resolved.detectedMarkdownKinds)}），已自动清理为纯文本后发出。QQ 聊天严禁使用 Markdown 符号，请后续直接输出纯文本。`
+          : undefined;
+        return [{
+          type: 'text',
+          text: JSON.stringify({
+            sent: true,
+            ...(msgRef ? { msg_ref: msgRef } : {}),
+            ...(resolved.markdownStripped ? { markdown_stripped: true, notice: markdownNotice } : {}),
+          }),
+        }];
+      }
+
+      case 'send_forward_bundle': {
+        if (!Array.isArray(args.items) || args.items.length === 0) {
+          throw new Error('items must be a non-empty array');
+        }
+        const nodes: ForwardNode[] = [];
+        const summaryLines: string[] = [];
+        const referenceTexts = new Map<string, string>();
+        let anyMarkdownStripped = false;
+        const detectedMarkdownKinds = new Set<string>();
+
+        for (const rawItem of args.items.slice(0, 30)) {
+          const item = asPlainObj(rawItem);
+          const msgRef = asStr(item.msg_ref);
+          if (msgRef) {
+            const rawId = mapper.resolveMessageId(msgRef);
+            if (!rawId) throw new Error(`Unknown msg_ref in forward bundle: ${msgRef}`);
+            nodes.push({ type: 'node', data: { id: rawId } });
+            const referenceText = this.contextStore.getForwardReferenceText(scopeId, msgRef);
+            if (referenceText !== undefined) {
+              referenceTexts.set(rawId, referenceText);
+              if (referenceText) summaryLines.push(referenceText);
+            }
+            continue;
+          }
+
+          const userRef = asStr(item.user_ref) ?? 'bot';
+          const uid = mapper.resolveUserId(userRef);
+          if (!uid) throw new Error(`Unknown user_ref in forward bundle: ${userRef}`);
+          const nickname = asStr(item.sender_name) ?? (userRef === 'bot' ? 'Susuro(Bot)' : userRef);
+          const resolved = await this.resolveInputSegments(scopeId, item.segments);
+          if (resolved.markdownStripped) {
+            anyMarkdownStripped = true;
+            for (const kind of resolved.detectedMarkdownKinds) detectedMarkdownKinds.add(kind);
+          }
+          nodes.push({
+            type: 'node',
+            data: {
+              user_id: String(uid),
+              nickname,
+              content: resolved.segments,
+            },
+          });
+          summaryLines.push(resolved.summaryText);
+        }
+
+        const targetUserId = session.triggerInbound?.userId ?? session.actor?.userId;
+        const sendRes = await this.callbacks.sendForwardBundle({
+          scopeId,
+          nodes,
+          summaryText: summaryLines.join('\n'),
+          forwardReferenceTexts: Object.fromEntries(referenceTexts),
+          targetUserId,
+        });
+        if (!sendRes.sent) {
+          throw new Error(sendRes.reason ?? 'Forward bundle send failed or was blocked');
+        }
+        session.turnSentCount += 1;
+        const msgRef = sendRes.messageId ? mapper.toMsgRef(sendRes.messageId) : undefined;
+        const markdownNotice = anyMarkdownStripped
+          ? `检测到合并转发节点包含 Markdown 符号（${formatMarkdownKindsZh([...detectedMarkdownKinds])}），已自动清理为纯文本后发出。QQ 聊天严禁使用 Markdown 符号，请后续直接输出纯文本。`
+          : undefined;
+        return [{
+          type: 'text',
+          text: JSON.stringify({
+            sent: true,
+            node_count: nodes.length,
+            ...(msgRef ? { msg_ref: msgRef } : {}),
+            ...(anyMarkdownStripped ? { markdown_stripped: true, notice: markdownNotice } : {}),
+          }),
+        }];
+      }
+
+      case 'send_file': {
+        const targetUserId = session.triggerInbound?.userId ?? session.actor?.userId;
+        const resolved = await this.contextStore.resolveOutboundFile(scopeId, {
+          assetRef: asStr(args.asset_ref),
+          workspacePath: asStr(args.workspace_path),
+          name: asStr(args.name),
+        });
+        const sendRes = await this.callbacks.sendFile({
+          scopeId,
+          fileDataUri: resolved.base64DataUri,
+          fileName: resolved.fileName,
+          bytes: resolved.bytes,
+          targetUserId,
+        });
+        if (!sendRes.sent) {
+          throw new Error(sendRes.reason ?? 'File send failed or was blocked');
+        }
+        session.turnSentCount += 1;
+        return [{
+          type: 'text',
+          text: JSON.stringify({ sent: true, file_name: sendRes.fileName ?? resolved.fileName, bytes: resolved.bytes }),
+        }];
+      }
+
+      default:
+        throw new Error(`Unknown tool: ${name}`);
+    }
+  }
+}

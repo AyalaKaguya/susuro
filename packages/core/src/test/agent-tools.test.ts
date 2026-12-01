@@ -1,0 +1,1403 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import type { AcpDriver, AcpPromptImage, AcpPromptResult, AcpSessionCreateOptions, AcpSessionHandle } from '../acp/client.js';
+import { AcpBridge } from '../bridge/bridge.js';
+import type { ChatMcpServer } from '../bridge/chat-mcp-server.js';
+import { ContextBuffer } from '../bridge/context-buffer.js';
+import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
+import { ConfigService } from '../infra/config/service.js';
+import { AwarenessEngine } from '../infra/awareness/engine.js';
+import { FirewallEngine } from '../infra/firewall/engine.js';
+import { PermissionEngine } from '../infra/permission/engine.js';
+import { SandboxManager } from '../infra/sandbox/manager.js';
+import type { OneBotClient, OneBotQueryAction, QQActionResult } from '../onebot/client.js';
+import { parseMessageContent, type QQAction, type QQInbound, type RecordData } from '../onebot/protocol.js';
+import { faceIdToName, faceNameToId, listKnownFaces, replaceFaceIdsInText } from '../onebot/qq-faces.js';
+
+class MockOneBot extends EventEmitter {
+  readonly sent: Array<{ scopeId: string; action: QQAction }> = [];
+  readonly ownIds = new Set<string>();
+  forwardPayload: RecordData | undefined;
+
+  isOwnMessage(groupId: string, messageId: string): boolean {
+    return this.ownIds.has(`${groupId}:${messageId}`);
+  }
+
+  async query(action: OneBotQueryAction, params: RecordData = {}): Promise<unknown> {
+    if (action === 'get_group_info') {
+      return { group_id: params.group_id, group_name: '测试研发群', member_count: 12 };
+    }
+    if (action === 'get_group_member_list') {
+      return [
+        { user_id: 20001, nickname: '张三', card: '张三Dev', role: 'member' },
+        { user_id: 20002, nickname: '李四', role: 'admin' },
+      ];
+    }
+    if (action === 'get_group_root_files') {
+      return {
+        files: [
+          {
+            file_id: 'gf-root-1',
+            busid: 102,
+            file_name: 'release-notes.txt',
+            file_size: 128,
+            uploader: 20002,
+            upload_time: Math.floor(Date.now() / 1000),
+          },
+        ],
+      };
+    }
+    if (action === 'get_forward_msg') {
+      return this.forwardPayload;
+    }
+    return undefined;
+  }
+
+  async send(groupId: string, requested: QQAction): Promise<QQActionResult> {
+    this.sent.push({ scopeId: groupId, action: requested });
+    const messageId = `out-${this.sent.length}`;
+    this.ownIds.add(`${groupId}:${messageId}`);
+    return {
+      groupId,
+      action: requested.action,
+      echo: `echo-${this.sent.length}`,
+      outcome: 'confirmed',
+      messageId,
+      retcode: 0,
+    };
+  }
+}
+
+async function callMcpHttp(
+  url: string,
+  headers: Record<string, string>,
+  method: string,
+  params: Record<string, unknown> = {},
+  chatMcp?: ChatMcpServer,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const rawBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: rawBody,
+    });
+    const body = (await res.json()) as Record<string, unknown>;
+    return { status: res.status, body };
+  } catch (err) {
+    // Restricted sandboxes may block loopback TCP connect (EACCES); verify same envelope handler directly.
+    if (chatMcp) {
+      const envRes = await chatMcp.handleRpcEnvelope({
+        method: 'POST',
+        url: '/mcp',
+        authorization: headers.Authorization,
+        sessionToken: headers['X-Susuro-Session'],
+        rawBody,
+      });
+      return { status: envRes.status, body: (envRes.body ?? {}) as Record<string, unknown> };
+    }
+    throw err;
+  }
+}
+
+test('QQ faces map IDs <-> names and parseMessageContent renders readable face names', () => {
+  assert.equal(faceIdToName('14'), '微笑');
+  assert.equal(faceIdToName(179), 'doge');
+  assert.equal(faceIdToName('999999'), '表情#999999');
+
+  assert.equal(faceNameToId('微笑'), '14');
+  assert.equal(faceNameToId('狗头'), '179');
+  assert.equal(faceNameToId('[表情:点赞]'), '76');
+  assert.equal(faceNameToId('不存在的表情XYZ'), undefined);
+
+  assert.equal(replaceFaceIdsInText('早安 [表情:14] [表情:179]'), '早安 [表情:微笑] [表情:doge]');
+
+  const faces = listKnownFaces('狗头', 10);
+  assert.equal(faces.length, 1);
+  assert.equal(faces[0]?.name, 'doge');
+  assert.equal('id' in (faces[0] as Record<string, unknown>), false);
+
+  const parsed = parseMessageContent('[CQ:face,id=14] [CQ:image,file=pic.png,url=https://example.com/a.png]', 100000005);
+  assert.ok(parsed.text.includes('[表情:微笑]'));
+  assert.equal(parsed.text.includes('[表情:14]'), false);
+  assert.equal(parsed.images.length, 1);
+  assert.equal(parsed.images[0]?.url, 'https://example.com/a.png');
+});
+
+test('OpaqueIdMapper and ContextBuffer eliminate raw QQ, group, and message IDs from prompts', () => {
+  const mapper = new OpaqueIdMapper('100000001', 100000005);
+  assert.equal(mapper.toUserRef(100000005), 'bot');
+  const u1 = mapper.toUserRef(20001);
+  const m1 = mapper.toMsgRef('raw-msg-888');
+  assert.equal(u1, 'u1');
+  assert.equal(m1, 'm1');
+  assert.equal(mapper.resolveUserId('u1'), 20001);
+  assert.equal(mapper.resolveMessageId('m1'), 'raw-msg-888');
+
+  const cfgSvc = new ConfigService({
+    env: {
+      ONEBOT_URL: 'ws://127.0.0.1:3001/',
+      QQ_BOT_ID: '100000005',
+      QQ_GROUP_IDS: '100000001',
+    },
+  });
+  const buf = new ContextBuffer('100000001', 100000005, cfgSvc.get().bridge, mapper);
+
+  const inboundPrev: QQInbound = {
+    kind: 'message',
+    groupId: '100000001',
+    userId: 20001,
+    botId: 100000005,
+    messageId: 'raw-msg-888',
+    sender: { nickname: 'Alice', role: 'member' },
+    segments: [{ type: 'text', data: { text: '群100000001里 @20002 [CQ:face,id=14]' } }],
+    text: '群 100000001 里 @20002 [表情:14]',
+    directText: '群 100000001 里 @20002 [表情:14]',
+    mentionedUserIds: [20002],
+    isAtBot: false,
+    hasForward: false,
+    imageCount: 0,
+    faceIds: ['14'],
+    ts: 1_700_000_000_000,
+    trust: 'NORMAL',
+  };
+  buf.appendUser(inboundPrev, 'Alice');
+
+  const inboundTrigger: QQInbound = {
+    kind: 'message',
+    groupId: '100000001',
+    userId: 20002,
+    botId: 100000005,
+    messageId: 'raw-msg-999',
+    sender: { nickname: 'Bob', role: 'admin' },
+    segments: [],
+    text: '@100000005 看一下',
+    directText: '看一下',
+    replyToMsgId: 'raw-msg-888',
+    mentionedUserIds: [100000005],
+    isAtBot: true,
+    hasForward: false,
+    imageCount: 0,
+    faceIds: [],
+    ts: 1_700_000_005_000,
+    trust: 'NORMAL',
+  };
+
+  const { prompt } = buf.formatInboundPrompt(inboundTrigger, {
+    includeSystem: true,
+    fullSnapshot: true,
+    awarenessSection: '群聊: 测试群 (100000001)\n近期发言成员: Alice(QQ:20001)',
+    speakerLabel: 'Bob',
+    roleName: 'group_admin',
+    assetRefs: ['a1'],
+  });
+
+  assert.equal(prompt.includes('100000001'), false);
+  assert.equal(prompt.includes('20001'), false);
+  assert.equal(prompt.includes('20002'), false);
+  assert.equal(prompt.includes('100000005'), false);
+  assert.equal(prompt.includes('raw-msg-888'), false);
+  assert.equal(prompt.includes('raw-msg-999'), false);
+  assert.ok(prompt.includes('[表情:微笑]'));
+  assert.ok(prompt.includes('u1'));
+  assert.ok(prompt.includes('u2'));
+  assert.ok(prompt.includes('m1'));
+  assert.ok(prompt.includes('a1'));
+});
+
+test('PermissionEngine permits built-in susuro_chat MCP for non-blocked roles while blocking native tools', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-perm-mcp-'));
+  try {
+    const configService = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'nonexistent.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const perm = new PermissionEngine(configService);
+    const mcpReq = {
+      sessionId: 's1',
+      toolCall: {
+        toolCallId: 'tc-mcp-1',
+        kind: 'other' as const,
+        title: 'susuro_chat/search_chat_messages',
+        rawInput: { server: 'susuro_chat', tool: 'search_chat_messages' },
+      },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+      ],
+    };
+    const nativeShellReq = {
+      sessionId: 's1',
+      toolCall: { toolCallId: 'tc-sh-1', kind: 'execute' as const, title: 'Run shell', name: 'bash' },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+      ],
+    };
+
+    assert.equal(perm.evaluateToolPermission({ scopeId: '100000001', actor: { scopeId: '100000001', userId: 20001 } }, mcpReq).allowed, true);
+    assert.equal(perm.evaluateToolPermission({ scopeId: '100000001', actor: { scopeId: '100000001', userId: 20001 } }, nativeShellReq).allowed, false);
+    assert.equal(
+      perm.evaluateToolPermission(
+        { scopeId: '100000001', actor: { scopeId: '100000001', userId: 20001, qqRole: undefined } },
+        { ...mcpReq },
+      ).allowed,
+      true,
+    );
+
+    const cfgWithBlocked = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'blocked.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    await writeFile(path.join(tmpDir, 'blocked.toml'), '\n[permissions.user_roles]\n"99999" = "blocked"\n', 'utf8');
+    cfgWithBlocked.reload();
+    const permBlocked = new PermissionEngine(cfgWithBlocked);
+    assert.equal(
+      permBlocked.evaluateToolPermission({ scopeId: '100000001', actor: { scopeId: '100000001', userId: 99999 } }, mcpReq).allowed,
+      false,
+    );
+    await perm.audit.flush();
+    await permBlocked.audit.flush();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, forward read, and rich outbound composition', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-mcp-'));
+  let bridge: AcpBridge | undefined;
+  let perm: PermissionEngine | undefined;
+  try {
+    const configService = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'nonexistent.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        ONEBOT_ACCESS_TOKEN: 'secret-onebot-token-9876',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const onebot = new MockOneBot();
+    onebot.forwardPayload = {
+      messages: [
+        {
+          sender: { user_id: 20001, nickname: '张三' },
+          time: 1700000100,
+          content: [{ type: 'text', data: { text: '合并内容1 ' } }, { type: 'face', data: { id: '271' } }],
+        },
+        {
+          sender: { user_id: 20002, nickname: '李四' },
+          time: 1700000110,
+          content: [{ type: 'image', data: { file: 'nested.png', url: 'https://example.com/nested.png' } }],
+        },
+      ],
+    };
+
+    perm = new PermissionEngine(configService);
+    const firewall = new FirewallEngine(configService, perm.audit);
+    const awareness = new AwarenessEngine(configService, onebot as unknown as OneBotClient);
+    const sandbox = new SandboxManager(() => configService.get().sandbox, perm.audit);
+
+    let capturedMcpUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let createdSessionOpts: AcpSessionCreateOptions | undefined;
+
+    let promptError: unknown;
+    const mockAcp: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        createdSessionOpts = options;
+        const srv = options?.mcpServers?.[0];
+        if (srv) {
+          capturedMcpUrl = srv.url;
+          capturedHeaders = Object.fromEntries(srv.headers.map(h => [h.name, h.value]));
+        }
+        return { sessionId: 'acp-sess-1' };
+      },
+      async promptSession(): Promise<AcpPromptResult> {
+        try {
+        assert.ok(capturedMcpUrl.startsWith('http://127.0.0.1:'));
+
+        const invokeMcp = (
+          method: string,
+          params: Record<string, unknown> = {},
+          hdrs: Record<string, string> = capturedHeaders,
+        ) => callMcpHttp(capturedMcpUrl, hdrs, method, params, bridge?.chatMcp);
+
+        // 1. Unauthorized without token
+        const unauth = await invokeMcp('tools/list', {}, {});
+        assert.equal(unauth.status, 401);
+
+        // 2. List tools
+        const listed = await invokeMcp('tools/list');
+        assert.equal(listed.status, 200);
+        const tools = ((listed.body.result as Record<string, unknown>).tools as Array<{ name: string }>).map(t => t.name);
+        assert.equal(tools.length, 18);
+        assert.ok(tools.includes('send_message'));
+        assert.ok(tools.includes('send_forward_bundle'));
+        assert.ok(tools.includes('send_file'));
+        assert.ok(tools.includes('search_workspace_files'));
+        assert.ok(tools.includes('write_workspace_file'));
+
+        // 3. Context search & member list (verify zero raw ID leakage)
+        const searchRes = await invokeMcp('tools/call', {
+          name: 'search_chat_messages',
+          arguments: { query: '帮忙' },
+        });
+        const searchText = (((searchRes.body.result as Record<string, unknown>).content as Array<{ text: string }>)[0]!).text;
+        assert.equal(searchText.includes('20001'), false);
+        assert.equal(searchText.includes('100000001'), false);
+        assert.equal(searchText.includes('raw-msg-101'), false);
+        assert.ok(searchText.includes('m1'));
+        assert.ok(searchText.includes('u1'));
+
+        const membersRes = await invokeMcp('tools/call', {
+          name: 'list_chat_members',
+          arguments: {},
+        });
+        const membersText = (((membersRes.body.result as Record<string, unknown>).content as Array<{ text: string }>)[0]!).text;
+        assert.equal(membersText.includes('20001'), false);
+        assert.equal(membersText.includes('20002'), false);
+        assert.ok(membersText.includes('张三Dev'));
+
+        // 4. Read forward asset -> resolves sender IDs and face names
+        const assetsRes = await invokeMcp('tools/call', {
+          name: 'list_chat_assets',
+          arguments: { kind: 'all' },
+        });
+        const assetsJson = JSON.parse((((assetsRes.body.result as Record<string, unknown>).content as Array<{ text: string }>)[0]!).text) as {
+          assets: Array<{ asset_ref: string; kind: string; name: string }>;
+        };
+        const fwdAsset = assetsJson.assets.find(a => a.kind === 'forward');
+        assert.ok(fwdAsset);
+
+        const readFwd = await invokeMcp('tools/call', {
+          name: 'read_chat_asset',
+          arguments: { asset_ref: fwdAsset.asset_ref },
+        });
+        const readFwdText = (((readFwd.body.result as Record<string, unknown>).content as Array<{ text: string }>)[0]!).text;
+        assert.equal(readFwdText.includes('20001'), false);
+        assert.equal(readFwdText.includes('20002'), false);
+        assert.ok(readFwdText.includes('[表情:吃瓜]'));
+
+        // 5. Workspace listing/reading + traversal rejection
+        const wsList = await invokeMcp('tools/call', {
+          name: 'list_workspace_files',
+          arguments: {},
+        });
+        const wsListText = (((wsList.body.result as Record<string, unknown>).content as Array<{ text: string }>)[0]!).text;
+        assert.ok(wsListText.includes('preview.png'));
+        assert.ok(wsListText.includes('report.txt'));
+
+        const traversalRead = await invokeMcp('tools/call', {
+          name: 'read_workspace_file',
+          arguments: { path: '../outside.txt' },
+        });
+        assert.equal((traversalRead.body.result as Record<string, unknown>).isError, true);
+
+        // 6. Send custom rich message with @u1, face "微笑", image from workspace, explicit reply m1
+        const sendRich = await invokeMcp('tools/call', {
+          name: 'send_message',
+          arguments: {
+            reply_to_msg_ref: 'm1',
+            segments: [
+              { type: 'at', user_ref: 'u1' },
+              { type: 'text', text: ' 你好 ' },
+              { type: 'face', name: '微笑' },
+              { type: 'image', workspace_path: 'preview.png' },
+            ],
+          },
+        });
+        assert.equal((sendRich.body.result as Record<string, unknown>).isError, false, JSON.stringify(sendRich.body));
+
+        // 7. Send custom forward bundle + block DLP inside forward bundle
+        const dlpBundle = await invokeMcp('tools/call', {
+          name: 'send_forward_bundle',
+          arguments: {
+            items: [
+              {
+                sender_name: 'Susuro',
+                segments: [{ type: 'text', text: 'leak: secret-onebot-token-9876' }],
+              },
+            ],
+          },
+        });
+        assert.equal((dlpBundle.body.result as Record<string, unknown>).isError, true, JSON.stringify(dlpBundle.body));
+
+        const okBundle = await invokeMcp('tools/call', {
+          name: 'send_forward_bundle',
+          arguments: {
+            items: [
+              { msg_ref: 'm1' },
+              {
+                sender_name: 'Susuro 总结',
+                user_ref: 'bot',
+                segments: [{ type: 'text', text: '第一段详细说明' }, { type: 'face', name: '666' }],
+              },
+            ],
+          },
+        });
+        assert.equal((okBundle.body.result as Record<string, unknown>).isError, false, JSON.stringify(okBundle.body));
+
+        // 8. Send workspace file + reject path traversal
+        const badFile = await invokeMcp('tools/call', {
+          name: 'send_file',
+          arguments: { workspace_path: '../outside.txt' },
+        });
+        assert.equal((badFile.body.result as Record<string, unknown>).isError, true, JSON.stringify(badFile.body));
+
+        const okFile = await invokeMcp('tools/call', {
+          name: 'send_file',
+          arguments: { workspace_path: 'report.txt', name: 'summary.txt' },
+        });
+        assert.equal((okFile.body.result as Record<string, unknown>).isError, false, JSON.stringify(okFile.body));
+
+        // Non-empty text returned here MUST be suppressed by ConversationLoop because MCP already sent!
+        return { outputText: '这段兜底文本不应再次发送', stopReason: 'end_turn', toolCalls: [] };
+        } catch (err) {
+          promptError = err;
+          throw err;
+        }
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+
+    // Prepare workspace sample files before turn runs
+    const ws = await sandbox.workspaces.ensureWorkspace('100000001');
+    await mkdir(ws.workspaceDir, { recursive: true });
+    await writeFile(path.join(ws.rootDir, 'outside.txt'), 'secret-outside', 'utf8');
+    await writeFile(path.join(ws.workspaceDir, 'preview.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    await writeFile(path.join(ws.workspaceDir, 'report.txt'), 'hello report', 'utf8');
+
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge.start();
+
+    const parsedTrigger = parseMessageContent(
+      '@100000005 [CQ:forward,id=fwd-100] 请帮忙处理 [CQ:face,id=14]',
+      100000005,
+    );
+    onebot.emit('inbound', {
+      kind: 'message',
+      groupId: '100000001',
+      userId: 20001,
+      botId: 100000005,
+      messageId: 'raw-msg-101',
+      sender: { nickname: '张三', role: 'member' },
+      segments: parsedTrigger.segments,
+      text: parsedTrigger.text,
+      directText: parsedTrigger.directText,
+      mentionedUserIds: [100000005],
+      isAtBot: true,
+      hasForward: true,
+      imageCount: 0,
+      faceIds: parsedTrigger.faceIds,
+      images: parsedTrigger.images,
+      files: parsedTrigger.files,
+      forwards: parsedTrigger.forwards,
+      ts: Date.now(),
+      trust: 'NORMAL',
+    } satisfies QQInbound);
+
+    // Wait for async queue turn completion
+    for (let i = 0; i < 80; i++) {
+      const st = bridge.getLoopStatus('100000001');
+      if (onebot.sent.length >= 3 && st.turnCount >= 1 && !st.busy) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    assert.ifError(promptError);
+    assert.ok(createdSessionOpts?.cwd?.includes('group_100000001'));
+    assert.equal(onebot.sent.length, 3);
+
+    // Verify 1: send_group_msg with reply + at + text + face + image(base64://)
+    const msgCall = onebot.sent[0]!.action;
+    assert.equal(msgCall.action, 'send_group_msg');
+    if (msgCall.action === 'send_group_msg') {
+      assert.deepEqual(msgCall.params.message[0], { type: 'reply', data: { id: 'raw-msg-101' } });
+      assert.deepEqual(msgCall.params.message[1], { type: 'at', data: { qq: '20001' } });
+      assert.deepEqual(msgCall.params.message[3], { type: 'face', data: { id: '14' } });
+      assert.equal(msgCall.params.message[4]?.type, 'image');
+      assert.ok(msgCall.params.message[4]?.data.file?.startsWith('base64://'));
+    }
+
+    // Verify 2: send_group_forward_msg with existing node + custom node
+    const fwdCall = onebot.sent[1]!.action;
+    assert.equal(fwdCall.action, 'send_group_forward_msg');
+    if (fwdCall.action === 'send_group_forward_msg') {
+      assert.equal(fwdCall.params.messages.length, 2);
+      assert.deepEqual(fwdCall.params.messages[0], { type: 'node', data: { id: 'raw-msg-101' } });
+      assert.ok('content' in fwdCall.params.messages[1]!.data);
+    }
+
+    // Verify 3: upload_group_file
+    const fileCall = onebot.sent[2]!.action;
+    assert.equal(fileCall.action, 'upload_group_file');
+    if (fileCall.action === 'upload_group_file') {
+      assert.equal(fileCall.params.name, 'summary.txt');
+      assert.ok(fileCall.params.file.startsWith('base64://'));
+    }
+  } finally {
+    await bridge?.stop();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AcpBridge hydrates quoted historical image via OneBot get_msg/get_image and attaches native prompt images', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-quoted-img-'));
+  let bridge: AcpBridge | undefined;
+  let perm: PermissionEngine | undefined;
+  try {
+    const samplePngBase64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]).toString('base64');
+    const configService = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'susuro.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const onebot = new MockOneBot();
+    const origQuery = onebot.query.bind(onebot);
+    onebot.query = async (action: OneBotQueryAction, params: RecordData = {}) => {
+      if (action === 'get_msg' && String(params.message_id) === 'hist-img-msg-1') {
+        return {
+          message_id: 'hist-img-msg-1',
+          user_id: 20001,
+          sender: { user_id: 20001, nickname: '张三' },
+          time: 1700000000,
+          message: [{ type: 'image', data: { file: 'quoted-sample.png' } }],
+        };
+      }
+      if (action === 'get_image' && params.file === 'quoted-sample.png') {
+        return { base64: samplePngBase64 };
+      }
+      return await origQuery(action, params);
+    };
+
+    perm = new PermissionEngine(configService);
+    const firewall = new FirewallEngine(configService, perm.audit);
+    const awareness = new AwarenessEngine(configService, onebot as unknown as OneBotClient);
+    const sandbox = new SandboxManager(() => configService.get().sandbox, perm.audit);
+
+    // Seed an earlier image message in awareness (simulating history restored after restart with no asset payload)
+    awareness.ingest({
+      kind: 'message',
+      groupId: '100000001',
+      userId: 20001,
+      botId: 100000005,
+      messageId: 'hist-img-msg-1',
+      sender: { nickname: '张三', role: 'member' },
+      segments: [{ type: 'image', data: {} }],
+      text: '[图片]',
+      directText: '',
+      mentionedUserIds: [],
+      isAtBot: false,
+      hasForward: false,
+      imageCount: 1,
+      faceIds: [],
+      ts: Date.now() - 60_000,
+      trust: 'NORMAL',
+    });
+
+    let capturedMcpUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let capturedPromptText = '';
+    let capturedImages: readonly AcpPromptImage[] | undefined;
+    let listedTools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> = [];
+    let hydratedMsgDetail = '';
+    let promptError: unknown;
+
+    const mockAcp: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        const srv = options?.mcpServers?.[0];
+        if (srv) {
+          capturedMcpUrl = srv.url;
+          capturedHeaders = Object.fromEntries(srv.headers.map(h => [h.name, h.value]));
+        }
+        return { sessionId: 'acp-sess-img-1' };
+      },
+      async promptSession(
+        _sessionId: string,
+        text: string,
+        _callbacks,
+        _signal,
+        images?: readonly AcpPromptImage[],
+      ): Promise<AcpPromptResult> {
+        try {
+          capturedPromptText = text;
+          capturedImages = images;
+          const listed = await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/list', {}, bridge?.chatMcp);
+          listedTools = (listed.body.result as { tools: typeof listedTools }).tools;
+
+          const quotedRefMatch = /\[回复:(m\d+)\]|引用原消息句柄:\s*(m\d+)/u.exec(text);
+          const quotedRef = quotedRefMatch?.[1] ?? quotedRefMatch?.[2];
+          assert.ok(quotedRef, `Expected quoted msg_ref in prompt: ${text}`);
+
+          const msgRes = await callMcpHttp(
+            capturedMcpUrl,
+            capturedHeaders,
+            'tools/call',
+            { name: 'get_chat_message', arguments: { msg_ref: quotedRef } },
+            bridge?.chatMcp,
+          );
+          hydratedMsgDetail = (((msgRes.body.result as Record<string, unknown>).content as Array<{ text: string }>)[0]!).text;
+          const sendRes = await callMcpHttp(
+            capturedMcpUrl,
+            capturedHeaders,
+            'tools/call',
+            {
+              name: 'send_message',
+              arguments: {
+                segments: [{ type: 'text', text: '我看到这张图了。' }],
+              },
+            },
+            bridge?.chatMcp,
+          );
+          assert.equal((sendRes.body.result as Record<string, unknown>).isError, false, JSON.stringify(sendRes.body));
+          return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+        } catch (err) {
+          promptError = err;
+          throw err;
+        }
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge.start();
+
+    const parsedQuoteTrigger = parseMessageContent('[CQ:reply,id=hist-img-msg-1] [CQ:at,qq=100000005] 看看这张图', 100000005);
+    onebot.emit('inbound', {
+      kind: 'message',
+      groupId: '100000001',
+      userId: 20001,
+      botId: 100000005,
+      messageId: 'reply-trigger-2',
+      sender: { nickname: '张三', role: 'member' },
+      segments: parsedQuoteTrigger.segments,
+      text: parsedQuoteTrigger.text,
+      directText: parsedQuoteTrigger.directText,
+      replyToMsgId: 'hist-img-msg-1',
+      mentionedUserIds: [100000005],
+      isAtBot: true,
+      hasForward: false,
+      imageCount: 0,
+      faceIds: [],
+      ts: Date.now(),
+      trust: 'NORMAL',
+    } satisfies QQInbound);
+
+    for (let i = 0; i < 80; i++) {
+      const st = bridge.getLoopStatus('100000001');
+      if (onebot.sent.length >= 1 && st.turnCount >= 1 && !st.busy) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    assert.ifError(promptError);
+    assert.equal(onebot.sent.length, 1);
+    const imgReplyAction = onebot.sent[0]!.action;
+    assert.equal(imgReplyAction.action, 'send_group_msg');
+    if (imgReplyAction.action === 'send_group_msg') {
+      assert.equal(imgReplyAction.params.message.some(seg => seg.type === 'reply'), false);
+    }
+
+    // 1. Verify MCP annotations
+    assert.equal(listedTools.find(t => t.name === 'get_chat_message')?.annotations?.readOnlyHint, true);
+    assert.equal(listedTools.find(t => t.name === 'read_chat_asset')?.annotations?.readOnlyHint, true);
+    assert.equal(listedTools.find(t => t.name === 'send_message')?.annotations?.readOnlyHint, false);
+
+    // 2. Verify native multimodal image attached to promptSession & prompt mentions it
+    assert.ok(capturedImages && capturedImages.length === 1);
+    assert.equal(capturedImages[0]?.data, samplePngBase64);
+    assert.equal(capturedImages[0]?.mimeType, 'image/png');
+    assert.ok(capturedPromptText.includes('已随本轮直接附带图像'));
+
+    // 3. Verify get_chat_message hydrated assets and cached image in workspace inbox/
+    const parsedDetail = JSON.parse(hydratedMsgDetail) as {
+      found: boolean;
+      message?: { assets: Array<{ asset_ref: string; kind: string }> };
+    };
+    assert.equal(parsedDetail.found, true);
+    assert.ok((parsedDetail.message?.assets.length ?? 0) >= 1);
+    assert.equal(parsedDetail.message?.assets[0]?.kind, 'image');
+
+    const ws = await sandbox.workspaces.ensureWorkspace('100000001');
+    const inboxFiles = await readdir(path.join(ws.workspaceDir, 'inbox'));
+    assert.ok(inboxFiles.some(f => f.endsWith('.png')), `Expected cached PNG in inbox/, got ${inboxFiles.join(', ')}`);
+  } finally {
+    await bridge?.stop();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AcpBridge enforces tool-only replies: plain assistant output stays silent and everyday send_message omits reply quote', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-tool-only-'));
+  let bridge: AcpBridge | undefined;
+  let perm: PermissionEngine | undefined;
+  try {
+    const configService = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'susuro.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const onebot = new MockOneBot();
+    perm = new PermissionEngine(configService);
+    const firewall = new FirewallEngine(configService, perm.audit);
+    const awareness = new AwarenessEngine(configService, onebot as unknown as OneBotClient);
+    const sandbox = new SandboxManager(() => configService.get().sandbox, perm.audit);
+
+    let capturedMcpUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let turnIndex = 0;
+
+    const mockAcp: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        const srv = options?.mcpServers?.[0];
+        if (srv) {
+          capturedMcpUrl = srv.url;
+          capturedHeaders = Object.fromEntries(srv.headers.map(h => [h.name, h.value]));
+        }
+        return { sessionId: 'acp-sess-tool-only' };
+      },
+      async promptSession(): Promise<AcpPromptResult> {
+        turnIndex += 1;
+        if (turnIndex === 1) {
+          // Turn 1: model emits internal text without calling send_message -> stays silent
+          return { outputText: '内部思考：决定不打扰大家', stopReason: 'end_turn', toolCalls: [] };
+        }
+        // Turn 2: model calls send_message like everyday chat (without reply_to_msg_ref)
+        await callMcpHttp(
+          capturedMcpUrl,
+          capturedHeaders,
+          'tools/call',
+          {
+            name: 'send_message',
+            arguments: {
+              segments: [{ type: 'text', text: '晚上好呀' }],
+            },
+          },
+          bridge?.chatMcp,
+        );
+        return { outputText: '已发送完毕（不应二次兜底输出）', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge.start();
+
+    const makeTrigger = (msgId: string, text: string): QQInbound => {
+      const parsed = parseMessageContent(`[CQ:at,qq=100000005] ${text}`, 100000005);
+      return {
+        kind: 'message',
+        groupId: '100000001',
+        userId: 20001,
+        botId: 100000005,
+        messageId: msgId,
+        sender: { nickname: '张三', role: 'member' },
+        segments: parsed.segments,
+        text: parsed.text,
+        directText: parsed.directText,
+        mentionedUserIds: [100000005],
+        isAtBot: true,
+        hasForward: false,
+        imageCount: 0,
+        faceIds: [],
+        ts: Date.now(),
+        trust: 'NORMAL',
+      };
+    };
+
+    // Turn 1: plain assistant text must NOT be delivered to QQ
+    onebot.emit('inbound', makeTrigger('m-silent-1', '先别回这句'));
+    for (let i = 0; i < 60; i++) {
+      const st = bridge.getLoopStatus('100000001');
+      if (st.turnCount >= 1 && !st.busy) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(onebot.sent.length, 0);
+
+    // Turn 2: everyday chat via send_message sends plain text segment without reply quote
+    onebot.emit('inbound', makeTrigger('m-chat-2', '晚上好'));
+    for (let i = 0; i < 60; i++) {
+      const st = bridge.getLoopStatus('100000001');
+      if (onebot.sent.length >= 1 && st.turnCount >= 2 && !st.busy) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.equal(onebot.sent.length, 1);
+    const sentAction = onebot.sent[0]!.action;
+    assert.equal(sentAction.action, 'send_group_msg');
+    if (sentAction.action === 'send_group_msg') {
+      assert.deepEqual(sentAction.params.message, [{ type: 'text', data: { text: '晚上好呀' } }]);
+    }
+
+    // Verify AwarenessEngine follow-up targetUserId was preserved from MCP outbound
+    const followTs = Date.now() + 1000;
+    const followUp = awareness.evaluateIntervention(
+      {
+        ...makeTrigger('m-follow-3', '在吗？'),
+        isAtBot: false,
+        mentionedUserIds: [],
+        text: '在吗？',
+        directText: '在吗？',
+        ts: followTs,
+      },
+      { isReplyToBot: false, now: followTs },
+    );
+    assert.equal(followUp.trigger, true);
+    assert.equal(followUp.mode, 'follow_up');
+  } finally {
+    await bridge?.stop();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AcpBridge reacts with the configured QQ hourglass on slow tool detach, clears it on finish, and sends zero internal status text', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-hourglass-'));
+  let bridge: AcpBridge | undefined;
+  let perm: PermissionEngine | undefined;
+  try {
+    const configService = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'susuro.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+        QQ_PRIVATE_ENABLED: '1',
+        ACP_ASYNC_THRESHOLD_MS: '50',
+        ACP_ASYNC_MODE: 'tool',
+      },
+    });
+    const onebot = new MockOneBot();
+
+    perm = new PermissionEngine(configService);
+    const firewall = new FirewallEngine(configService, perm.audit);
+    const awareness = new AwarenessEngine(configService, onebot as unknown as OneBotClient);
+    const sandbox = new SandboxManager(() => configService.get().sandbox, perm.audit);
+
+    let releaseGroupTool!: () => void;
+    const groupToolGate = new Promise<void>(resolve => {
+      releaseGroupTool = resolve;
+    });
+    let releasePrivateTool!: () => void;
+    const privateToolGate = new Promise<void>(resolve => {
+      releasePrivateTool = resolve;
+    });
+
+    let capturedMcpUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+
+    const mockAcp: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        const srv = options?.mcpServers?.[0];
+        if (srv) {
+          capturedMcpUrl = srv.url;
+          capturedHeaders = Object.fromEntries(srv.headers.map(h => [h.name, h.value]));
+        }
+        return { sessionId: `acp-sess-${Math.random()}` };
+      },
+      async promptSession(_sessionId: string, text: string, callbacks): Promise<AcpPromptResult> {
+        if (text.includes('内容: 查一下论文')) {
+          callbacks?.onToolCall?.({
+            toolCallId: 'slow-group-1',
+            title: 'web_search',
+            kind: 'fetch',
+            status: 'in_progress',
+          });
+          await groupToolGate;
+          callbacks?.onToolCall?.({
+            toolCallId: 'slow-group-1',
+            title: 'web_search',
+            kind: 'fetch',
+            status: 'completed',
+          });
+          await callMcpHttp(
+            capturedMcpUrl,
+            capturedHeaders,
+            'tools/call',
+            {
+              name: 'send_message',
+              arguments: { segments: [{ type: 'text', text: '找到论文了' }] },
+            },
+            bridge?.chatMcp,
+          );
+          return {
+            outputText: 'done',
+            stopReason: 'end_turn',
+            toolCalls: [{ toolCallId: 'slow-group-1', title: 'web_search', kind: 'fetch', status: 'completed' }],
+          };
+        }
+        if (text.includes('内容: 私聊慢任务')) {
+          callbacks?.onToolCall?.({
+            toolCallId: 'slow-priv-1',
+            title: 'web_search',
+            kind: 'fetch',
+            status: 'in_progress',
+          });
+          await privateToolGate;
+          callbacks?.onToolCall?.({
+            toolCallId: 'slow-priv-1',
+            title: 'web_search',
+            kind: 'fetch',
+            status: 'completed',
+          });
+          return {
+            outputText: 'private done',
+            stopReason: 'end_turn',
+            toolCalls: [{ toolCallId: 'slow-priv-1', title: 'web_search', kind: 'fetch', status: 'completed' }],
+          };
+        }
+        return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge.start();
+
+    const parsedGroup = parseMessageContent('[CQ:at,qq=100000005] 查一下论文', 100000005);
+    onebot.emit('inbound', {
+      kind: 'message',
+      groupId: '100000001',
+      userId: 20001,
+      botId: 100000005,
+      messageId: '-9901',
+      sender: { nickname: '张三', role: 'member' },
+      segments: parsedGroup.segments,
+      text: parsedGroup.text,
+      directText: parsedGroup.directText,
+      mentionedUserIds: [100000005],
+      isAtBot: true,
+      hasForward: false,
+      imageCount: 0,
+      faceIds: [],
+      ts: Date.now(),
+      trust: 'NORMAL',
+    });
+
+    for (let i = 0; i < 60; i++) {
+      const hasReaction = onebot.sent.some(
+        s => s.action.action === 'set_msg_emoji_like' && s.action.params.emoji_id === '481' && s.action.params.set === true,
+      );
+      if (hasReaction) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    assert.equal(
+      onebot.sent.some(
+        s => s.action.action === 'send_group_msg' && JSON.stringify(s.action.params).match(/操作耗时|后台异步|\[T1\]/u),
+      ),
+      false,
+    );
+
+    releaseGroupTool();
+    for (let i = 0; i < 60; i++) {
+      const cleared = onebot.sent.some(
+        s => s.action.action === 'set_msg_emoji_like' && s.action.params.emoji_id === '481' && s.action.params.set === false,
+      );
+      if (cleared) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    const emojiCalls = onebot.sent
+      .filter(s => s.action.action === 'set_msg_emoji_like')
+      .map(s => (s.action.action === 'set_msg_emoji_like' ? s.action.params : null));
+    assert.deepEqual(emojiCalls, [
+      { message_id: -9901, emoji_id: '481', set: true },
+      { message_id: -9901, emoji_id: '481', set: false },
+    ]);
+
+    const groupMsgs = onebot.sent.filter(s => s.action.action === 'send_group_msg');
+    assert.equal(groupMsgs.length, 1);
+
+    // Private slow turn must not call set_msg_emoji_like or emit internal status text
+    const sentBeforePrivate = onebot.sent.length;
+    onebot.emit('inbound', {
+      kind: 'message',
+      groupId: 'private:20001',
+      userId: 20001,
+      botId: 100000005,
+      messageId: '8801',
+      sender: { nickname: '张三' },
+      privateSubType: 'friend',
+      segments: [{ type: 'text', data: { text: '私聊慢任务' } }],
+      text: '私聊慢任务',
+      directText: '私聊慢任务',
+      mentionedUserIds: [],
+      isAtBot: true,
+      hasForward: false,
+      imageCount: 0,
+      faceIds: [],
+      ts: Date.now(),
+      trust: 'NORMAL',
+    });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    releasePrivateTool();
+    await new Promise(resolve => setTimeout(resolve, 80));
+
+    const privateEmojiCalls = onebot.sent
+      .slice(sentBeforePrivate)
+      .filter(s => s.action.action === 'set_msg_emoji_like');
+    assert.equal(privateEmojiCalls.length, 0);
+    assert.equal(
+      onebot.sent.slice(sentBeforePrivate).some(
+        s => s.action.action === 'send_private_msg' && JSON.stringify(s.action.params).match(/操作耗时|后台异步|\[T/u),
+      ),
+      false,
+    );
+  } finally {
+    await bridge?.stop();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AcpBridge provides workspace read/analysis & write MCP tools with sandbox isolation, RBAC enforcement, and automatic audit logging', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-ws-rw-audit-'));
+  let bridge: AcpBridge | undefined;
+  let perm: PermissionEngine | undefined;
+  try {
+    const auditDir = path.join(tmpDir, 'audit');
+    const tomlPath = path.join(tmpDir, 'susuro.toml');
+    await writeFile(
+      tomlPath,
+      `
+[permissions]
+audit_enabled = true
+audit_dir = ${JSON.stringify(auditDir)}
+
+[permissions.roles.trusted]
+sandbox_level = "workspace-ro"
+
+[permissions.user_roles]
+"20009" = "trusted"
+`,
+      'utf8',
+    );
+
+    const configService = new ConfigService({
+      baseDir: tmpDir,
+      configPath: tomlPath,
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const onebot = new MockOneBot();
+    perm = new PermissionEngine(configService);
+    const firewall = new FirewallEngine(configService, perm.audit);
+    const awareness = new AwarenessEngine(configService, onebot as unknown as OneBotClient);
+    const sandbox = new SandboxManager(() => configService.get().sandbox, perm.audit);
+
+    let capturedMcpUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let testErr: unknown;
+    let turnNo = 0;
+
+    const parseJsonResult = (res: { body: Record<string, unknown> }) => {
+      const r = res.body.result as { isError?: boolean; content: Array<{ text: string }> };
+      return {
+        isError: Boolean(r.isError),
+        text: r.content[0]!.text,
+        data: r.isError ? null : (JSON.parse(r.content[0]!.text) as Record<string, unknown>),
+      };
+    };
+
+    const mockAcp: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        const srv = options?.mcpServers?.[0];
+        if (srv) {
+          capturedMcpUrl = srv.url;
+          capturedHeaders = Object.fromEntries(srv.headers.map(h => [h.name, h.value]));
+        }
+        return { sessionId: 'acp-sess-ws-1' };
+      },
+      async promptSession(): Promise<AcpPromptResult> {
+        turnNo += 1;
+        try {
+          if (turnNo === 1) {
+            // 1. mkdir + write_workspace_file (create_only & append)
+            const mkdirRes = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'make_workspace_dir',
+                arguments: { path: 'outbox/reports' },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(mkdirRes.isError, false);
+            assert.equal(mkdirRes.data?.created, true);
+
+            const writeRes = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'write_workspace_file',
+                arguments: {
+                  path: 'outbox/reports/summary.md',
+                  content: 'line-1: alpha\nline-2: beta target\nline-3: gamma\n',
+                  mode: 'create_only',
+                },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(writeRes.isError, false);
+            assert.equal(writeRes.data?.created, true);
+
+            const appendRes = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'write_workspace_file',
+                arguments: {
+                  path: 'outbox/reports/summary.md',
+                  content: 'line-4: delta target\n',
+                  mode: 'append',
+                },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(appendRes.isError, false);
+
+            // 2. edit_workspace_file (multi-match guard, then exact edit)
+            const ambiguousEdit = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'edit_workspace_file',
+                arguments: {
+                  path: 'outbox/reports/summary.md',
+                  target: 'target',
+                  replacement: 'OK',
+                },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(ambiguousEdit.isError, true);
+
+            const cleanEdit = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'edit_workspace_file',
+                arguments: {
+                  path: 'outbox/reports/summary.md',
+                  target: 'line-2: beta target',
+                  replacement: 'line-2: beta UPDATED',
+                },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(cleanEdit.isError, false);
+            assert.equal(cleanEdit.data?.replacements, 1);
+
+            // 3. find / search / stat / paginated read
+            const findRes = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'find_workspace_files',
+                arguments: { pattern: '*.md' },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(findRes.isError, false);
+            assert.equal((findRes.data?.files as Array<{ path: string }>)[0]?.path, 'outbox/reports/summary.md');
+
+            const searchPlain = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'search_workspace_files',
+                arguments: { query: 'UPDATED', context_lines: 1 },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(searchPlain.isError, false);
+            assert.equal(searchPlain.data?.total_matches, 1);
+            const firstMatch = (searchPlain.data?.matches as Array<{ line: number; before?: string[]; after?: string[] }>)[0]!;
+            assert.equal(firstMatch.line, 2);
+            assert.deepEqual(firstMatch.before, ['line-1: alpha']);
+            assert.deepEqual(firstMatch.after, ['line-3: gamma']);
+
+            const searchRegex = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'search_workspace_files',
+                arguments: { query: '^line-\\d+: (alpha|delta)', is_regex: true },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(searchRegex.isError, false);
+            assert.equal(searchRegex.data?.total_matches, 2);
+
+            const statRes = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'stat_workspace_file',
+                arguments: { path: 'outbox/reports/summary.md' },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(statRes.isError, false);
+            assert.equal(statRes.data?.is_text, true);
+            assert.ok((statRes.data?.line_count as number) >= 4);
+            assert.ok(typeof statRes.data?.sha256 === 'string');
+
+            const pagedRead = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'read_workspace_file',
+                arguments: { path: 'outbox/reports/summary.md', start_line: 2, max_lines: 2 },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(pagedRead.isError, false);
+            assert.equal(pagedRead.data?.start_line, 2);
+            assert.equal(pagedRead.data?.end_line, 3);
+            assert.equal(pagedRead.data?.has_more, true);
+            assert.equal(pagedRead.data?.content, 'line-2: beta UPDATED\nline-3: gamma');
+
+            // 4. send_file on workspace-generated artifact
+            const sendRes = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'send_file',
+                arguments: { workspace_path: 'outbox/reports/summary.md' },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(sendRes.isError, false);
+
+            // 5. Security rejections: traversal & protected inbox/
+            const escapeRead = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'read_workspace_file',
+                arguments: { path: '../tmp/secret.txt' },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(escapeRead.isError, true);
+
+            const inboxWrite = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'write_workspace_file',
+                arguments: { path: 'inbox/tamper.txt', content: 'nope' },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(inboxWrite.isError, true);
+
+            // 6. delete_workspace_file succeeds on ordinary file
+            await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+              name: 'write_workspace_file',
+              arguments: { path: 'temp.txt', content: 'bye' },
+            }, bridge?.chatMcp);
+            const delRes = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'delete_workspace_file',
+                arguments: { path: 'temp.txt' },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(delRes.isError, false);
+            assert.equal(delRes.data?.deleted, true);
+          } else {
+            // Turn 2: workspace-ro role denied write_workspace_file
+            const roWrite = parseJsonResult(
+              await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
+                name: 'write_workspace_file',
+                arguments: { path: 'outbox/denied.txt', content: 'nope' },
+              }, bridge?.chatMcp),
+            );
+            assert.equal(roWrite.isError, true);
+            assert.ok(roWrite.text.includes('Workspace write denied'));
+          }
+        } catch (err) {
+          testErr = err;
+        }
+        return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge.start();
+
+    const makeTrigger = (userId: number, msgId: string, body: string): QQInbound => {
+      const parsed = parseMessageContent(`[CQ:at,qq=100000005] ${body}`, 100000005);
+      return {
+        kind: 'message',
+        groupId: '100000001',
+        userId,
+        botId: 100000005,
+        messageId: msgId,
+        sender: { nickname: `U${userId}`, role: 'member' },
+        segments: parsed.segments,
+        text: parsed.text,
+        directText: parsed.directText,
+        mentionedUserIds: [100000005],
+        isAtBot: true,
+        hasForward: false,
+        imageCount: 0,
+        faceIds: [],
+        ts: Date.now(),
+        trust: 'NORMAL',
+      };
+    };
+
+    onebot.emit('inbound', makeTrigger(20001, 'm-ws-1', '生成分析报告'));
+    for (let i = 0; i < 80; i++) {
+      const st = bridge.getLoopStatus('100000001');
+      if (st.turnCount >= 1 && !st.busy) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    onebot.emit('inbound', makeTrigger(20009, 'm-ws-2', '只读角色尝试写入'));
+    for (let i = 0; i < 80; i++) {
+      const st = bridge.getLoopStatus('100000001');
+      if (st.turnCount >= 2 && !st.busy) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    assert.ifError(testErr);
+    assert.equal(onebot.sent.some(s => s.action.action === 'upload_group_file'), true);
+
+    await perm.audit.flush();
+    const auditFiles = await readdir(auditDir);
+    assert.equal(auditFiles.length, 1);
+    const auditLines = (await readFile(path.join(auditDir, auditFiles[0]!), 'utf8'))
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line) as { kind: string; userId?: number; action: string; allowed: boolean; reason: string });
+
+    assert.equal(
+      auditLines.some(e => e.kind === 'workspace_write' && e.userId === 20001 && e.action === 'write_workspace_file' && e.allowed === true),
+      true,
+    );
+    assert.equal(
+      auditLines.some(e => e.kind === 'workspace_read' && e.userId === 20001 && e.action === 'search_workspace_files' && e.allowed === true),
+      true,
+    );
+    assert.equal(
+      auditLines.some(e => e.kind === 'workspace_read' && e.userId === 20001 && e.action === 'read_workspace_file' && e.allowed === false),
+      true,
+    );
+    assert.equal(
+      auditLines.some(
+        e => e.kind === 'workspace_write' && e.userId === 20009 && e.action === 'write_workspace_file' && e.allowed === false && e.reason === 'sandbox_workspace-ro_readonly',
+      ),
+      true,
+    );
+  } finally {
+    await bridge?.stop();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,690 @@
+export type ConsoleStreamEventType = 'connection' | 'inbound' | 'outbound' | 'config' | 'runtime' | 'memory';
+
+export interface ConsoleStreamEvent {
+  readonly id: string;
+  readonly ts: string;
+  readonly type: ConsoleStreamEventType;
+  readonly summary: string;
+  readonly data: Record<string, unknown>;
+}
+
+export interface HealthResponse {
+  readonly ok: boolean;
+  readonly authRequired: boolean;
+}
+
+export interface MessageTrafficBucket {
+  readonly ts: number;
+  readonly inbound: number;
+  readonly outbound: number;
+  readonly blocked: number;
+}
+
+export interface MessageTrafficResponse {
+  readonly asOf: number;
+  readonly buckets: readonly MessageTrafficBucket[];
+}
+
+export type AcpModelReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'ultra';
+
+export interface AcpModelProvider {
+  readonly name: string;
+  readonly base_url: string;
+  readonly wire_api?: 'responses';
+  readonly env_key?: string;
+}
+
+export interface AcpModelConfig {
+  readonly model?: string;
+  readonly reasoning_effort?: AcpModelReasoningEffort;
+  readonly model_provider?: string;
+  readonly model_providers?: Readonly<Record<string, AcpModelProvider>>;
+  readonly model_context_window?: number;
+  readonly model_auto_compact_token_limit?: number;
+  readonly openai_base_url?: string;
+  readonly chatgpt_base_url?: string;
+}
+
+export interface ResolvedAcpModelSettings {
+  readonly model?: string;
+  readonly model_provider: string;
+  readonly reasoning_effort?: string;
+  readonly model_providers: Readonly<Record<string, AcpModelProvider>>;
+  readonly model_context_window?: number;
+  readonly model_auto_compact_token_limit?: number;
+  readonly openai_base_url?: string;
+  readonly chatgpt_base_url?: string;
+  readonly sources: Readonly<Record<string, 'susuro' | 'env' | 'codex' | 'default'>>;
+}
+
+export interface AcpModelRuntime {
+  readonly state: 'idle' | 'starting' | 'ready' | 'error';
+  readonly pendingRestart: boolean;
+  readonly activeTurns: number;
+  readonly active?: ResolvedAcpModelSettings;
+}
+
+export interface AcpConfigStatusResponse {
+  readonly config: AcpModelConfig;
+  readonly effective: ResolvedAcpModelSettings;
+  readonly runtime: AcpModelRuntime;
+  readonly sourceConfig: string;
+  readonly sourceAuth: string;
+  readonly runtimeAuth?: string;
+  readonly credential?: {
+    readonly providerId: string;
+    readonly baseUrl: string;
+    readonly configured: boolean;
+    readonly source: 'managed' | 'codex' | 'env' | 'none';
+    readonly lastFour?: string;
+  };
+}
+
+export interface AcpSkillsResponse {
+  readonly supported: boolean;
+  readonly skills: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly description: string;
+  }[];
+  readonly enabled: readonly string[];
+  readonly active: readonly string[];
+  readonly runtime: Pick<AcpModelRuntime, 'state' | 'pendingRestart'>;
+}
+
+export interface GatewayModelSelection {
+  readonly provider: string;
+  readonly model: string;
+}
+
+export interface GatewayModelProvider {
+  readonly name: string;
+  readonly base_url: string;
+  readonly env_key?: string;
+}
+
+export interface GatewayModelConfig {
+  readonly decision?: GatewayModelSelection;
+  readonly bert?: GatewayModelSelection;
+  readonly memory?: GatewayModelSelection;
+  readonly providers?: Readonly<Record<string, GatewayModelProvider>>;
+}
+
+export interface GatewayProviderTestResponse {
+  readonly ok: boolean;
+  readonly providerId: string;
+  readonly latencyMs: number;
+  readonly models: readonly string[];
+  readonly error?: string;
+}
+
+export interface GatewayModelCredentialStatus {
+  readonly configured: boolean;
+  readonly source: 'managed' | 'env' | 'none';
+  readonly lastFour?: string;
+}
+
+export interface GatewayModelSettingsResponse {
+  readonly config: GatewayModelConfig;
+  readonly credentials: Readonly<Record<string, GatewayModelCredentialStatus>>;
+}
+
+export interface OverviewSummaryData {
+  readonly onebot: {
+    readonly started: boolean;
+    readonly state: string;
+    readonly connected: boolean;
+    readonly botId: number;
+    readonly url?: string;
+    readonly hasAccessToken?: boolean;
+    readonly privateEnabled: boolean;
+    readonly groupCount: number;
+  };
+  readonly summary: {
+    readonly acp: {
+      readonly preset: string;
+      readonly model: string;
+      readonly reasoningEffort: string;
+      readonly allowedTools: readonly string[];
+    };
+    readonly firewall: {
+      readonly enabled: boolean;
+      readonly inboundEnabled: boolean;
+      readonly outboundEnabled: boolean;
+      readonly promptInjectionAction: string;
+      readonly dlpAction: string;
+    };
+    readonly sandbox: {
+      readonly executor: string;
+      readonly maxWorkspaceBytes?: number;
+      readonly networkEnabled: boolean;
+    };
+    readonly permissions: {
+      readonly auditEnabled: boolean;
+      readonly rateLimit?: {
+        readonly userPerMinute: number;
+        readonly groupPerMinute: number;
+      };
+    };
+  };
+}
+
+export interface OverviewResponse extends OverviewSummaryData {
+  readonly service: string;
+  readonly startedAt: string;
+  readonly rootDir: string;
+  readonly configPath: string;
+  readonly recentEvents: readonly ConsoleStreamEvent[];
+}
+
+export interface GroupActivity {
+  readonly msgs1m: number;
+  readonly msgs5m: number;
+  readonly msgs15m: number;
+  readonly activeSpeakers5m: number;
+  readonly isFlooding: boolean;
+  readonly level: string;
+  readonly recentRecalls5m: number;
+  readonly recentPokes5m: number;
+}
+
+export interface GroupTopicTerm {
+  readonly term: string;
+  readonly count: number;
+}
+
+export interface GroupSpeakerSummary {
+  readonly userId: number;
+  readonly displayName: string;
+  readonly qqRole?: string;
+  readonly isBot: boolean;
+  readonly messageCount: number;
+  readonly lastActiveAt: number;
+  readonly lastMessagePreview: string;
+}
+
+export interface GroupMessagePreview {
+  readonly id: string;
+  readonly userId: number;
+  readonly displayName: string;
+  readonly isBot: boolean;
+  readonly text: string;
+  readonly ts: number;
+}
+
+export interface GroupTimelineReplyPreview {
+  readonly messageId: string;
+  readonly userId: number;
+  readonly displayName: string;
+  readonly text: string;
+}
+
+export interface GroupTimelineItem {
+  readonly id: string;
+  readonly messageId?: string;
+  readonly kind: 'message' | 'bot_reply' | 'recall' | 'poke';
+  readonly userId: number;
+  readonly displayName: string;
+  readonly qqRole?: string;
+  readonly permissionRole: string;
+  readonly isBot: boolean;
+  readonly text: string;
+  readonly ts: number;
+  readonly replyToMsgId?: string;
+  readonly replyPreview?: GroupTimelineReplyPreview;
+  readonly mentionedUserIds: readonly number[];
+  readonly mentionedLabels: readonly string[];
+  readonly isAtBot: boolean;
+  readonly imageCount: number;
+  readonly hasForward: boolean;
+  readonly recalled?: boolean;
+}
+
+export interface GroupThreadItem {
+  readonly rootMessageId: string;
+  readonly rootUserId: number;
+  readonly rootSpeaker: string;
+  readonly rootText: string;
+  readonly replyCount: number;
+  readonly participants: readonly string[];
+  readonly lastTs: number;
+}
+
+export interface GroupConversationDigest {
+  readonly headline: string;
+  readonly topics: readonly GroupTopicTerm[];
+  readonly recentQuestionCount: number;
+  readonly botReplyCount: number;
+  readonly imageCount: number;
+  readonly lastMessageAt: number | null;
+}
+
+export interface GroupSessionStatus {
+  readonly hasPrimarySession: boolean;
+  readonly busy: boolean;
+  readonly turnCount: number;
+  readonly lastUsedAt: number | null;
+  readonly activeTaskCount: number;
+  readonly queueLength: number;
+  readonly contextMessageCount: number;
+}
+
+export interface GroupExtensionSlot {
+  readonly key: string;
+  readonly title: string;
+  readonly kind: 'kv' | 'tags' | 'json';
+  readonly items?: readonly {
+    readonly label: string;
+    readonly value: string;
+    readonly tone?: 'default' | 'ok' | 'warn';
+  }[];
+  readonly tags?: readonly string[];
+  readonly data?: unknown;
+}
+
+export interface GroupSummary {
+  readonly scopeId: string;
+  readonly groupName: string | null;
+  readonly memberCount: number;
+  readonly readOnly: boolean;
+  readonly persona: string | null;
+  readonly activity: GroupActivity;
+  readonly activeSpeakerLabels: readonly string[];
+  readonly activeSpeakers: readonly GroupSpeakerSummary[];
+  readonly topics: readonly GroupTopicTerm[];
+  readonly headline: string;
+  readonly lastMessage: GroupMessagePreview | null;
+  readonly timelineCount: number;
+  readonly sessionBusy: boolean;
+}
+
+export interface GroupMemberItem {
+  readonly userId: number;
+  readonly displayName: string;
+  readonly nickname: string | null;
+  readonly card: string | null;
+  readonly role: string;
+  readonly permissionRole: string;
+  readonly lastActiveAt: number | null;
+  readonly messageCountRecent: number;
+  readonly lastMessagePreview: string | null;
+  readonly isBot: boolean;
+  readonly isActive5m: boolean;
+}
+
+export interface GroupDetail extends GroupSummary {
+  readonly rosterUpdatedAt: number | null;
+  readonly members: readonly GroupMemberItem[];
+  readonly digest: GroupConversationDigest;
+  readonly timeline: readonly GroupTimelineItem[];
+  readonly threads: readonly GroupThreadItem[];
+  readonly session: GroupSessionStatus;
+  readonly awarenessConfig?: Record<string, unknown>;
+  readonly firewallConfig?: Record<string, unknown>;
+  readonly extensions: readonly GroupExtensionSlot[];
+}
+
+export interface GroupTestMessageResponse {
+  readonly sent: boolean;
+  readonly firewall: {
+    readonly allowed: boolean;
+    readonly reason: string;
+    readonly rule?: string;
+  };
+}
+
+export interface RolePolicyRow {
+  readonly role: string;
+  readonly canTrigger: boolean;
+  readonly canProactiveTarget: boolean;
+  readonly sandboxLevel: string;
+  readonly allowedTools: readonly string[];
+  readonly allowedMcpServers: readonly string[];
+}
+
+export interface PermissionsOverview {
+  readonly auditEnabled: boolean;
+  readonly rateLimit: {
+    readonly userPerMinute: number;
+    readonly groupPerMinute: number;
+    readonly superadminExempt: boolean;
+  };
+  readonly highPrivilegeIds: readonly number[];
+  readonly roles: Readonly<Record<string, Omit<RolePolicyRow, 'role'>>>;
+}
+
+export interface SandboxItem {
+  readonly scopeKey: string;
+  readonly scopeId: string;
+  readonly workspaceDir: string;
+  readonly totalBytes: number;
+  readonly fileCount: number;
+  readonly tmpFileCount: number;
+  readonly maxBytes: number;
+  readonly maxFiles: number;
+  readonly quotaOk: boolean;
+}
+
+export interface SandboxResponse {
+  readonly config: {
+    readonly executor: string;
+    readonly maxWorkspaceBytes: number;
+    readonly maxWorkspaceFiles: number;
+    readonly networkEnabled: boolean;
+  };
+  readonly items: readonly SandboxItem[];
+}
+
+export interface AuditRow {
+  readonly ts: string;
+  readonly kind: string;
+  readonly scopeId: string;
+  readonly userId?: number;
+  readonly role?: string;
+  readonly action: string;
+  readonly allowed: boolean;
+  readonly reason: string;
+  readonly meta?: Record<string, unknown>;
+}
+
+export interface AuditResponse {
+  readonly availableDates: readonly string[];
+  readonly selectedDate: string | null;
+  readonly events: readonly AuditRow[];
+}
+
+export interface ConfigApiResponse {
+  readonly ok?: boolean;
+  readonly configPath?: string;
+  readonly exists?: boolean;
+  readonly rawToml: string;
+  readonly parsed: Record<string, unknown>;
+  readonly effective: Record<string, unknown>;
+  readonly summary: Record<string, unknown>;
+}
+
+export type FirewallStageId =
+  | 'message_source'
+  | 'admission'
+  | 'user_blacklist'
+  | 'inbound_fulltext'
+  | 'inbound_semantic'
+  | 'group_context'
+  | 'protocol_match'
+  | 'memory_ingest'
+  | 'group_prompt'
+  | 'inbound_rewrite'
+  | 'agent_downstream'
+  | 'outbound_rewrite'
+  | 'outbound_fulltext'
+  | 'outbound_semantic'
+  | 'outbound_processing';
+
+export type FirewallStageStatus =
+  | 'pass'
+  | 'block'
+  | 'sanitize'
+  | 'flag'
+  | 'redact'
+  | 'skipped'
+  | 'downstream'
+  | 'not_reached';
+
+export interface FirewallStageStats {
+  readonly passed: number;
+  readonly blocked: number;
+  readonly modified: number;
+  readonly flagged: number;
+  readonly lastTriggeredAt: number | null;
+  readonly lastReason: string | null;
+}
+
+export interface FirewallStageTrace {
+  readonly stageId: FirewallStageId;
+  readonly isFirewallStage: boolean;
+  readonly status: FirewallStageStatus;
+  readonly reason: string;
+  readonly rule?: string;
+  readonly matches?: readonly { readonly rule: string; readonly target: string }[];
+  readonly durationMs: number;
+  readonly detail?: Record<string, unknown>;
+}
+
+export interface FirewallStageBadge {
+  readonly label: string;
+  readonly value: string;
+  readonly tone?: 'default' | 'ok' | 'warn' | 'danger';
+}
+
+export interface FirewallStageDescriptor {
+  readonly order: number;
+  readonly stageId: FirewallStageId;
+  readonly title: string;
+  readonly kind: 'upstream' | 'inbound' | 'downstream' | 'outbound';
+  readonly isFirewallStage: boolean;
+  readonly enabled: boolean;
+  readonly editable: boolean;
+  readonly hasOverride: boolean;
+  readonly status: 'active' | 'disabled' | 'upstream' | 'downstream';
+  readonly badges: readonly FirewallStageBadge[];
+  readonly configKeys: readonly string[];
+  readonly stats: FirewallStageStats;
+}
+
+export interface FirewallScopeSummary {
+  readonly scopeId: string;
+  readonly scopeType: 'global' | 'group' | 'private';
+  readonly label: string;
+  readonly enabled: boolean;
+  readonly hasOverride: boolean;
+  readonly overrideFieldCount: number;
+  readonly blockedCount: number;
+  readonly modifiedCount: number;
+  readonly flaggedCount: number;
+}
+
+export interface FirewallDecisionLogItem {
+  readonly id: string;
+  readonly ts: number;
+  readonly direction: 'inbound' | 'outbound';
+  readonly scopeId: string;
+  readonly userId?: number;
+  readonly stageId: FirewallStageId;
+  readonly status: FirewallStageStatus;
+  readonly allowed: boolean;
+  readonly reason: string;
+  readonly rule?: string;
+  readonly preview: string;
+}
+
+export interface FirewallAgentDownstreamInfo {
+  readonly preset: string;
+  readonly model: string;
+  readonly reasoningEffort: string;
+  readonly sandboxMode: string;
+  readonly allowedTools: readonly string[];
+  readonly allowedMcpServers: readonly string[];
+  readonly sessionBusy: boolean;
+  readonly hasPrimarySession: boolean;
+  readonly turnCount: number;
+}
+
+export interface FirewallScopePipelineResponse {
+  readonly scopeId: string;
+  readonly scopeType: 'global' | 'group' | 'private';
+  readonly label: string;
+  readonly hasOverride: boolean;
+  readonly effectiveFirewall: Record<string, unknown>;
+  readonly overrideFirewall: Record<string, unknown>;
+  readonly stages: readonly FirewallStageDescriptor[];
+  readonly agentDownstream: FirewallAgentDownstreamInfo;
+  readonly recentDecisions: readonly FirewallDecisionLogItem[];
+}
+
+export interface DirectoryGroupItem {
+  readonly groupId: number;
+  readonly groupName: string;
+  readonly memberCount?: number;
+  readonly lastSeenAt: number;
+  readonly messageCount: number;
+  readonly sources: readonly string[];
+  readonly isConfigured: boolean;
+  readonly isAllowed: boolean;
+  readonly isBlocked: boolean;
+  readonly isPrivateSourceAllowed: boolean;
+}
+
+export interface DirectoryUserItem {
+  readonly userId: number;
+  readonly nickname?: string;
+  readonly card?: string;
+  readonly remark?: string;
+  readonly displayName: string;
+  readonly isFriend: boolean;
+  readonly groups: readonly number[];
+  readonly privateSubTypes: readonly ('friend' | 'group' | 'other')[];
+  readonly lastSeenAt: number;
+  readonly messageCount: number;
+  readonly lastPreview?: string;
+  readonly sources: readonly string[];
+  readonly isBlocked: boolean;
+  readonly isPrivateAllowed: boolean;
+  readonly isPrivateBlocked: boolean;
+  readonly isHighPrivilege: boolean;
+}
+
+export interface DirectorySummary {
+  readonly groupCount: number;
+  readonly userCount: number;
+  readonly friendCount: number;
+  readonly lastSyncedAt: number | null;
+}
+
+export interface DirectoryOverviewResponse {
+  readonly summary: DirectorySummary;
+  readonly groups: readonly DirectoryGroupItem[];
+  readonly users: readonly DirectoryUserItem[];
+  readonly totalGroups: number;
+  readonly totalUsers: number;
+  readonly groupPage: number;
+  readonly userPage: number;
+  readonly pageSize: number;
+  readonly query: string;
+}
+
+export interface DirectorySearchResponse {
+  readonly query: string;
+  readonly groups: readonly DirectoryGroupItem[];
+  readonly users: readonly DirectoryUserItem[];
+}
+
+export interface FirewallOverviewResponse {
+  readonly scopes: readonly FirewallScopeSummary[];
+  readonly defaultScopeId: string;
+  readonly global: Record<string, unknown>;
+  readonly groupOverrides: Record<string, Record<string, unknown>>;
+  readonly directorySummary: DirectorySummary;
+}
+
+export interface FirewallPipelineSimulationRequest {
+  readonly scopeId: string;
+  readonly userId?: number;
+  readonly privateSubType?: 'friend' | 'group' | 'other';
+  readonly sourceGroupId?: number;
+  readonly kind?: 'message' | 'recall' | 'poke';
+  readonly text: string;
+  readonly imageCount?: number;
+  readonly mentionedCount?: number;
+  readonly hasForward?: boolean;
+  readonly replyText?: string;
+  readonly eventSkewSec?: number;
+  readonly isAtBot?: boolean;
+  readonly outboundAction?: 'send_group_msg' | 'send_private_msg' | 'upload_group_file';
+  readonly outboundText?: string;
+  readonly contextMessages?: readonly string[];
+}
+
+export interface FirewallPipelineSimulationResponse {
+  readonly scopeId: string;
+  readonly inboundAllowed: boolean;
+  readonly outboundAllowed: boolean | null;
+  readonly overallAllowed: boolean;
+  readonly blockedAtStage?: FirewallStageId;
+  readonly stages: readonly FirewallStageTrace[];
+  readonly inboundVerdict: {
+    readonly allowed: boolean;
+    readonly action: string;
+    readonly reason: string;
+    readonly rule?: string;
+    readonly stageId?: FirewallStageId;
+    readonly riskNote?: string;
+    readonly textAfter: string;
+  };
+  readonly outboundVerdict: {
+    readonly allowed: boolean;
+    readonly action: string;
+    readonly reason: string;
+    readonly rule?: string;
+    readonly stageId?: FirewallStageId;
+    readonly textAfter: string;
+  } | null;
+}
+
+export * from './memory.js';
+
+export type TokenUsageSource = 'acp' | 'memory' | 'embedding';
+export type TokenUsageRange = '24h' | '7d' | '30d' | 'all';
+export type TokenUsageGranularity = 'hour' | 'day';
+
+export interface TokenUsageSummary {
+  readonly totalTokens: number;
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly requests: number;
+  readonly activeModels: number;
+  readonly cacheHitRate: number;
+  readonly topModel: string | null;
+}
+
+export interface TokenUsageTimeBucket {
+  readonly ts: number;
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalTokens: number;
+  readonly requests: number;
+  readonly byModel: Readonly<Record<string, number>>;
+  readonly byModelInput: Readonly<Record<string, number>>;
+  readonly byModelOutput: Readonly<Record<string, number>>;
+}
+
+export interface TokenUsageModelRow {
+  readonly model: string;
+  readonly sources: readonly TokenUsageSource[];
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly reasoningTokens: number;
+  readonly totalTokens: number;
+  readonly share: number;
+  readonly avgTokensPerRequest: number;
+  readonly cacheHitRate: number;
+  readonly lastUsedAt: number;
+}
+
+export interface TokenUsageResponse {
+  readonly asOf: number;
+  readonly range: TokenUsageRange;
+  readonly granularity: TokenUsageGranularity;
+  readonly bucketMs: number;
+  readonly startTs: number;
+  readonly endTs: number;
+  readonly availableModels: readonly string[];
+  readonly summary: TokenUsageSummary;
+  readonly buckets: readonly TokenUsageTimeBucket[];
+  readonly models: readonly TokenUsageModelRow[];
+}

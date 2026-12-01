@@ -1,0 +1,1122 @@
+import { existsSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import path from 'node:path';
+import {
+  ConflictException,
+  Inject,
+  Injectable,
+  NotFoundException,
+  UnprocessableEntityException,
+  type OnModuleDestroy,
+  type OnModuleInit,
+} from '@nestjs/common';
+import type {
+  FirewallStageBadge,
+  MemoryEpisodesResponse,
+  MemoryGraphResponse,
+  MemoryModelStatus,
+  MemoryRawMessage,
+  MemoryRecallTestRequest,
+  MemoryRecallTestResponse,
+  MemoryScopeConsolidateRequest,
+  MemoryScopeDetailResponse,
+  MemoryScopeListResponse,
+  MemoryScopeMessagesResponse,
+  MemoryScopeSummary,
+  MemorySocialResponse,
+  MemoryTraceDetail,
+  MemoryTracesResponse,
+  MemoryWindowStrategy,
+} from '@susuro/contracts';
+import {
+  MEMORY_PROMPT_VERSION,
+  MemoryConsolidationEngine,
+  MemoryConsolidationStore,
+  MemoryEntityTypeSchema,
+  parseMessageContent,
+  parseSender,
+  resolveGatewayRoleEndpoint,
+  shouldAutoConsolidate,
+  type AutoConsolidateTriggerReason,
+  type MemoryEmbeddingEndpointConfig,
+  type MemoryEntityType,
+  type MemoryLlmEndpointConfig,
+  type MemoryRecallContextRequest,
+  type MemoryRecallContextResult,
+  type QQInbound,
+} from '@susuro/core';
+import { SusuroRuntimeService } from './susuro-runtime.service.js';
+
+interface AwarenessDiskEntry {
+  readonly id?: string;
+  readonly messageId?: string;
+  readonly kind?: string;
+  readonly userId?: number;
+  readonly senderLabelHint?: string;
+  readonly displayName?: string;
+  readonly text?: string;
+  readonly ts?: number;
+  readonly replyToMsgId?: string;
+  readonly recalled?: boolean;
+}
+
+const DEFAULT_WINDOW_STRATEGY: MemoryWindowStrategy = 'silence_gap';
+const DEFAULT_WINDOW_SIZE = 24;
+const DEFAULT_SILENCE_GAP_MS = 20 * 60_000;
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function parseTimelineFilename(file: string): { readonly kind: 'group' | 'private'; readonly scopeId: string } | undefined {
+  const m = /^(group|private)_([1-9]\d*)\.json$/u.exec(file);
+  if (!m) return undefined;
+  const kind = m[1] as 'group' | 'private';
+  const id = m[2]!;
+  return {
+    kind,
+    scopeId: kind === 'private' ? `private:${id}` : id,
+  };
+}
+
+function timelineFilenameForScope(scopeId: string): string | undefined {
+  if (/^[1-9]\d*$/u.test(scopeId)) {
+    return `group_${scopeId}.json`;
+  }
+  const priv = /^private:([1-9]\d*)$/u.exec(scopeId);
+  if (priv) {
+    return `private_${priv[1]}.json`;
+  }
+  return undefined;
+}
+
+function scopeKind(scopeId: string): 'group' | 'private' {
+  return scopeId.startsWith('private:') ? 'private' : 'group';
+}
+
+function normalizeMessageIdParam(msgId: string): number | string {
+  const trimmed = msgId.trim();
+  if (/^-?(?:0|[1-9]\d{0,15})$/u.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isSafeInteger(num)) return num;
+  }
+  return trimmed;
+}
+
+function parseNumericTimestampMs(rawTime: unknown, fallbackMs: number): number {
+  if (typeof rawTime === 'number' && Number.isFinite(rawTime) && rawTime > 0) {
+    return rawTime > 1e12 ? rawTime : rawTime * 1000;
+  }
+  if (typeof rawTime === 'string' && /^\d+$/u.test(rawTime)) {
+    const n = Number(rawTime);
+    if (Number.isFinite(n) && n > 0) return n > 1e12 ? n : n * 1000;
+  }
+  return fallbackMs;
+}
+
+function mapTimelineEntry(entry: AwarenessDiskEntry, index: number): MemoryRawMessage | null {
+  if (entry.kind !== 'message' && entry.kind !== 'bot_reply') return null;
+  if (entry.recalled === true) return null;
+  const text = typeof entry.text === 'string' ? entry.text.trim() : '';
+  const ts = typeof entry.ts === 'number' && Number.isFinite(entry.ts) ? entry.ts : 0;
+  if (!text || ts <= 0) return null;
+  const rawId = (typeof entry.messageId === 'string' && entry.messageId.trim())
+    || (typeof entry.id === 'string' && entry.id.trim())
+    || `msg-${ts}-${index + 1}`;
+  const senderId = typeof entry.userId === 'number' && Number.isFinite(entry.userId)
+    ? String(entry.userId)
+    : 'unknown';
+  const senderName = (typeof entry.senderLabelHint === 'string' && entry.senderLabelHint.trim())
+    || (typeof entry.displayName === 'string' && entry.displayName.trim())
+    || (senderId === 'unknown' ? '未知成员' : `成员_${senderId.slice(-4)}`);
+  const replyTo = typeof entry.replyToMsgId === 'string' && entry.replyToMsgId.trim()
+    ? entry.replyToMsgId.trim()
+    : null;
+
+  return {
+    msg_id: rawId,
+    timestamp: ts,
+    sender_id: senderId,
+    sender_name: senderName,
+    content: text,
+    reply_to: replyTo,
+  };
+}
+
+@Injectable()
+export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
+  private store?: MemoryConsolidationStore;
+  private engine?: MemoryConsolidationEngine;
+  private readonly activeScopes = new Map<string, { cancelled: boolean; shuttingDown: boolean }>();
+  private readonly pendingAutoChecks = new Set<string>();
+  private readonly hydratedQuoteCache = new Map<string, MemoryRawMessage | null>();
+  private readonly autoFailureAt = new Map<string, number>();
+  private readonly manualCancelledAtCount = new Map<string, number>();
+  private autoTimer?: NodeJS.Timeout;
+  private readonly onConfigChange = () => {
+    void this.scanAutoConsolidateScopes().catch(() => {});
+  };
+
+  constructor(
+    @Inject(SusuroRuntimeService)
+    private readonly runtime: SusuroRuntimeService,
+  ) {}
+
+  async onModuleInit(): Promise<void> {
+    const dbPath = path.join(this.runtime.rootDir, '.run', 'memory', 'consolidation.sqlite');
+    this.store = new MemoryConsolidationStore(dbPath);
+    this.engine = new MemoryConsolidationEngine(this.store);
+    const interruptedRunIds = this.store.recoverInterruptedRuns();
+
+    this.runtime.firewall.setMemoryIngestHook(inbound => {
+      void this.ingestLiveInbound(inbound).catch(() => {});
+    });
+    this.runtime.bridge.setMemoryRecallProvider(req => this.recallForConversation(req));
+    this.runtime.setMemoryPipelineBadgesProvider(scopeId => this.getFirewallStageBadges(scopeId));
+    this.runtime.configService.on('change', this.onConfigChange);
+
+    this.autoTimer = setInterval(() => {
+      void this.scanAutoConsolidateScopes().catch(() => {});
+    }, 30_000);
+    this.autoTimer.unref();
+
+    await this.syncAllRealScopes().catch(() => {});
+    if (interruptedRunIds.length > 0) {
+      await this.resumeInterruptedScopes(interruptedRunIds).catch(() => {});
+    }
+    void this.scanAutoConsolidateScopes().catch(() => {});
+  }
+
+  onModuleDestroy(): void {
+    this.runtime.firewall.setMemoryIngestHook(undefined);
+    this.runtime.bridge.setMemoryRecallProvider(undefined);
+    this.runtime.configService.off('change', this.onConfigChange);
+    if (this.autoTimer) {
+      clearInterval(this.autoTimer);
+      this.autoTimer = undefined;
+    }
+    for (const ctrl of this.activeScopes.values()) {
+      ctrl.shuttingDown = true;
+    }
+    this.activeScopes.clear();
+    this.store?.close();
+    this.store = undefined;
+    this.engine = undefined;
+  }
+
+  private requireStore(): MemoryConsolidationStore {
+    if (!this.store) throw new UnprocessableEntityException('Memory store is not initialized');
+    return this.store;
+  }
+
+  private requireEngine(): MemoryConsolidationEngine {
+    if (!this.engine) throw new UnprocessableEntityException('Memory engine is not initialized');
+    return this.engine;
+  }
+
+  private runIdForScope(scopeId: string): string {
+    return `scope:${scopeId}`;
+  }
+
+  private formatScopeLabel(scopeId: string): string {
+    const dirLabel = this.runtime.getDirectoryGroupLabel(scopeId);
+    if (dirLabel) return `${dirLabel} (${scopeId})`;
+    return scopeKind(scopeId) === 'private' ? `私聊 ${scopeId}` : `群聊 ${scopeId}`;
+  }
+
+  private async resolveGatewayEndpoints(): Promise<{
+    readonly status: MemoryModelStatus;
+    readonly llmEndpoint?: MemoryLlmEndpointConfig;
+    readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
+  }> {
+    const gatewayCfg = this.runtime.getGatewayModelsConfig();
+    const resolvedLlm = await resolveGatewayRoleEndpoint(gatewayCfg, 'memory').catch(() => undefined);
+    const resolvedEmb = await resolveGatewayRoleEndpoint(gatewayCfg, 'bert').catch(() => undefined);
+    const vectorBackend = this.store?.vectorIndex.backend ?? 'sqlite-vec';
+
+    const llmCredentialConfigured = Boolean(resolvedLlm?.apiKey);
+    const ready = Boolean(resolvedLlm && resolvedLlm.baseUrl && resolvedLlm.model && llmCredentialConfigured);
+    const embConfigured = Boolean(resolvedEmb && resolvedEmb.baseUrl && resolvedEmb.model);
+
+    const status: MemoryModelStatus = {
+      ready,
+      llmProviderId: resolvedLlm?.providerId ?? null,
+      llmProviderName: resolvedLlm?.name ?? null,
+      llmModel: resolvedLlm?.model ?? null,
+      llmSourceRole: resolvedLlm ? 'memory' : null,
+      llmCredentialConfigured,
+      embeddingModel: embConfigured ? resolvedEmb!.model : null,
+      embeddingUsingFallback: !embConfigured,
+      vectorBackend,
+    };
+
+    return {
+      status,
+      ...(ready
+        ? {
+            llmEndpoint: {
+              baseUrl: resolvedLlm!.baseUrl,
+              apiKey: resolvedLlm!.apiKey,
+              model: resolvedLlm!.model,
+            },
+          }
+        : {}),
+      ...(embConfigured
+        ? {
+            embeddingEndpoint: {
+              baseUrl: resolvedEmb!.baseUrl,
+              apiKey: resolvedEmb!.apiKey,
+              model: resolvedEmb!.model,
+            },
+          }
+        : {}),
+    };
+  }
+
+  async getModelStatus(): Promise<MemoryModelStatus> {
+    return (await this.resolveGatewayEndpoints()).status;
+  }
+
+  private async expandForwardBundle(forwardId: string, depth = 0): Promise<string | null> {
+    if (!forwardId || depth > 2 || !this.runtime.isOneBotConnected()) return null;
+    try {
+      let raw = await this.runtime.onebot.query('get_forward_msg', { id: forwardId });
+      if (!raw) {
+        raw = await this.runtime.onebot.query('get_forward_msg', { message_id: forwardId });
+      }
+      const rec = asRecord(raw);
+      const rawNodes = Array.isArray(rec?.messages) ? rec.messages : Array.isArray(raw) ? raw : [];
+      if (rawNodes.length === 0) return null;
+
+      const botId = this.runtime.configService.get().qq.botId;
+      const indent = depth > 0 ? '  '.repeat(depth) : '';
+      const lines: string[] = [];
+      let totalChars = 0;
+
+      for (let i = 0; i < Math.min(rawNodes.length, 30); i += 1) {
+        const node = asRecord(rawNodes[i]);
+        const nodeData = asRecord(node?.data) ?? node;
+        if (!nodeData) continue;
+
+        const sender = parseSender(nodeData.sender);
+        const uid = asRecord(nodeData.sender)?.user_id ?? nodeData.user_id ?? nodeData.uin;
+        const uidStr = typeof uid === 'number' || typeof uid === 'string' ? String(uid) : '';
+        const speaker = sender?.card
+          || sender?.nickname
+          || (typeof nodeData.nickname === 'string' && nodeData.nickname.trim())
+          || (uidStr ? `成员_${uidStr.slice(-4)}` : '未知成员');
+
+        const parsed = parseMessageContent(nodeData.content ?? nodeData.message ?? nodeData.raw_message, botId);
+        let nodeText = parsed.text.replace(/\s+/gu, ' ').trim();
+        if (parsed.hasForward && parsed.forwards.length > 0 && depth < 2) {
+          const nestedParts: string[] = [];
+          for (const fwd of parsed.forwards.slice(0, 2)) {
+            if (!fwd.id) continue;
+            const nested = await this.expandForwardBundle(fwd.id, depth + 1);
+            if (nested) nestedParts.push(nested);
+          }
+          if (nestedParts.length > 0) {
+            nodeText = nodeText.includes('[合并转发]')
+              ? nodeText.replace('[合并转发]', nestedParts[0]!)
+              : `${nodeText} ${nestedParts.join(' ')}`.trim();
+          }
+        }
+        if (!nodeText) continue;
+
+        const line = `${indent}> ${speaker}: ${nodeText}`;
+        if (totalChars + line.length > 2400) {
+          lines.push(`${indent}> …（共 ${rawNodes.length} 条，已截断）`);
+          break;
+        }
+        lines.push(line);
+        totalChars += line.length;
+      }
+
+      if (lines.length === 0) return null;
+      return `[合并转发（共 ${rawNodes.length} 条）]\n${lines.join('\n')}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private async expandForwardInText(
+    text: string,
+    msgId: string,
+    knownForwardIds?: readonly string[],
+  ): Promise<string> {
+    if (!text.includes('[合并转发]') || text.includes('[合并转发（') || !this.runtime.isOneBotConnected()) {
+      return text;
+    }
+    const botId = this.runtime.configService.get().qq.botId;
+    let forwardIds = (knownForwardIds ?? []).filter(Boolean);
+    if (forwardIds.length === 0) {
+      try {
+        const rawRes = asRecord(
+          await this.runtime.onebot.query('get_msg', { message_id: normalizeMessageIdParam(msgId) }),
+        );
+        if (rawRes) {
+          const parsed = parseMessageContent(rawRes.message ?? rawRes.raw_message, botId);
+          forwardIds = parsed.forwards.map(f => f.id).filter((id): id is string => Boolean(id));
+        }
+      } catch {
+        return text;
+      }
+    }
+    if (forwardIds.length === 0) return text;
+
+    const expandedList: string[] = [];
+    for (const fwdId of forwardIds.slice(0, 2)) {
+      const expanded = await this.expandForwardBundle(fwdId, 0);
+      if (expanded) expandedList.push(expanded);
+    }
+    if (expandedList.length === 0) return text;
+
+    let result = text;
+    for (const block of expandedList) {
+      if (result.includes('[合并转发]')) {
+        result = result.replace('[合并转发]', block);
+      } else {
+        result = `${result}\n${block}`;
+      }
+    }
+    return result.trim();
+  }
+
+  private cacheHydratedQuote(replyId: string, value: MemoryRawMessage | null): void {
+    if (this.hydratedQuoteCache.size >= 500) {
+      const firstKey = this.hydratedQuoteCache.keys().next().value;
+      if (firstKey !== undefined) this.hydratedQuoteCache.delete(firstKey);
+    }
+    this.hydratedQuoteCache.set(replyId, value);
+  }
+
+  private async fetchQuoteFromOneBot(replyId: string): Promise<MemoryRawMessage | null> {
+    if (this.hydratedQuoteCache.has(replyId)) {
+      return this.hydratedQuoteCache.get(replyId) ?? null;
+    }
+    if (!this.runtime.isOneBotConnected()) {
+      return null;
+    }
+    try {
+      const botId = this.runtime.configService.get().qq.botId;
+      const rawRes = asRecord(
+        await this.runtime.onebot.query('get_msg', { message_id: normalizeMessageIdParam(replyId) }),
+      );
+      if (!rawRes) {
+        this.cacheHydratedQuote(replyId, null);
+        return null;
+      }
+      const parsed = parseMessageContent(rawRes.message ?? rawRes.raw_message, botId);
+      const sender = parseSender(rawRes.sender);
+      const senderRec = asRecord(rawRes.sender);
+      const rawUid = rawRes.user_id ?? senderRec?.user_id;
+      const senderId = rawUid !== undefined && rawUid !== null ? String(rawUid) : 'unknown';
+      const senderName = sender?.card
+        || sender?.nickname
+        || (senderId === 'unknown' ? '未知成员' : `成员_${senderId.slice(-4)}`);
+      let content = parsed.text.trim();
+      if (parsed.hasForward && content.includes('[合并转发]')) {
+        content = await this.expandForwardInText(
+          content,
+          replyId,
+          parsed.forwards.map(f => f.id).filter((id): id is string => Boolean(id)),
+        );
+      }
+      if (!content) {
+        this.cacheHydratedQuote(replyId, null);
+        return null;
+      }
+      const msg: MemoryRawMessage = {
+        msg_id: replyId,
+        timestamp: parseNumericTimestampMs(rawRes.time, Date.now()),
+        sender_id: senderId,
+        sender_name: senderName,
+        content,
+        reply_to: parsed.replyToMsgId ?? null,
+      };
+      this.cacheHydratedQuote(replyId, msg);
+      return msg;
+    } catch {
+      return null;
+    }
+  }
+
+  private async enrichBatchBeforeConsolidation(runId: string, batchId: string): Promise<Record<string, MemoryRawMessage>> {
+    const store = this.requireStore();
+    const batchMessages = store.getBatchMessages(runId, batchId);
+
+    // 1. Expand unexpanded merged forwards in current batch messages
+    for (const msg of batchMessages) {
+      if (msg.content.includes('[合并转发]') && !msg.content.includes('[合并转发（')) {
+        const expanded = await this.expandForwardInText(msg.content, msg.msg_id).catch(() => msg.content);
+        if (expanded !== msg.content) {
+          store.updateRawMessageContent(runId, msg.msg_id, expanded);
+        }
+      }
+    }
+
+    // 2. Resolve reply_to targets from local DB or OneBot get_msg
+    const replyIds = [...new Set(
+      batchMessages
+        .map(m => m.reply_to)
+        .filter((id): id is string => Boolean(id)),
+    )];
+    if (replyIds.length === 0) return {};
+
+    const replyContext = { ...store.getMessagesByIds(runId, replyIds) };
+    for (const [id, quoted] of Object.entries(replyContext)) {
+      if (quoted.content.includes('[合并转发]') && !quoted.content.includes('[合并转发（')) {
+        const expanded = await this.expandForwardInText(quoted.content, quoted.msg_id).catch(() => quoted.content);
+        if (expanded !== quoted.content) {
+          store.updateRawMessageContent(runId, quoted.msg_id, expanded);
+          replyContext[id] = { ...quoted, content: expanded };
+        }
+      }
+    }
+
+    for (const replyId of replyIds) {
+      if (replyContext[replyId]) continue;
+      const hydrated = await this.fetchQuoteFromOneBot(replyId);
+      if (hydrated) {
+        replyContext[replyId] = hydrated;
+      }
+    }
+    return replyContext;
+  }
+
+  private async ingestLiveInbound(inbound: QQInbound): Promise<void> {
+    if (inbound.kind !== 'message') return;
+    const store = this.store;
+    if (!store) return;
+
+    let text = (inbound.text || inbound.directText || '').trim();
+    if (!text) return;
+
+    const scopeId = inbound.groupId;
+    const msgId = inbound.messageId?.trim() || `in-${inbound.ts}-${inbound.userId}`;
+    if (inbound.hasForward || text.includes('[合并转发]')) {
+      const fwdIds = inbound.forwards?.map(f => f.id).filter((id): id is string => Boolean(id));
+      text = await this.expandForwardInText(text, msgId, fwdIds).catch(() => text);
+    }
+
+    const senderName = (inbound.sender?.card?.trim() || inbound.sender?.nickname?.trim())
+      || `成员_${String(inbound.userId).slice(-4)}`;
+
+    const msg: MemoryRawMessage = {
+      msg_id: msgId,
+      timestamp: inbound.ts > 0 ? inbound.ts : Date.now(),
+      sender_id: String(inbound.userId),
+      sender_name: senderName,
+      content: text,
+      reply_to: inbound.replyToMsgId?.trim() || null,
+    };
+
+    const runId = this.runIdForScope(scopeId);
+    const { insertedCount } = store.upsertDatasetMessages({
+      datasetId: runId,
+      name: this.formatScopeLabel(scopeId),
+      sourceType: 'live_scope',
+      sourceRef: scopeId,
+      messages: [msg],
+    });
+    const resolved = await this.resolveGatewayEndpoints();
+    store.ensureScopeRun({
+      scopeId,
+      datasetId: runId,
+      mode: 'gateway',
+      providerId: resolved.status.llmProviderId ?? null,
+      model: resolved.status.llmModel ?? 'unconfigured',
+      embeddingModel: resolved.status.embeddingModel ?? 'local-bigram-128d',
+      promptVersion: MEMORY_PROMPT_VERSION,
+      windowStrategy: DEFAULT_WINDOW_STRATEGY,
+      windowSize: DEFAULT_WINDOW_SIZE,
+      silenceGapMs: DEFAULT_SILENCE_GAP_MS,
+    });
+
+    if (insertedCount > 0) {
+      this.runtime.emitMemoryEvent(`Captured inbound message for memory in ${scopeId}`, {
+        scopeId,
+        msgId,
+      });
+      void this.maybeAutoConsolidateScope(scopeId).catch(() => {});
+    }
+  }
+
+  private async discoverScopeIds(): Promise<string[]> {
+    const scopeIds = new Set<string>(this.runtime.getConfiguredScopeIds());
+    const dir = this.runtime.getAwarenessDir();
+    if (existsSync(dir)) {
+      const files = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const f of files) {
+        if (!f.isFile() || !f.name.endsWith('.json')) continue;
+        const parsed = parseTimelineFilename(f.name);
+        if (parsed) scopeIds.add(parsed.scopeId);
+      }
+    }
+    return [...scopeIds];
+  }
+
+  private async syncScopeMessages(scopeId: string, modelStatus?: MemoryModelStatus): Promise<MemoryScopeSummary> {
+    const store = this.requireStore();
+    const runId = this.runIdForScope(scopeId);
+    const collected = new Map<string, MemoryRawMessage>();
+
+    // 1. Read persisted .run/awareness/(group|private)_<id>.json
+    const fileName = timelineFilenameForScope(scopeId);
+    if (fileName) {
+      const fullPath = path.join(this.runtime.getAwarenessDir(), fileName);
+      if (existsSync(fullPath)) {
+        try {
+          const raw = JSON.parse(await readFile(fullPath, 'utf8')) as unknown;
+          const rec = asRecord(raw);
+          const timeline = Array.isArray(rec?.timeline) ? (rec.timeline as AwarenessDiskEntry[]) : [];
+          timeline.forEach((item, idx) => {
+            const msg = mapTimelineEntry(item, idx);
+            if (msg) collected.set(msg.msg_id, msg);
+          });
+        } catch {
+          // ignore unreadable snapshot file
+        }
+      }
+    }
+
+    // 2. Merge in-memory live timeline from AwarenessEngine
+    const liveEntries = this.runtime.getAwarenessTimeline(scopeId, 500);
+    liveEntries.forEach((item, idx) => {
+      const msg = mapTimelineEntry({
+        id: item.id,
+        messageId: item.messageId,
+        kind: item.kind,
+        userId: item.userId,
+        displayName: item.displayName,
+        text: item.text,
+        ts: item.ts,
+        replyToMsgId: item.replyToMsgId,
+        recalled: item.recalled,
+      }, idx);
+      if (msg) collected.set(msg.msg_id, msg);
+    });
+
+    const messages = [...collected.values()].sort((a, b) => a.timestamp - b.timestamp);
+    store.upsertDatasetMessages({
+      datasetId: runId,
+      name: this.formatScopeLabel(scopeId),
+      sourceType: 'live_scope',
+      sourceRef: scopeId,
+      messages,
+    });
+
+    const resolvedModel = modelStatus ?? await this.getModelStatus();
+    store.ensureScopeRun({
+      scopeId,
+      datasetId: runId,
+      mode: 'gateway',
+      providerId: resolvedModel.llmProviderId ?? null,
+      model: resolvedModel.llmModel ?? 'unconfigured',
+      embeddingModel: resolvedModel.embeddingModel ?? 'local-bigram-128d',
+      promptVersion: MEMORY_PROMPT_VERSION,
+      windowStrategy: DEFAULT_WINDOW_STRATEGY,
+      windowSize: DEFAULT_WINDOW_SIZE,
+      silenceGapMs: DEFAULT_SILENCE_GAP_MS,
+    });
+
+    return this.buildScopeSummary(scopeId);
+  }
+
+  private buildScopeSummary(scopeId: string): MemoryScopeSummary {
+    const store = this.requireStore();
+    const runId = this.runIdForScope(scopeId);
+    const ds = store.getDataset(runId);
+    const detail = store.getRunDetail(runId);
+    const social = store.querySocial(runId);
+    const totalMessages = ds?.messageCount ?? 0;
+    const pendingMessages = ds ? store.getPendingMessageCount(runId, runId) : 0;
+    const consolidatedMessages = Math.max(0, totalMessages - pendingMessages);
+    const isRunning = this.activeScopes.has(scopeId);
+    const fw = this.runtime.configService.getEffectiveGroupConfig(scopeId).firewall;
+
+    return {
+      scopeId,
+      label: this.formatScopeLabel(scopeId),
+      kind: scopeKind(scopeId),
+      ingestEnabled: fw.memoryIngestEnabled,
+      autoConsolidate: fw.memoryAutoConsolidate,
+      recallEnabled: fw.memoryRecallEnabled,
+      totalMessages,
+      consolidatedMessages,
+      pendingMessages,
+      speakerCount: ds?.speakerCount ?? 0,
+      lastMessageAt: ds?.endTs ?? null,
+      status: isRunning ? 'running' : detail?.run.status === 'failed' ? 'failed' : 'idle',
+      errorMessage: detail?.run.errorMessage ?? null,
+      episodeCount: detail?.stats.episodeCount ?? 0,
+      discardedCount: detail?.stats.discardedCount ?? 0,
+      entityCount: detail?.stats.entityCount ?? 0,
+      relationCount: detail?.stats.relationCount ?? 0,
+      profileCount: social.profileSnapshots.length,
+      slangCount: social.slangEntries.length,
+      updatedAt: detail?.run.updatedAt ?? null,
+    };
+  }
+
+  getFirewallStageBadges(scopeId: string): { readonly badges: FirewallStageBadge[]; readonly summary?: Record<string, unknown> } {
+    if (!this.store || scopeId === 'global' || scopeId === 'private') {
+      const scopes = this.store ? this.store.listDatasets().filter(d => d.sourceType === 'live_scope') : [];
+      const totalMsgs = scopes.reduce((acc, d) => acc + d.messageCount, 0);
+      return {
+        badges: [
+          { label: '累计样本', value: `${totalMsgs} 条` },
+        ],
+      };
+    }
+    const summary = this.buildScopeSummary(scopeId);
+    return {
+      badges: [
+        { label: '待梳理', value: `${summary.pendingMessages} 条`, tone: summary.pendingMessages > 0 ? 'warn' : 'ok' },
+        { label: '情景', value: String(summary.episodeCount) },
+        { label: '实体', value: String(summary.entityCount) },
+      ],
+    };
+  }
+
+  async recallForConversation(req: MemoryRecallContextRequest): Promise<MemoryRecallContextResult | null> {
+    if (!this.store || !this.engine) return null;
+    const fw = this.runtime.configService.getEffectiveGroupConfig(req.scopeId).firewall;
+    if (!fw.memoryRecallEnabled) return null;
+    const resolved = await this.resolveGatewayEndpoints().catch(() => ({ embeddingEndpoint: undefined }));
+    const res = await this.engine.recallForPrompt(
+      this.runIdForScope(req.scopeId),
+      {
+        query: req.query,
+        senderName: req.senderName,
+        recentSpeakers: req.recentSpeakers,
+        topK: 4,
+        minScore: 0.22,
+        maxChars: req.maxChars ?? 1800,
+      },
+      {
+        embeddingEndpoint: resolved.embeddingEndpoint,
+        embeddingTimeoutMs: 1500,
+      },
+    );
+    if (res.hitCount === 0 || !res.formattedSection) return null;
+    return {
+      formattedSection: res.formattedSection,
+      hitCount: res.hitCount,
+      degraded: res.degraded,
+      mode: res.mode,
+    };
+  }
+
+  private async syncAllRealScopes(): Promise<void> {
+    const status = await this.getModelStatus();
+    const ids = await this.discoverScopeIds();
+    for (const id of ids) {
+      await this.syncScopeMessages(id, status);
+    }
+  }
+
+  private async resumeInterruptedScopes(interruptedRunIds: readonly string[]): Promise<void> {
+    const store = this.store;
+    if (!store) return;
+    const { status: modelStatus, llmEndpoint } = await this.resolveGatewayEndpoints();
+    if (!modelStatus.ready || !llmEndpoint) return;
+
+    for (const runId of interruptedRunIds) {
+      if (!runId.startsWith('scope:')) continue;
+      const scopeId = runId.slice('scope:'.length);
+      if (this.activeScopes.has(scopeId)) continue;
+      const detail = store.getRunDetail(runId);
+      if (!detail) continue;
+      const hasPending = Boolean(store.getNextPendingBatch(runId)) || store.getPendingMessageCount(runId, runId) > 0;
+      if (!hasPending) continue;
+
+      void this.consolidateScope(scopeId, {
+        action: 'all',
+        windowStrategy: detail.run.windowStrategy,
+        windowSize: detail.run.windowSize,
+        silenceGapMs: detail.run.silenceGapMs,
+      }).catch(() => {});
+      this.runtime.emitMemoryEvent(`Resumed interrupted memory consolidation for ${scopeId}`, { scopeId });
+    }
+  }
+
+  private async scanAutoConsolidateScopes(): Promise<void> {
+    if (!this.store) return;
+    const scopeIds = await this.discoverScopeIds().catch(() => []);
+    for (const scopeId of scopeIds) {
+      await this.maybeAutoConsolidateScope(scopeId).catch(() => {});
+    }
+  }
+
+  private async maybeAutoConsolidateScope(scopeId: string, now = Date.now()): Promise<void> {
+    const store = this.store;
+    if (!store || this.activeScopes.has(scopeId) || this.pendingAutoChecks.has(scopeId)) return;
+
+    const fw = this.runtime.configService.getEffectiveGroupConfig(scopeId).firewall;
+    if (!fw.enabled || !fw.inboundEnabled || !fw.memoryIngestEnabled || !fw.memoryAutoConsolidate) {
+      return;
+    }
+
+    const lastFailAt = this.autoFailureAt.get(scopeId);
+    if (lastFailAt !== undefined && now - lastFailAt < 5 * 60_000) {
+      return;
+    }
+
+    this.pendingAutoChecks.add(scopeId);
+    try {
+      const { status: modelStatus, llmEndpoint } = await this.resolveGatewayEndpoints();
+      if (!modelStatus.ready || !llmEndpoint) return;
+
+      const runId = this.runIdForScope(scopeId);
+      const ds = store.getDataset(runId);
+      if (!ds) return;
+
+      const detail = store.getRunDetail(runId);
+      const strategy = detail?.run.windowStrategy ?? DEFAULT_WINDOW_STRATEGY;
+      const windowSize = detail?.run.windowSize ?? DEFAULT_WINDOW_SIZE;
+      const silenceGapMs = detail?.run.silenceGapMs ?? DEFAULT_SILENCE_GAP_MS;
+
+      const pending = store.getPendingSummary(runId, runId);
+      if (detail?.run.status === 'cancelled') {
+        const cancelledCount = this.manualCancelledAtCount.get(scopeId);
+        if (cancelledCount !== undefined && pending.pendingMessages <= cancelledCount) {
+          return;
+        }
+      }
+
+      const decision = shouldAutoConsolidate({
+        pending,
+        windowStrategy: strategy,
+        windowSize,
+        silenceGapMs,
+        now,
+      });
+      if (!decision.shouldRun) return;
+
+      this.runtime.emitMemoryEvent(`Auto-triggered memory consolidation for ${scopeId} (${decision.reason})`, {
+        scopeId,
+        reason: decision.reason,
+        pendingMessages: pending.pendingMessages,
+        unbatchedMessages: pending.unbatchedMessages,
+      });
+      await this.consolidateScope(
+        scopeId,
+        {
+          action: 'all',
+          windowStrategy: strategy,
+          windowSize,
+          silenceGapMs,
+        },
+        { autoTriggerReason: decision.reason },
+      );
+    } finally {
+      this.pendingAutoChecks.delete(scopeId);
+    }
+  }
+
+  async listScopes(): Promise<MemoryScopeListResponse> {
+    const modelStatus = await this.getModelStatus();
+    const ids = await this.discoverScopeIds();
+    const scopes: MemoryScopeSummary[] = [];
+    for (const id of ids) {
+      scopes.push(await this.syncScopeMessages(id, modelStatus));
+    }
+    scopes.sort((a, b) => {
+      const aHas = a.totalMessages > 0 ? 0 : 1;
+      const bHas = b.totalMessages > 0 ? 0 : 1;
+      if (aHas !== bHas) return aHas - bHas;
+      return (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0);
+    });
+    return { scopes, modelStatus };
+  }
+
+  async getScopeDetail(scopeId: string): Promise<MemoryScopeDetailResponse> {
+    const modelStatus = await this.getModelStatus();
+    const scope = await this.syncScopeMessages(scopeId, modelStatus);
+    const runId = this.runIdForScope(scopeId);
+    const detail = this.requireStore().getRunDetail(runId)!;
+    return {
+      scope,
+      modelStatus,
+      batches: detail.batches,
+      settings: {
+        windowStrategy: detail.run.windowStrategy,
+        windowSize: detail.run.windowSize,
+        silenceGapMs: detail.run.silenceGapMs,
+      },
+    };
+  }
+
+  async syncScope(scopeId: string): Promise<MemoryScopeDetailResponse> {
+    const detail = await this.getScopeDetail(scopeId);
+    this.runtime.emitMemoryEvent(`Synced real messages for scope ${scopeId}`, { scopeId });
+    return detail;
+  }
+
+  async consolidateScope(
+    scopeId: string,
+    body: MemoryScopeConsolidateRequest,
+    internalOptions?: { readonly autoTriggerReason?: AutoConsolidateTriggerReason },
+  ): Promise<MemoryScopeDetailResponse> {
+    if (this.activeScopes.has(scopeId)) {
+      if (internalOptions?.autoTriggerReason) {
+        return this.getScopeDetail(scopeId);
+      }
+      throw new ConflictException(`作用域 ${scopeId} 正在进行后台记忆梳理`);
+    }
+    this.manualCancelledAtCount.delete(scopeId);
+    this.autoFailureAt.delete(scopeId);
+
+    const { status: modelStatus, llmEndpoint, embeddingEndpoint } = await this.resolveGatewayEndpoints();
+    if (!modelStatus.ready || !llmEndpoint) {
+      throw new UnprocessableEntityException(
+        '请先在「模型」页面配置 Memory 模型以及对应 Provider 的 API Key，再运行真实记忆梳理。',
+      );
+    }
+
+    await this.syncScopeMessages(scopeId, modelStatus);
+    const store = this.requireStore();
+    const engine = this.requireEngine();
+    const runId = this.runIdForScope(scopeId);
+
+    const strategy = body.windowStrategy === 'count' ? 'count' : DEFAULT_WINDOW_STRATEGY;
+    const windowSize = Math.max(5, Math.min(200, Math.floor(Number(body.windowSize) || DEFAULT_WINDOW_SIZE)));
+    const silenceGapMs = Math.max(60_000, Math.floor(Number(body.silenceGapMs) || DEFAULT_SILENCE_GAP_MS));
+
+    store.ensureScopeRun({
+      scopeId,
+      datasetId: runId,
+      mode: 'gateway',
+      providerId: modelStatus.llmProviderId ?? null,
+      model: modelStatus.llmModel ?? 'unconfigured',
+      embeddingModel: modelStatus.embeddingModel ?? 'local-bigram-128d',
+      promptVersion: MEMORY_PROMPT_VERSION,
+      windowStrategy: strategy,
+      windowSize,
+      silenceGapMs,
+    });
+
+    const isAutoMode = Boolean(internalOptions?.autoTriggerReason);
+    if (!body.batchId) {
+      if (isAutoMode) {
+        const pending = store.getPendingSummary(runId, runId);
+        const check = shouldAutoConsolidate({
+          pending,
+          windowStrategy: strategy,
+          windowSize,
+          silenceGapMs,
+          now: Date.now(),
+        });
+        if (check.reason === 'window_full' || check.reason === 'silence_gap') {
+          store.appendPendingBatches(runId, runId, { strategy, windowSize, silenceGapMs });
+        }
+      } else {
+        store.appendPendingBatches(runId, runId, {
+          strategy,
+          windowSize,
+          silenceGapMs,
+        });
+      }
+    }
+
+    const targetBatch = body.batchId?.trim() || undefined;
+    const nextPending = targetBatch ? store.getBatch(runId, targetBatch) : store.getNextPendingBatch(runId);
+    if (!nextPending) {
+      return this.getScopeDetail(scopeId);
+    }
+
+    if (body.action === 'step' || targetBatch) {
+      const replyContextById = await this.enrichBatchBeforeConsolidation(runId, nextPending.batchId);
+      const result = await engine.runSingleBatch(runId, targetBatch ?? nextPending.batchId, {
+        llmEndpoint,
+        embeddingEndpoint,
+        replyContextById,
+      });
+      this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
+        scopeId,
+        batchId: result.batch.batchId,
+      });
+      return this.getScopeDetail(scopeId);
+    }
+
+    // Background incremental 'all' runner
+    const token = { cancelled: false, shuttingDown: false };
+    this.activeScopes.set(scopeId, token);
+    store.updateRunStatus(runId, 'running', null);
+    this.runtime.emitMemoryEvent(`Started memory consolidation for ${scopeId}`, { scopeId, status: 'running' });
+
+    void (async () => {
+      try {
+        while (!token.cancelled && !token.shuttingDown) {
+          if (isAutoMode) {
+            const curPending = store.getPendingSummary(runId, runId);
+            const check = shouldAutoConsolidate({
+              pending: curPending,
+              windowStrategy: strategy,
+              windowSize,
+              silenceGapMs,
+              now: Date.now(),
+            });
+            if (check.reason === 'window_full' || check.reason === 'silence_gap') {
+              store.appendPendingBatches(runId, runId, { strategy, windowSize, silenceGapMs });
+            }
+          } else {
+            store.appendPendingBatches(runId, runId, { strategy, windowSize, silenceGapMs });
+          }
+          const next = store.getNextPendingBatch(runId);
+          if (!next) break;
+          const replyContextById = await this.enrichBatchBeforeConsolidation(runId, next.batchId);
+          const result = await engine.runSingleBatch(runId, next.batchId, {
+            llmEndpoint,
+            embeddingEndpoint,
+            keepRunStatusRunning: true,
+            replyContextById,
+          });
+          this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
+            scopeId,
+            batchId: result.batch.batchId,
+          });
+        }
+        if (token.shuttingDown) {
+          if (this.store === store && store.getNextPendingBatch(runId)) {
+            store.updateRunStatus(runId, 'running', null);
+          }
+          return;
+        }
+        if (token.cancelled) {
+          store.updateRunStatus(runId, 'cancelled', '用户手动停止梳理');
+          this.runtime.emitMemoryEvent(`Cancelled memory consolidation for ${scopeId}`, { scopeId });
+        } else {
+          const remaining = store.getNextPendingBatch(runId);
+          store.updateRunStatus(runId, remaining ? 'created' : 'completed', null);
+        }
+      } catch (err) {
+        if (token.shuttingDown) return;
+        this.autoFailureAt.set(scopeId, Date.now());
+        const message = err instanceof Error ? err.message : String(err);
+        this.runtime.emitMemoryEvent(`Memory consolidation failed for ${scopeId}`, {
+          scopeId,
+          error: message,
+        });
+      } finally {
+        if (this.activeScopes.get(scopeId) === token) {
+          this.activeScopes.delete(scopeId);
+        }
+      }
+    })();
+
+    return this.getScopeDetail(scopeId);
+  }
+
+  async cancelScope(scopeId: string): Promise<MemoryScopeDetailResponse> {
+    const store = this.requireStore();
+    const runId = this.runIdForScope(scopeId);
+    this.manualCancelledAtCount.set(scopeId, store.getPendingMessageCount(runId, runId));
+
+    const token = this.activeScopes.get(scopeId);
+    if (token) {
+      token.cancelled = true;
+    } else {
+      const detail = store.getRunDetail(runId);
+      store.resetRunningBatches(runId);
+      if (detail?.run.status === 'running') {
+        store.updateRunStatus(runId, 'cancelled', '用户手动停止梳理');
+      }
+    }
+    this.runtime.emitMemoryEvent(`Cancelled consolidation for ${scopeId}`, { scopeId });
+    return this.getScopeDetail(scopeId);
+  }
+
+  async resetScope(scopeId: string): Promise<MemoryScopeDetailResponse> {
+    if (this.activeScopes.has(scopeId)) {
+      throw new ConflictException('请先停止正在运行的记忆梳理任务再重置');
+    }
+    const runId = this.runIdForScope(scopeId);
+    await this.syncScopeMessages(scopeId);
+    this.requireStore().resetRunConsolidation(runId);
+    this.runtime.emitMemoryEvent(`Reset consolidated memory for ${scopeId}`, { scopeId });
+    return this.getScopeDetail(scopeId);
+  }
+
+  async getScopeMessages(scopeId: string, batchId?: string): Promise<MemoryScopeMessagesResponse> {
+    await this.syncScopeMessages(scopeId);
+    const runId = this.runIdForScope(scopeId);
+    const messages = this.requireStore().getRunMessages(runId, batchId?.trim() || undefined, 500);
+    return {
+      scopeId,
+      batchId: batchId?.trim() || null,
+      messages,
+    };
+  }
+
+  async getScopeEpisodes(scopeId: string, batchId?: string): Promise<MemoryEpisodesResponse> {
+    await this.getScopeDetail(scopeId);
+    const data = this.requireEngine().getEpisodesWithCoverage(this.runIdForScope(scopeId), batchId?.trim() || undefined);
+    return {
+      scopeId,
+      batchId: batchId?.trim() || null,
+      ...data,
+    };
+  }
+
+  async getScopeGraph(
+    scopeId: string,
+    query: {
+      readonly q?: string;
+      readonly entityType?: string;
+      readonly minConfidence?: number;
+      readonly upToBatchId?: string;
+    },
+  ): Promise<MemoryGraphResponse> {
+    await this.getScopeDetail(scopeId);
+    let parsedType: MemoryEntityType | undefined;
+    if (query.entityType?.trim()) {
+      const res = MemoryEntityTypeSchema.safeParse(query.entityType.trim());
+      if (res.success) parsedType = res.data;
+    }
+    const graph = this.requireEngine().getGraphWithEvidence(this.runIdForScope(scopeId), {
+      q: query.q,
+      entityType: parsedType,
+      minConfidence: query.minConfidence,
+      upToBatchId: query.upToBatchId?.trim() || undefined,
+    });
+    return { scopeId, ...graph };
+  }
+
+  async getScopeSocial(scopeId: string, batchId?: string): Promise<MemorySocialResponse> {
+    await this.getScopeDetail(scopeId);
+    const social = this.requireEngine().getSocialWithEvidence(this.runIdForScope(scopeId), batchId?.trim() || undefined);
+    return {
+      scopeId,
+      batchId: batchId?.trim() || null,
+      ...social,
+    };
+  }
+
+  async listScopeTraces(scopeId: string, batchId?: string): Promise<MemoryTracesResponse> {
+    await this.getScopeDetail(scopeId);
+    return {
+      scopeId,
+      batchId: batchId?.trim() || null,
+      traces: this.requireStore().listTraces(this.runIdForScope(scopeId), batchId?.trim() || undefined),
+    };
+  }
+
+  async getScopeTraceDetail(scopeId: string, traceId: string): Promise<MemoryTraceDetail> {
+    await this.getScopeDetail(scopeId);
+    const trace = this.requireStore().getTraceDetail(this.runIdForScope(scopeId), traceId);
+    if (!trace) throw new NotFoundException(`Trace "${traceId}" 不存在`);
+    return trace;
+  }
+
+  async recallTestScope(scopeId: string, body: MemoryRecallTestRequest): Promise<MemoryRecallTestResponse> {
+    await this.getScopeDetail(scopeId);
+    const { embeddingEndpoint } = await this.resolveGatewayEndpoints();
+    return this.requireEngine().recallTest(this.runIdForScope(scopeId), body ?? { query: '' }, {
+      embeddingEndpoint,
+    });
+  }
+}

@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { StdioAcpClient, type AcpDriver, type AcpSessionCreateOptions } from '../acp/client.js';
+import { ConversationLoop } from '../bridge/conversation-loop.js';
+import { readAppConfig, type AcpConfig } from '../config.js';
+import type { QQInbound } from '../onebot/protocol.js';
+
+const testEnv = { ONEBOT_URL: 'ws://127.0.0.1:3001', QQ_BOT_ID: '1', QQ_GROUP_IDS: '42' };
+
+const fakeAgent = String.raw`
+import { createInterface } from 'node:readline';
+const lines = createInterface({ input: process.stdin });
+const sessions = new Map();
+const held = new Map();
+let nextId = 0;
+const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
+const selectors = state => [
+  { id: 'model', name: 'Model', type: 'select', currentValue: state.model,
+    options: ['default', 'group-a', 'group-b'].map(value => ({ value, name: value })) },
+  { id: 'reasoning_effort', name: 'Effort', type: 'select', currentValue: state.effort,
+    options: (state.model === 'group-a' ? ['low', 'high'] : ['medium', 'high']).map(value => ({ value, name: value })) },
+];
+lines.on('line', line => {
+  const { method, params, id } = JSON.parse(line);
+  const respond = result => send({ id, result });
+  switch (method) {
+    case 'initialize':
+      respond({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } });
+      break;
+    case 'session/new': {
+      const sessionId = process.pid + ':' + ++nextId;
+      const state = { model: 'default', effort: 'medium' };
+      sessions.set(sessionId, state);
+      respond({ sessionId, configOptions: selectors(state) });
+      break;
+    }
+    case 'session/set_config_option': {
+      const { sessionId, configId, value } = params;
+      const state = sessions.get(sessionId);
+      if (!selectors(state).find(option => option.id === configId)?.options.some(option => option.value === value)) {
+        send({ id, error: { code: -32602, message: 'synthetic secret diagnostic' } });
+        break;
+      }
+      if (configId === 'model') {
+        state.model = value;
+        if (value === 'group-a') state.effort = 'low';
+      } else {
+        state.effort = value;
+      }
+      respond({ configOptions: selectors(state) });
+      break;
+    }
+    case 'session/prompt': {
+      const state = sessions.get(params.sessionId);
+      if (params.prompt[0].text === 'hold') {
+        held.set(params.sessionId, id);
+        break;
+      }
+      send({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: state.model + ':' + state.effort },
+      } } });
+      respond({ stopReason: 'end_turn' });
+      break;
+    }
+    case 'session/cancel': {
+      const promptId = held.get(params.sessionId);
+      if (promptId !== undefined) send({ id: promptId, result: { stopReason: 'cancelled' } });
+      break;
+    }
+    case 'session/close':
+      sessions.delete(params.sessionId);
+      respond({});
+      break;
+  }
+});
+`;
+
+test('ACP isolates per-session model and effort and defers Provider restart until the active turn settles', { timeout: 20_000 }, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-acp-'));
+  const filename = path.join(dir, 'agent.mjs');
+  await writeFile(filename, fakeAgent);
+  const base = readAppConfig(testEnv, path.join(dir, 'missing.toml')).acp;
+  const cfg: AcpConfig = { ...base, preset: 'custom', command: process.execPath, cwd: dir, args: [filename] };
+  const client = new StdioAcpClient(cfg);
+  try {
+    assert.equal(client.getRuntimeStatus().state, 'idle');
+    await client.requestReload();
+    assert.equal(client.getRuntimeStatus().state, 'ready');
+
+    const first = await client.createSession({ scopeId: '42', model: 'group-a', reasoningEffort: 'high' });
+    const second = await client.createSession({ scopeId: '43', model: 'group-b' });
+    assert.equal(first.sessionId.split(':')[0], second.sessionId.split(':')[0]);
+    assert.equal((await client.promptSession(first.sessionId, 'check')).outputText, 'group-a:high');
+    assert.equal((await client.promptSession(second.sessionId, 'check')).outputText, 'group-b:medium');
+    await assert.rejects(
+      client.createSession({ scopeId: '42', model: 'group-a', reasoningEffort: 'medium' }),
+      { message: 'Group reasoning effort is unavailable for the selected model.' },
+    );
+
+    const heldTurn = client.promptSession(first.sessionId, 'hold');
+    assert.equal(client.getRuntimeStatus().activeTurns, 1);
+    const provider = { name: 'Custom', base_url: 'https://example.invalid/v1', wire_api: 'responses' as const };
+    client.reconfigure({ ...cfg, modelProvider: 'example', modelProviders: { example: provider } });
+    assert.equal(client.getRuntimeStatus().pendingRestart, true);
+    assert.equal(client.hasSession(first.sessionId), true);
+    const nextSession = client.createSession();
+    await client.cancelSession(first.sessionId);
+    assert.equal((await heldTurn).stopReason, 'cancelled');
+    const next = await nextSession;
+    assert.notEqual(first.sessionId.split(':')[0], next.sessionId.split(':')[0]);
+    assert.equal(client.hasSession(first.sessionId), false);
+    assert.equal(client.getRuntimeStatus().pendingRestart, false);
+
+    client.reconfigure({
+      ...cfg, modelProvider: 'example',
+      modelProviders: { example: { wire_api: 'responses', base_url: provider.base_url, name: provider.name } },
+    });
+    assert.equal(client.getRuntimeStatus().pendingRestart, false);
+    assert.equal(client.hasSession(next.sessionId), true);
+  } finally {
+    await client.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ConversationLoop creates a new session after a group override change or ACP recycle', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-acp-group-'));
+  const cfg = readAppConfig(testEnv, path.join(dir, 'missing.toml'));
+  let overrides: Partial<Pick<AcpConfig, 'model' | 'reasoningEffort'>> = { model: 'group-a', reasoningEffort: 'high' };
+  const created: AcpSessionCreateOptions[] = [];
+  const closed: string[] = [];
+  const live = new Set<string>();
+  const acp: AcpDriver = {
+    hasSession: id => live.has(id),
+    async createSession(options) {
+      created.push(options ?? {});
+      const sessionId = String(created.length);
+      live.add(sessionId);
+      return { sessionId };
+    },
+    async promptSession() { return { outputText: '', stopReason: 'end_turn', toolCalls: [] }; },
+    async cancelSession() {},
+    async closeSession(id) { closed.push(id); live.delete(id); },
+    async stop() {},
+  };
+  const loop = new ConversationLoop('42', 1, acp, cfg.bridge, async () => undefined, {
+    getSessionModelOverrides: () => overrides,
+  });
+  const inbound: QQInbound = {
+    kind: 'message', groupId: '42', userId: 2, botId: 1, segments: [], text: 'ping', directText: 'ping',
+    mentionedUserIds: [], isAtBot: false, hasForward: false, imageCount: 0, faceIds: [], ts: 1, trust: 'NORMAL',
+  };
+  try {
+    loop.enqueueInbound(inbound);
+    await loop.drain();
+    loop.enqueueInbound(inbound);
+    await loop.drain();
+    assert.equal(created.length, 1);
+    assert.equal(created[0]?.model, 'group-a');
+    assert.equal(created[0]?.reasoningEffort, 'high');
+
+    overrides = { model: 'group-b', reasoningEffort: 'inherit' };
+    loop.enqueueInbound(inbound);
+    await loop.drain();
+    assert.deepEqual(closed, ['1']);
+    assert.equal(created[1]?.model, 'group-b');
+    assert.equal(created[1]?.reasoningEffort, undefined);
+
+    live.clear();
+    loop.enqueueInbound(inbound);
+    await loop.drain();
+    assert.deepEqual(closed, ['1', '2']);
+    assert.equal(created[2]?.model, 'group-b');
+  } finally {
+    await loop.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

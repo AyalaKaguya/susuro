@@ -1,0 +1,671 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { parse } from 'smol-toml';
+import type { AcpDriver, AcpPromptCallbacks, AcpPromptResult, AcpSessionCreateOptions, AcpSessionHandle } from '../acp/client.js';
+import { buildSanitizedCodexConfig, collectRuntimeAllowedTools } from '../acp/codex-home.js';
+import { buildClientCapabilities, evaluatePermission } from '../acp/policy.js';
+import { ConversationLoop, type MemoryRecallContextRequest } from '../bridge/conversation-loop.js';
+import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
+import { ConfigService, readAppConfig } from '../config.js';
+import { SandboxManager } from '../infra/sandbox/manager.js';
+import type { QQInbound } from '../onebot/protocol.js';
+
+function makeConfig(overrides: Record<string, string> = {}) {
+  return readAppConfig({
+    ONEBOT_URL: 'ws://127.0.0.1:3001/',
+    QQ_BOT_ID: '100000005',
+    QQ_GROUP_IDS: '100000001,123456',
+    QQ_PRIVATE_ENABLED: '1',
+    ACP_ASYNC_THRESHOLD_MS: '80',
+    ACP_ASYNC_MAX_MS: '5000',
+    ...overrides,
+  });
+}
+
+function makeInbound(overrides: Partial<QQInbound> = {}): QQInbound {
+  return {
+    kind: 'message',
+    groupId: '100000001',
+    userId: 100000004,
+    botId: 100000005,
+    messageId: String(Math.floor(Math.random() * 1_000_000) + 1),
+    segments: [{ type: 'text', data: { text: 'hello' } }],
+    text: 'hello',
+    directText: 'hello',
+    mentionedUserIds: [100000005],
+    isAtBot: true,
+    hasForward: false,
+    imageCount: 0,
+    faceIds: [],
+    ts: Date.now(),
+    trust: 'HIGH',
+    ...overrides,
+  };
+}
+
+test('buildSanitizedCodexConfig preserves provider and strips desktop plugins/hooks/MCPs', () => {
+  const sourceToml = `
+model = "gpt-6.2-sol"
+model_provider = "custom"
+openai_base_url = "https://api.kbsfdxc.net/v1"
+chatgpt_base_url = "https://api.kbsfdxc.net/backend-api/"
+web_search = "live"
+notify = ["computer-use.exe", "turn-ended"]
+
+[model_providers.custom]
+base_url = "https://api.kbsfdxc.net/backend-api/codex"
+wire_api = "responses"
+experimental_bearer_token = "secret-token"
+
+[features]
+memories = true
+respect_system_proxy = true
+
+[plugins."computer-use@openai-bundled"]
+enabled = true
+
+[mcp_servers.dbx]
+command = "dbx-mcp.exe"
+
+[mcp_servers.node_repl]
+command = "node_repl.exe"
+
+[mcp_servers.safe_docs]
+command = "docs-mcp"
+`;
+
+  const cfgZero = makeConfig();
+  const sanitizedZero = parse(buildSanitizedCodexConfig(sourceToml, cfgZero.acp)) as Record<string, unknown>;
+  assert.equal(sanitizedZero.model, 'gpt-6.2-sol');
+  assert.equal(sanitizedZero.model_provider, 'custom');
+  assert.equal(sanitizedZero.openai_base_url, 'https://api.kbsfdxc.net/v1');
+  assert.equal(sanitizedZero.chatgpt_base_url, 'https://api.kbsfdxc.net/backend-api/');
+  assert.equal(sanitizedZero.web_search, 'disabled');
+  assert.equal(sanitizedZero.approval_policy, 'on-request');
+  assert.equal(sanitizedZero.sandbox_mode, 'read-only');
+  assert.equal(sanitizedZero.plugins, undefined);
+  assert.equal(sanitizedZero.notify, undefined);
+  assert.equal(sanitizedZero.mcp_servers, undefined);
+  assert.deepEqual({ ...(sanitizedZero.features as Record<string, unknown>) }, {
+    memories: false,
+    shell_tool: false,
+    web_search_request: false,
+    view_image: false,
+    respect_system_proxy: true,
+  });
+  assert.ok(sanitizedZero.model_providers);
+
+  const cfgAllowMcp = makeConfig({ ACP_ALLOWED_MCP_SERVERS: 'safe_docs' });
+  const sanitizedAllowMcp = parse(buildSanitizedCodexConfig(sourceToml, cfgAllowMcp.acp)) as Record<string, unknown>;
+  const mcp = sanitizedAllowMcp.mcp_servers as Record<string, unknown>;
+  assert.deepEqual(Object.keys(mcp), ['safe_docs']);
+
+  const sanitizedWebSubagent = parse(
+    buildSanitizedCodexConfig(sourceToml, cfgZero.acp, ['read', 'search', 'fetch', 'view_image', 'web_search', 'subagent']),
+  ) as Record<string, unknown>;
+  assert.equal(sanitizedWebSubagent.web_search, 'live');
+  assert.equal(sanitizedWebSubagent.sandbox_mode, 'read-only');
+  assert.deepEqual({ ...(sanitizedWebSubagent.features as Record<string, unknown>) }, {
+    memories: false,
+    shell_tool: false,
+    web_search_request: true,
+    view_image: true,
+    respect_system_proxy: true,
+    multi_agent: true,
+    multi_agent_v2: true,
+  });
+
+  const runtimeTools = collectRuntimeAllowedTools(cfgZero);
+  for (const toolName of ['read', 'search', 'fetch', 'view_image', 'web_search', 'subagent']) {
+    assert.equal(runtimeTools.includes(toolName), true, `Missing runtime tool: ${toolName}`);
+  }
+  assert.equal(runtimeTools.includes('execute'), false);
+});
+
+test('evaluatePermission and buildClientCapabilities enforce default zero-tool policy', () => {
+  const req = {
+    sessionId: 's1',
+    toolCall: { toolCallId: 'tc1', kind: 'execute' as const, title: 'Run shell', name: 'bash' },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' as const },
+      { optionId: 'deny', name: 'Deny', kind: 'reject_once' as const },
+    ],
+  };
+
+  const denied = evaluatePermission(req, []);
+  assert.equal(denied.allowed, false);
+  assert.deepEqual(denied.response, { outcome: { outcome: 'selected', optionId: 'deny' } });
+
+  const allowed = evaluatePermission(req, ['execute']);
+  assert.equal(allowed.allowed, true);
+  assert.deepEqual(allowed.response, { outcome: { outcome: 'selected', optionId: 'allow' } });
+
+  assert.deepEqual(buildClientCapabilities([]), {
+    fs: { readTextFile: false, writeTextFile: false },
+    terminal: false,
+  });
+  assert.deepEqual(buildClientCapabilities(['read', 'search', 'fetch', 'view_image', 'web_search', 'subagent']), {
+    fs: { readTextFile: true, writeTextFile: false },
+    terminal: false,
+  });
+});
+
+test('ConversationLoop detaches >3s tool call to async, stays responsive, and continues on completion', async () => {
+  const cfg = makeConfig({ ACP_ASYNC_THRESHOLD_MS: '80', ACP_ASYNC_NOTICE: '1' });
+  const prompts: Array<{ sessionId: string; text: string }> = [];
+  const replies: Array<{ scopeId: string; text: string }> = [];
+  let sessionCounter = 0;
+
+  let releaseSlowTool!: () => void;
+  const slowToolGate = new Promise<void>(resolve => {
+    releaseSlowTool = resolve;
+  });
+
+  const mockDriver: AcpDriver = {
+    async createSession(): Promise<AcpSessionHandle> {
+      return { sessionId: `sess-${++sessionCounter}` };
+    },
+    async promptSession(
+      sessionId: string,
+      text: string,
+      callbacks?: AcpPromptCallbacks,
+    ): Promise<AcpPromptResult> {
+      prompts.push({ sessionId, text });
+      if (text.includes('异步后台任务完成通知')) {
+        return {
+          outputText: '后台任务已完成，最终结果是 42。',
+          stopReason: 'end_turn',
+          toolCalls: [],
+        };
+      }
+      if (text.includes('\n内容: 慢工具任务')) {
+        callbacks?.onToolCall?.({
+          toolCallId: 'tool-slow-1',
+          title: 'slow_query',
+          kind: 'fetch',
+          status: 'in_progress',
+        });
+        await slowToolGate;
+        callbacks?.onToolCall?.({
+          toolCallId: 'tool-slow-1',
+          title: 'slow_query',
+          kind: 'fetch',
+          status: 'completed',
+        });
+        return {
+          outputText: '慢工具原始数据: 42',
+          stopReason: 'end_turn',
+          toolCalls: [{ toolCallId: 'tool-slow-1', title: 'slow_query', kind: 'fetch', status: 'completed' }],
+        };
+      }
+      return {
+        outputText: '已收到普通消息：' + text.split('\n').at(-1),
+        stopReason: 'end_turn',
+        toolCalls: [],
+      };
+    },
+    async cancelSession() {},
+    async closeSession() {},
+    async stop() {},
+  };
+
+  const reactions: Array<{ scopeId: string; messageId: string; active: boolean }> = [];
+  const loop = new ConversationLoop(
+    '100000001',
+    100000005,
+    mockDriver,
+    cfg.bridge,
+    async (scopeId, text) => {
+      replies.push({ scopeId, text });
+      return `out-${replies.length}`;
+    },
+    {
+      setPendingReaction: async (scopeId, messageId, active) => {
+        reactions.push({ scopeId, messageId, active });
+      },
+    },
+  );
+
+  loop.recordPassiveMessage(makeInbound({ messageId: '10', isAtBot: false, text: '先随便聊一句', directText: '先随便聊一句' }));
+  loop.enqueueInbound(makeInbound({ messageId: '11', text: '慢工具任务', directText: '慢工具任务' }));
+
+  await new Promise(resolve => setTimeout(resolve, 140));
+  assert.ok(!replies.some(r => r.text.includes('转为后台异步') || r.text.includes('[T1]')));
+  assert.deepEqual(reactions, [{ scopeId: '100000001', messageId: '11', active: true }]);
+
+  loop.enqueueInbound(makeInbound({ messageId: '12', text: '/status', directText: '/status' }));
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.ok(replies.some(r => r.text.includes('内容: /status')));
+
+  releaseSlowTool();
+  await loop.drain();
+
+  assert.ok(replies.some(r => r.text.includes('后台任务已完成，最终结果是 42')));
+  assert.ok(prompts.some(p => p.text.includes('异步后台任务完成通知')));
+  assert.deepEqual(reactions, [
+    { scopeId: '100000001', messageId: '11', active: true },
+    { scopeId: '100000001', messageId: '11', active: false },
+  ]);
+  await loop.stop();
+});
+
+test('ConversationLoops for different groups run independently without blocking each other', async () => {
+  const cfg = makeConfig({ ACP_ASYNC_THRESHOLD_MS: '5000' });
+  const finishedOrder: string[] = [];
+  let releaseG1!: () => void;
+  const g1Gate = new Promise<void>(resolve => {
+    releaseG1 = resolve;
+  });
+
+  const mockDriver: AcpDriver = {
+    async createSession(): Promise<AcpSessionHandle> {
+      return { sessionId: `s-${Math.random()}` };
+    },
+    async promptSession(_sessionId: string, text: string): Promise<AcpPromptResult> {
+      if (text.includes('群1消息')) {
+        await g1Gate;
+        return { outputText: '群1完成', stopReason: 'end_turn', toolCalls: [] };
+      }
+      return { outputText: '群2完成', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {},
+    async closeSession() {},
+    async stop() {},
+  };
+
+  const loop1 = new ConversationLoop('100000001', 100000005, mockDriver, cfg.bridge, async (scopeId, text) => {
+    finishedOrder.push(`${scopeId}:${text}`);
+    return '1';
+  });
+  const loop2 = new ConversationLoop('123456', 100000005, mockDriver, cfg.bridge, async (scopeId, text) => {
+    finishedOrder.push(`${scopeId}:${text}`);
+    return '2';
+  });
+
+  loop1.enqueueInbound(makeInbound({ groupId: '100000001', text: '群1消息', directText: '群1消息' }));
+  loop2.enqueueInbound(makeInbound({ groupId: '123456', text: '群2消息', directText: '群2消息' }));
+
+  await loop2.drain();
+  assert.deepEqual(finishedOrder, ['123456:群2完成']);
+
+  releaseG1();
+  await loop1.drain();
+  assert.deepEqual(finishedOrder, ['123456:群2完成', '100000001:群1完成']);
+
+  await Promise.all([loop1.stop(), loop2.stop()]);
+});
+
+test('ConversationLoop uses sandbox cwd and silently suppresses NO_REPLY on proactive turns', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-loop-infra-'));
+  try {
+    const cfgSvc = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'nonexistent.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const sandbox = new SandboxManager(() => cfgSvc.get().sandbox);
+    const createdOptions: AcpSessionCreateOptions[] = [];
+    const sentReplies: string[] = [];
+
+    const mockDriver: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        createdOptions.push(options ?? {});
+        return { sessionId: 'sess-sbx-1' };
+      },
+      async promptSession(): Promise<AcpPromptResult> {
+        return { outputText: 'NO_REPLY', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+
+    const loop = new ConversationLoop(
+      '100000001',
+      100000005,
+      mockDriver,
+      cfgSvc.get().bridge,
+      async (_scope, text) => {
+        sentReplies.push(text);
+        return 'out-1';
+      },
+      { sandbox },
+    );
+
+    loop.enqueueInbound(
+      makeInbound({ isAtBot: false, text: '随便感叹一下', directText: '随便感叹一下' }),
+      { allowSilentSkip: true },
+    );
+    await loop.drain();
+
+    assert.equal(createdOptions.length, 1);
+    assert.ok(createdOptions[0]!.cwd?.includes('group_100000001'));
+    assert.equal(sentReplies.length, 0);
+    await loop.stop();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('a persona wake stays in an isolated ACP session and can end silently', async () => {
+  const calls: { id: string; text: string }[] = [];
+  const replies: string[] = [];
+  const closed: string[] = [];
+  let seq = 0;
+  const driver: AcpDriver = {
+    async createSession() { return { sessionId: String(++seq) }; },
+    async promptSession(id, text) {
+      calls.push({ id, text });
+      return { outputText: id === '2' ? 'NO_REPLY' : '已收到', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {},
+    async closeSession(id) { closed.push(id); },
+    async stop() {},
+  };
+  const loop = new ConversationLoop('100000001', 100000005, driver, makeConfig().bridge, async (_scope, text) => {
+    replies.push(text);
+    return String(replies.length);
+  });
+  loop.enqueueInbound(makeInbound());
+  await loop.drain();
+  loop.enqueueInbound(makeInbound({ text: '和苏苏洛医生聊过', directText: '和苏苏洛医生聊过', isAtBot: false }), {
+    nameMention: true, allowSilentSkip: true, wakeWord: { word: '苏苏洛医生', persona: '本轮使用科普人设' },
+  });
+  await loop.drain();
+  loop.enqueueInbound(makeInbound());
+  await loop.drain();
+  assert.deepEqual(calls.map(call => call.id), ['1', '2', '1']);
+  assert.match(calls[1]!.text, /先判断是否在叫你/u);
+  assert.match(calls[1]!.text, /本轮使用科普人设/u);
+  assert.doesNotMatch(calls[2]!.text, /本轮使用科普人设/u);
+  assert.deepEqual(replies, ['已收到', '已收到']);
+  assert.deepEqual(closed, ['2']);
+  await loop.stop();
+});
+
+test('ConversationLoop injects proactive memory recall with sanitization, dedup, and graceful degradation when absent, disabled, failing, or timed out', async () => {
+  const cfg = makeConfig();
+  const baseEffective = new ConfigService({ env: { ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005' } })
+    .getEffectiveGroupConfig('100000001');
+
+  // 1 & 2. Injects sanitized memory + deduplicates identical memory on continuing primary session
+  const prompts1: string[] = [];
+  const recallRequests: MemoryRecallContextRequest[] = [];
+  let memoryPayload = '相关历史情景：\n- 成员 @100000004（QQ:100000004）曾在群 100000001 聊过显卡行情';
+  const driver1: AcpDriver = {
+    async createSession() { return { sessionId: 's1' }; },
+    async promptSession(_id, text) {
+      prompts1.push(text);
+      return { outputText: 'ok', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {},
+    async closeSession() {},
+    async stop() {},
+  };
+  const loop1 = new ConversationLoop(
+    '100000001',
+    100000005,
+    driver1,
+    cfg.bridge,
+    async () => 'r1',
+    {
+      mapper: new OpaqueIdMapper('100000001', 100000005),
+      recallMemory: async req => {
+        recallRequests.push(req);
+        return { formattedSection: memoryPayload, hitCount: 1, mode: 'semantic' };
+      },
+    },
+  );
+  loop1.enqueueInbound(makeInbound({ text: '显卡最近什么价格', directText: '显卡最近什么价格' }));
+  await loop1.drain();
+  assert.equal(recallRequests.length, 1);
+  assert.match(prompts1[0]!, /\[群聊长期记忆参考\]/u);
+  assert.doesNotMatch(prompts1[0]!, /100000004/u);
+  assert.doesNotMatch(prompts1[0]!, /100000001/u);
+
+  // Identical memory on next turn in same primary session is deduplicated
+  loop1.enqueueInbound(makeInbound({ text: '追问一句', directText: '追问一句' }));
+  await loop1.drain();
+  assert.doesNotMatch(prompts1[1]!, /\[群聊长期记忆参考\]/u);
+
+  // Changed memory on third turn is injected again
+  memoryPayload = '群内黑话与梗：\n- 「卡皇」：指旗舰显卡';
+  loop1.enqueueInbound(makeInbound({ text: '那卡皇呢', directText: '那卡皇呢' }));
+  await loop1.drain();
+  assert.match(prompts1[2]!, /\[群聊长期记忆参考\]/u);
+  assert.match(prompts1[2]!, /卡皇/u);
+  await loop1.stop();
+
+  // 3. Memory module absent (no recallMemory hook)
+  const promptsAbsent: string[] = [];
+  const loopAbsent = new ConversationLoop(
+    '100000001',
+    100000005,
+    {
+      async createSession() { return { sessionId: 's-absent' }; },
+      async promptSession(_id, text) {
+        promptsAbsent.push(text);
+        return { outputText: 'ok', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    },
+    cfg.bridge,
+    async () => 'r-absent',
+  );
+  loopAbsent.enqueueInbound(makeInbound({ text: '你好' }));
+  await loopAbsent.drain();
+  assert.equal(promptsAbsent.length, 1);
+  assert.doesNotMatch(promptsAbsent[0]!, /\[群聊长期记忆参考\]/u);
+  await loopAbsent.stop();
+
+  // 4. Disabled per-scope (memoryRecallEnabled = false): provider is never called
+  let disabledCalls = 0;
+  const promptsDisabled: string[] = [];
+  const loopDisabled = new ConversationLoop(
+    '100000001',
+    100000005,
+    {
+      async createSession() { return { sessionId: 's-dis' }; },
+      async promptSession(_id, text) {
+        promptsDisabled.push(text);
+        return { outputText: 'ok', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    },
+    cfg.bridge,
+    async () => 'r-dis',
+    {
+      getEffectiveConfig: () => ({
+        ...baseEffective,
+        firewall: { ...baseEffective.firewall, memoryRecallEnabled: false },
+      }),
+      recallMemory: async () => {
+        disabledCalls += 1;
+        return { formattedSection: 'should-not-appear', hitCount: 1 };
+      },
+    },
+  );
+  loopDisabled.enqueueInbound(makeInbound({ text: '关闭召回测试' }));
+  await loopDisabled.drain();
+  assert.equal(disabledCalls, 0);
+  assert.doesNotMatch(promptsDisabled[0]!, /\[群聊长期记忆参考\]/u);
+  await loopDisabled.stop();
+
+  // 5. Throwing & timed-out recall providers degrade silently without blocking replies
+  const promptsDegraded: string[] = [];
+  let mode: 'throw' | 'hang' = 'throw';
+  const loopDegraded = new ConversationLoop(
+    '100000001',
+    100000005,
+    {
+      async createSession() { return { sessionId: 's-deg' }; },
+      async promptSession(_id, text) {
+        promptsDegraded.push(text);
+        return { outputText: 'ok', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    },
+    cfg.bridge,
+    async () => 'r-deg',
+    {
+      memoryRecallTimeoutMs: 40,
+      recallMemory: async () => {
+        if (mode === 'throw') throw new Error('sqlite busy');
+        await new Promise(resolve => {
+          const t = setTimeout(resolve, 400);
+          t.unref();
+        });
+        return { formattedSection: 'too late', hitCount: 1 };
+      },
+    },
+  );
+  loopDegraded.enqueueInbound(makeInbound({ text: '异常处理测试' }));
+  await loopDegraded.drain();
+  mode = 'hang';
+  loopDegraded.enqueueInbound(makeInbound({ text: '超时降级测试' }));
+  await loopDegraded.drain();
+  assert.equal(promptsDegraded.length, 2);
+  assert.doesNotMatch(promptsDegraded[0]!, /\[群聊长期记忆参考\]/u);
+  assert.doesNotMatch(promptsDegraded[1]!, /\[群聊长期记忆参考\]/u);
+  await loopDegraded.stop();
+});
+
+
+test('ConversationLoop shows and clears pending reaction on slow wake-word work turns and explicit mentions while skipping NO_REPLY casual mentions, fast turns, and ambient turns', async () => {
+  const cfg = makeConfig({ ACP_ASYNC_THRESHOLD_MS: '60', ACP_ASYNC_MODE: 'tool' });
+  const reactions: Array<{ scopeId: string; messageId: string; active: boolean }> = [];
+  let scenario: 'wake_work' | 'wake_silent' | 'fast' | 'explicit_think' | 'ambient' = 'wake_work';
+
+  const driver: AcpDriver = {
+    async createSession() { return { sessionId: 's-wake-react' }; },
+    async promptSession(_id, _text, callbacks) {
+      if (scenario === 'wake_work') {
+        callbacks?.onToolCall?.({
+          toolCallId: 'tc-work-1',
+          title: 'search_chat_messages',
+          kind: 'search',
+          status: 'in_progress',
+        });
+        await new Promise(resolve => {
+          const t = setTimeout(resolve, 15);
+          t.unref();
+        });
+        callbacks?.onToolCall?.({
+          toolCallId: 'tc-work-1',
+          title: 'search_chat_messages',
+          kind: 'search',
+          status: 'completed',
+        });
+        await new Promise(resolve => {
+          const t = setTimeout(resolve, 100);
+          t.unref();
+        });
+        return { outputText: '汇总结果如下', stopReason: 'end_turn', toolCalls: [] };
+      }
+      if (scenario === 'wake_silent') {
+        await new Promise(resolve => {
+          const t = setTimeout(resolve, 120);
+          t.unref();
+        });
+        return { outputText: 'NO_REPLY', stopReason: 'end_turn', toolCalls: [] };
+      }
+      if (scenario === 'fast') {
+        return { outputText: '早安', stopReason: 'end_turn', toolCalls: [] };
+      }
+      if (scenario === 'explicit_think') {
+        await new Promise(resolve => {
+          const t = setTimeout(resolve, 120);
+          t.unref();
+        });
+        return { outputText: '收到@', stopReason: 'end_turn', toolCalls: [] };
+      }
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 120);
+        t.unref();
+      });
+      return { outputText: 'NO_REPLY', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {},
+    async closeSession() {},
+    async stop() {},
+  };
+
+  const loop = new ConversationLoop(
+    '100000001',
+    100000005,
+    driver,
+    cfg.bridge,
+    async () => 'out-wake-react',
+    {
+      setPendingReaction: async (scopeId, messageId, active) => {
+        reactions.push({ scopeId, messageId, active });
+      },
+    },
+  );
+
+  // 1. Slow wake-word turn that invokes a work tool (>60ms total, tool <20ms so no async detach)
+  scenario = 'wake_work';
+  loop.enqueueInbound(
+    makeInbound({ messageId: 'w-work', text: '苏苏洛看看今天聊了什么', directText: '苏苏洛看看今天聊了什么', isAtBot: false }),
+    { nameMention: true, allowSilentSkip: true, wakeWord: { word: '苏苏洛' } },
+  );
+  await loop.drain();
+  assert.deepEqual(reactions, [
+    { scopeId: '100000001', messageId: 'w-work', active: true },
+    { scopeId: '100000001', messageId: 'w-work', active: false },
+  ]);
+
+  // 2. Casual wake-word turn with zero work tools ending in NO_REPLY triggers zero reaction calls
+  scenario = 'wake_silent';
+  loop.enqueueInbound(
+    makeInbound({ messageId: 'w-silent', text: '可惜了，苏苏洛今天才上线', directText: '可惜了，苏苏洛今天才上线', isAtBot: false }),
+    { nameMention: true, allowSilentSkip: true, wakeWord: { word: '苏苏洛' } },
+  );
+  await loop.drain();
+  assert.equal(reactions.length, 2);
+
+  // 3. Fast explicit/@ turn (<60ms) triggers zero reaction calls
+  scenario = 'fast';
+  loop.enqueueInbound(
+    makeInbound({ messageId: 'w-fast', text: '苏苏洛早', directText: '苏苏洛早', isAtBot: true }),
+    { allowSilentSkip: false },
+  );
+  await loop.drain();
+  assert.equal(reactions.length, 2);
+
+  // 4. Slow explicit @Bot turn (>60ms thinking, 0 tools) shows & clears reaction
+  scenario = 'explicit_think';
+  loop.enqueueInbound(
+    makeInbound({ messageId: 'at-slow', text: '总结一下', directText: '总结一下', isAtBot: true }),
+    { allowSilentSkip: false },
+  );
+  await loop.drain();
+  assert.deepEqual(reactions.slice(2), [
+    { scopeId: '100000001', messageId: 'at-slow', active: true },
+    { scopeId: '100000001', messageId: 'at-slow', active: false },
+  ]);
+
+  // 5. Slow unsolicited ambient turn (>60ms, nameMention=false) triggers zero reaction calls
+  scenario = 'ambient';
+  loop.enqueueInbound(
+    makeInbound({ messageId: 'a-slow', text: '群里大家怎么看', directText: '群里大家怎么看', isAtBot: false }),
+    { nameMention: false, allowSilentSkip: true },
+  );
+  await loop.drain();
+  assert.equal(reactions.length, 4);
+
+  await loop.stop();
+});

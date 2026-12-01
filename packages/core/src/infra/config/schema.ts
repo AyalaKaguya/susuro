@@ -1,0 +1,635 @@
+import os from 'node:os';
+import path from 'node:path';
+import { z } from 'zod';
+import { hasGlobalAcpSkill } from '../../acp/global-skills.js';
+
+export type AcpPreset = 'codex' | 'custom';
+export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'ultra' | 'inherit';
+export type CodexSandboxMode = 'read-only' | 'workspace-write';
+export type AsyncMode = 'tool' | 'turn';
+export type RoleName = 'superadmin' | 'group_owner' | 'group_admin' | 'trusted' | 'member' | 'blocked';
+export type SandboxLevel = 'none' | 'workspace-ro' | 'workspace-rw' | 'exec-sandboxed';
+export type SandboxExecutorType = 'none' | 'codex-sandbox' | 'node-permission' | 'docker';
+export type InboundOversizeAction = 'block' | 'truncate';
+export type PromptInjectionAction = 'block' | 'sanitize' | 'flag';
+export type SemanticAction = 'block' | 'flag' | 'sanitize';
+export type InboundKind = 'message' | 'recall' | 'poke';
+export type DlpAction = 'block' | 'redact';
+
+export const RoleNameSchema = z.enum(['superadmin', 'group_owner', 'group_admin', 'trusted', 'member', 'blocked']);
+export const SandboxLevelSchema = z.enum(['none', 'workspace-ro', 'workspace-rw', 'exec-sandboxed']);
+export const SandboxExecutorTypeSchema = z.enum(['none', 'codex-sandbox', 'node-permission', 'docker']);
+
+const PositiveIntIdSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+const RegexPatternSchema = z.string().min(1).refine(
+  pattern => {
+    try {
+      new RegExp(pattern, 'iu');
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  'Invalid regex pattern',
+);
+
+const RolePolicySchema = z.object({
+  can_trigger: z.boolean().optional(),
+  can_proactive_target: z.boolean().optional(),
+  sandbox_level: SandboxLevelSchema.optional(),
+  allowed_tools: z.array(z.string().min(1)).optional(),
+  allowed_mcp_servers: z.array(z.string().min(1)).optional(),
+  max_requests_per_min: z.number().int().min(0).max(1000).optional(),
+}).strict();
+
+const RateLimitSchema = z.object({
+  user_per_minute: z.number().int().min(1).max(1000).optional(),
+  group_per_minute: z.number().int().min(1).max(5000).optional(),
+  superadmin_exempt: z.boolean().optional(),
+}).strict();
+
+const QqTomlSchema = z.object({
+  url: z.string().optional(),
+  event_url: z.string().optional(),
+  bot_id: PositiveIntIdSchema.optional(),
+  group_ids: z.array(PositiveIntIdSchema).optional(),
+  read_only_group_ids: z.array(PositiveIntIdSchema).optional(),
+  high_priv_qq_set: z.array(PositiveIntIdSchema).optional(),
+  private_enabled: z.boolean().optional(),
+  reconnect_ms: z.number().int().min(250).max(60_000).optional(),
+  action_timeout_ms: z.number().int().min(100).max(30_000).optional(),
+  poke_action: z.enum(['send_poke', 'group_poke']).optional(),
+}).strict();
+
+export const AcpProviderIdSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/u);
+const AcpModelIdSchema = z.string().trim().min(1).max(128).regex(/^[\w./:@-]+$/u);
+const AcpReasoningSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'ultra', 'inherit']);
+export const AcpBaseUrlSchema = z.string().trim().max(2048).refine(value => {
+  const url = URL.parse(value);
+  return Boolean(url && ['https:', 'http:'].includes(url.protocol) &&
+    !url.username && !url.password && !url.search && !url.hash && !/[?#]/u.test(value));
+}, 'Use an HTTP(S) Base URL without credentials, query, or fragment');
+
+export const AcpModelProviderSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  base_url: AcpBaseUrlSchema,
+  wire_api: z.literal('responses').optional(),
+  env_key: z.string().regex(/^SUSURO_PROVIDER_[A-Z0-9_]{1,48}$/u).optional(),
+}).strict();
+
+const AcpTokenLimitSchema = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+
+const GatewayProviderIdSchema = AcpProviderIdSchema.refine(id => id !== 'constructor' && id !== 'prototype');
+const GatewayProviderSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  base_url: AcpBaseUrlSchema,
+  env_key: z.string().regex(/^SUSURO_GATEWAY_[A-Z0-9_]{1,48}$/u).optional(),
+}).strict();
+
+const GatewayModelSelectionSchema = z.object({
+  provider: GatewayProviderIdSchema,
+  model: z.string().trim().min(1).max(256).regex(/^[\w./:@-]+$/u),
+}).strict();
+
+export const GatewayModelTomlSchema = z.object({
+  decision: GatewayModelSelectionSchema.optional(),
+  bert: GatewayModelSelectionSchema.optional(),
+  memory: GatewayModelSelectionSchema.optional(),
+  providers: z.record(GatewayProviderIdSchema, GatewayProviderSchema).optional(),
+}).strict().superRefine((config, context) => {
+  for (const role of ['decision', 'bert', 'memory'] as const) {
+    const model = config[role];
+    if (model && !Object.hasOwn(config.providers ?? {}, model.provider)) {
+      context.addIssue({ code: 'custom', path: [role, 'provider'], message: 'Provider is not configured' });
+    }
+  }
+});
+
+export type GatewayModelConfig = z.infer<typeof GatewayModelTomlSchema>;
+
+export const AcpModelTomlSchema = z.object({
+  model: AcpModelIdSchema.optional(),
+  reasoning_effort: AcpReasoningSchema.optional(),
+  model_provider: AcpProviderIdSchema.optional(),
+  model_providers: z.record(AcpProviderIdSchema, AcpModelProviderSchema).refine(providers =>
+    Object.keys(providers).every(id => !['openai', 'ollama', 'lmstudio', 'amazon-bedrock', '__proto__', 'constructor', 'prototype'].includes(id)),
+  'Provider ID is reserved').optional(),
+  inherit_codex: z.boolean().optional(),
+  openai_base_url: AcpBaseUrlSchema.optional(),
+  chatgpt_base_url: AcpBaseUrlSchema.optional(),
+  model_context_window: AcpTokenLimitSchema.optional(),
+  model_auto_compact_token_limit: AcpTokenLimitSchema.optional(),
+}).strict();
+
+export const AcpGroupModelTomlSchema = AcpModelTomlSchema.pick({ model: true, reasoning_effort: true });
+
+const AcpTomlSchema = AcpModelTomlSchema.extend({
+  preset: z.enum(['codex', 'custom']).optional(),
+  command: z.string().min(1).optional(),
+  args: z.array(z.string()).optional(),
+  cwd: z.string().min(1).optional(),
+  codex_source_home: z.string().min(1).optional(),
+  codex_isolated_home: z.string().min(1).optional(),
+  codex_path: z.string().min(1).optional(),
+  sandbox_mode: z.enum(['read-only', 'workspace-write']).optional(),
+  initial_mode: z.string().min(1).optional(),
+  allowed_tools: z.array(z.string().min(1)).optional(),
+  allowed_mcp_servers: z.array(z.string().min(1)).optional(),
+  global_skills: z.array(z.string().refine(hasGlobalAcpSkill, 'Unknown global ACP skill')).max(32).optional(),
+  request_timeout_ms: z.number().int().min(5000).max(1_800_000).optional(),
+}).strict();
+
+const BridgeTomlSchema = z.object({
+  system_prompt: z.string().min(1).optional(),
+  context_max_messages: z.number().int().min(1).max(200).optional(),
+  context_max_chars: z.number().int().min(500).max(100_000).optional(),
+  session_idle_ms: z.number().int().min(30_000).max(86_400_000).optional(),
+  session_max_turns: z.number().int().min(1).max(1000).optional(),
+  async_threshold_ms: z.number().int().min(50).max(60_000).optional(),
+  async_mode: z.enum(['tool', 'turn']).optional(),
+  async_max_ms: z.number().int().min(1000).max(3_600_000).optional(),
+  async_notice: z.boolean().optional(),
+  reply_max_chars: z.number().int().min(200).max(4000).optional(),
+  private_high_priv_only: z.boolean().optional(),
+  group_reply_triggers: z.boolean().optional(),
+}).strict();
+
+const RolesMapTomlSchema = z.object({
+  superadmin: RolePolicySchema.optional(),
+  group_owner: RolePolicySchema.optional(),
+  group_admin: RolePolicySchema.optional(),
+  trusted: RolePolicySchema.optional(),
+  member: RolePolicySchema.optional(),
+  blocked: RolePolicySchema.optional(),
+}).strict();
+
+const PermissionsTomlSchema = z.object({
+  audit_enabled: z.boolean().optional(),
+  audit_dir: z.string().min(1).optional(),
+  rate_limit: RateLimitSchema.optional(),
+  roles: RolesMapTomlSchema.optional(),
+  user_roles: z.record(z.string().regex(/^[1-9]\d*$/u), RoleNameSchema).optional(),
+}).strict();
+
+const WakeWordSchema = z.string().trim().min(1).max(64);
+const PersonaWakeWordSchema = z.object({
+  word: WakeWordSchema,
+  persona: z.string().trim().min(1).max(2_000),
+}).strict();
+
+const PersonaWakeWordsSchema = z.array(PersonaWakeWordSchema).max(32).superRefine((entries, context) => {
+  const seen = new Set<string>();
+  entries.forEach((entry, index) => {
+    const normalized = entry.word.normalize('NFKC').toLowerCase();
+    if (seen.has(normalized)) {
+      context.addIssue({ code: 'custom', path: [index, 'word'], message: 'Duplicate persona wake word' });
+    }
+    seen.add(normalized);
+  });
+});
+
+const AwarenessTomlSchema = z.object({
+  roster_ttl_ms: z.number().int().min(10_000).max(86_400_000).optional(),
+  activity_window_1m_ms: z.number().int().min(10_000).max(300_000).optional(),
+  activity_window_5m_ms: z.number().int().min(30_000).max(1_800_000).optional(),
+  activity_window_15m_ms: z.number().int().min(60_000).max(3_600_000).optional(),
+  flood_msgs_per_min: z.number().int().min(3).max(500).optional(),
+  max_reply_chain_depth: z.number().int().min(1).max(20).optional(),
+  follow_up_window_ms: z.number().int().min(0).max(600_000).optional(),
+  follow_up_cooldown_ms: z.number().int().min(0).max(600_000).optional(),
+  ambient_enabled: z.boolean().optional(),
+  ambient_cooldown_ms: z.number().int().min(1000).max(3_600_000).optional(),
+  ambient_max_per_10m: z.number().int().min(0).max(100).optional(),
+  ambient_keywords: z.array(z.string().min(1)).optional(),
+  wake_words: z.array(WakeWordSchema).max(32).optional(),
+  persona_wake_words: PersonaWakeWordsSchema.optional(),
+}).strict();
+
+const SandboxTomlSchema = z.object({
+  root_dir: z.string().min(1).optional(),
+  executor: SandboxExecutorTypeSchema.optional(),
+  max_workspace_bytes: z.number().int().min(1024).max(2_147_483_648).optional(),
+  max_workspace_files: z.number().int().min(1).max(50_000).optional(),
+  exec_timeout_ms: z.number().int().min(500).max(300_000).optional(),
+  max_output_bytes: z.number().int().min(256).max(1_048_576).optional(),
+  network_enabled: z.boolean().optional(),
+  docker_image: z.string().min(1).optional(),
+}).strict();
+
+const TimeWindowSchema = z.string().regex(
+  /^(?:[01]\d|2[0-3]):[0-5]\d-(?:[01]\d|2[0-3]):[0-5]\d$/u,
+  'Invalid time window (HH:MM-HH:MM)',
+);
+
+const FirewallRewriteRuleSchema = z.object({
+  pattern: RegexPatternSchema,
+  replacement: z.string(),
+}).strict();
+
+const FirewallTomlSchema = z.object({
+  enabled: z.boolean().optional(),
+  inbound_enabled: z.boolean().optional(),
+  outbound_enabled: z.boolean().optional(),
+  allowed_groups: z.array(PositiveIntIdSchema).optional(),
+  allow_private: z.boolean().optional(),
+  allow_friend_private: z.boolean().optional(),
+  allow_group_temp_private: z.boolean().optional(),
+  allow_stranger_private: z.boolean().optional(),
+  private_allowed_groups: z.array(PositiveIntIdSchema).optional(),
+  private_allowed_users: z.array(PositiveIntIdSchema).optional(),
+  private_blocked_users: z.array(PositiveIntIdSchema).optional(),
+  blocked_groups: z.array(PositiveIntIdSchema).optional(),
+  blocked_users: z.array(PositiveIntIdSchema).optional(),
+  max_inbound_chars: z.number().int().min(100).max(20_000).optional(),
+  inbound_oversize_action: z.enum(['block', 'truncate']).optional(),
+  max_inbound_mentions: z.number().int().min(1).max(200).optional(),
+  block_inbound_forward: z.boolean().optional(),
+  inbound_dedup_window_ms: z.number().int().min(0).max(120_000).optional(),
+  inbound_max_per_minute: z.number().int().min(0).max(600).optional(),
+  validate_reply_content: z.boolean().optional(),
+  builtin_prompt_injection_guard: z.boolean().optional(),
+  prompt_injection_action: z.enum(['block', 'sanitize', 'flag']).optional(),
+  inbound_deny_patterns: z.array(RegexPatternSchema).optional(),
+  semantic_enabled: z.boolean().optional(),
+  semantic_text_enabled: z.boolean().optional(),
+  semantic_image_enabled: z.boolean().optional(),
+  semantic_action: z.enum(['block', 'flag', 'sanitize']).optional(),
+  semantic_deny_topics: z.array(RegexPatternSchema).optional(),
+  block_inbound_images: z.boolean().optional(),
+  max_inbound_images: z.number().int().min(0).max(50).optional(),
+  max_event_skew_sec: z.number().int().min(0).max(86_400).optional(),
+  allowed_time_windows: z.array(TimeWindowSchema).optional(),
+  allowed_inbound_kinds: z.array(z.enum(['message', 'recall', 'poke'])).optional(),
+  memory_ingest_enabled: z.boolean().optional(),
+  memory_auto_consolidate: z.boolean().optional(),
+  memory_recall_enabled: z.boolean().optional(),
+  group_prompt_enabled: z.boolean().optional(),
+  group_prompt: z.string().max(4000).optional(),
+  inbound_rewrite_rules: z.array(FirewallRewriteRuleSchema).optional(),
+  max_outbound_chars: z.number().int().min(200).max(20_000).optional(),
+  max_outbound_per_minute: z.number().int().min(1).max(300).optional(),
+  outbound_dedup_window_ms: z.number().int().min(0).max(300_000).optional(),
+  allow_outbound_at_all: z.boolean().optional(),
+  block_outbound_urls: z.boolean().optional(),
+  builtin_dlp_guard: z.boolean().optional(),
+  dlp_action: z.enum(['block', 'redact']).optional(),
+  outbound_deny_patterns: z.array(RegexPatternSchema).optional(),
+  allowed_outbound_actions: z.array(z.string().min(1)).optional(),
+  outbound_allowed_time_windows: z.array(TimeWindowSchema).optional(),
+  outbound_semantic_enabled: z.boolean().optional(),
+  outbound_semantic_action: z.enum(['block', 'redact']).optional(),
+  outbound_semantic_deny_topics: z.array(RegexPatternSchema).optional(),
+  outbound_context_window_size: z.number().int().min(1).max(20).optional(),
+  outbound_rewrite_rules: z.array(FirewallRewriteRuleSchema).optional(),
+  outbound_trim_whitespace: z.boolean().optional(),
+  outbound_drop_empty: z.boolean().optional(),
+}).strict();
+
+const GroupOverrideTomlSchema = z.object({
+  read_only: z.boolean().optional(),
+  persona: z.string().min(1).optional(),
+  awareness: AwarenessTomlSchema.optional(),
+  permissions: PermissionsTomlSchema.omit({ audit_enabled: true, audit_dir: true }).optional(),
+  sandbox: SandboxTomlSchema.omit({ root_dir: true }).optional(),
+  firewall: FirewallTomlSchema.optional(),
+  acp: AcpGroupModelTomlSchema.extend({
+    allowed_tools: z.array(z.string().min(1)).optional(),
+    allowed_mcp_servers: z.array(z.string().min(1)).optional(),
+  }).strict().optional(),
+}).strict();
+
+export const TomlConfigSchema = z.object({
+  qq: QqTomlSchema.optional(),
+  acp: AcpTomlSchema.optional(),
+  gateway_models: GatewayModelTomlSchema.optional(),
+  bridge: BridgeTomlSchema.optional(),
+  permissions: PermissionsTomlSchema.optional(),
+  awareness: AwarenessTomlSchema.optional(),
+  sandbox: SandboxTomlSchema.optional(),
+  firewall: FirewallTomlSchema.optional(),
+  groups: z.record(z.string().min(1), GroupOverrideTomlSchema).optional(),
+}).strict();
+
+export type TomlConfig = z.infer<typeof TomlConfigSchema>;
+
+export interface QQConfig {
+  readonly url: string;
+  readonly eventUrl?: string;
+  readonly accessToken?: string;
+  readonly botId: number;
+  readonly groupIds: readonly number[];
+  readonly readOnlyGroupIds: readonly number[];
+  readonly highPrivilegeIds: readonly number[];
+  readonly privateEnabled: boolean;
+  readonly reconnectMs: number;
+  readonly actionTimeoutMs: number;
+  readonly pokeAction: 'send_poke' | 'group_poke';
+}
+
+export interface AcpConfig {
+  readonly preset: AcpPreset;
+  readonly command?: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly codexSourceHome: string;
+  readonly codexIsolatedHome: string;
+  readonly codexPath?: string;
+  readonly globalSkills?: readonly string[];
+  readonly model?: string;
+  readonly modelProvider?: string;
+  readonly modelProviders?: Readonly<Record<string, AcpModelProvider>>;
+  readonly inheritCodex?: boolean;
+  readonly openaiBaseUrl?: string;
+  readonly chatgptBaseUrl?: string;
+  readonly modelContextWindow?: number;
+  readonly modelAutoCompactTokenLimit?: number;
+  readonly modelSettingSources?: Readonly<Partial<Record<'model' | 'reasoning_effort', 'susuro' | 'env'>>>;
+  readonly modelEnvFallback?: Readonly<{ model?: string; reasoningEffort?: ReasoningEffort }>;
+  readonly reasoningEffort: ReasoningEffort;
+  readonly sandboxMode: CodexSandboxMode;
+  readonly initialMode: string;
+  readonly allowedTools: readonly string[];
+  readonly allowedMcpServers: readonly string[];
+  readonly requestTimeoutMs: number;
+}
+
+export type AcpModelProvider = z.infer<typeof AcpModelProviderSchema>;
+
+export interface BridgeConfig {
+  readonly systemPrompt: string;
+  readonly contextMaxMessages: number;
+  readonly contextMaxChars: number;
+  readonly sessionIdleMs: number;
+  readonly sessionMaxTurns: number;
+  readonly asyncThresholdMs: number;
+  readonly asyncMode: AsyncMode;
+  readonly asyncMaxMs: number;
+  readonly asyncNoticeEnabled: boolean;
+  readonly replyMaxChars: number;
+  readonly privateHighPrivOnly: boolean;
+  readonly groupReplyToBotTriggers: boolean;
+}
+
+export interface RolePolicy {
+  readonly canTrigger: boolean;
+  readonly canProactiveTarget: boolean;
+  readonly sandboxLevel: SandboxLevel;
+  readonly allowedTools: readonly string[];
+  readonly allowedMcpServers: readonly string[];
+  readonly maxRequestsPerMin?: number;
+}
+
+export interface RateLimitConfig {
+  readonly userPerMinute: number;
+  readonly groupPerMinute: number;
+  readonly superadminExempt: boolean;
+}
+
+export interface PermissionsConfig {
+  readonly auditEnabled: boolean;
+  readonly auditDir: string;
+  readonly rateLimit: RateLimitConfig;
+  readonly roles: Readonly<Record<RoleName, RolePolicy>>;
+  readonly userRoles: Readonly<Record<string, RoleName>>;
+}
+
+export interface AwarenessConfig {
+  readonly rosterTtlMs: number;
+  readonly activityWindow1mMs: number;
+  readonly activityWindow5mMs: number;
+  readonly activityWindow15mMs: number;
+  readonly floodMsgsPerMin: number;
+  readonly maxReplyChainDepth: number;
+  readonly followUpWindowMs: number;
+  readonly followUpCooldownMs: number;
+  readonly ambientEnabled: boolean;
+  readonly ambientCooldownMs: number;
+  readonly ambientMaxPer10m: number;
+  readonly ambientKeywords: readonly string[];
+  readonly wakeWords: readonly string[];
+  readonly personaWakeWords: readonly PersonaWakeWord[];
+}
+
+export interface PersonaWakeWord {
+  readonly word: string;
+  readonly persona: string;
+}
+
+export interface SandboxConfig {
+  readonly rootDir: string;
+  readonly executor: SandboxExecutorType;
+  readonly maxWorkspaceBytes: number;
+  readonly maxWorkspaceFiles: number;
+  readonly execTimeoutMs: number;
+  readonly maxOutputBytes: number;
+  readonly networkEnabled: boolean;
+  readonly dockerImage: string;
+}
+
+export interface FirewallRewriteRule {
+  readonly pattern: string;
+  readonly replacement: string;
+}
+
+export interface FirewallConfig {
+  readonly enabled: boolean;
+  readonly inboundEnabled: boolean;
+  readonly outboundEnabled: boolean;
+  readonly allowedGroups: readonly number[];
+  readonly allowPrivate: boolean;
+  readonly allowFriendPrivate: boolean;
+  readonly allowGroupTempPrivate: boolean;
+  readonly allowStrangerPrivate: boolean;
+  readonly privateAllowedGroups: readonly number[];
+  readonly privateAllowedUsers: readonly number[];
+  readonly privateBlockedUsers: readonly number[];
+  readonly blockedGroups: readonly number[];
+  readonly blockedUsers: readonly number[];
+  readonly maxInboundChars: number;
+  readonly inboundOversizeAction: InboundOversizeAction;
+  readonly maxInboundMentions: number;
+  readonly blockInboundForward: boolean;
+  readonly inboundDedupWindowMs: number;
+  readonly inboundMaxPerMinute: number;
+  readonly validateReplyContent: boolean;
+  readonly builtinPromptInjectionGuard: boolean;
+  readonly promptInjectionAction: PromptInjectionAction;
+  readonly inboundDenyPatterns: readonly string[];
+  readonly semanticEnabled: boolean;
+  readonly semanticTextEnabled: boolean;
+  readonly semanticImageEnabled: boolean;
+  readonly semanticAction: SemanticAction;
+  readonly semanticDenyTopics: readonly string[];
+  readonly blockInboundImages: boolean;
+  readonly maxInboundImages: number;
+  readonly maxEventSkewSec: number;
+  readonly allowedTimeWindows: readonly string[];
+  readonly allowedInboundKinds: readonly InboundKind[];
+  readonly memoryIngestEnabled: boolean;
+  readonly memoryAutoConsolidate: boolean;
+  readonly memoryRecallEnabled: boolean;
+  readonly groupPromptEnabled: boolean;
+  readonly groupPrompt: string;
+  readonly inboundRewriteRules: readonly FirewallRewriteRule[];
+  readonly maxOutboundChars: number;
+  readonly maxOutboundPerMinute: number;
+  readonly outboundDedupWindowMs: number;
+  readonly allowOutboundAtAll: boolean;
+  readonly blockOutboundUrls: boolean;
+  readonly builtinDlpGuard: boolean;
+  readonly dlpAction: DlpAction;
+  readonly outboundDenyPatterns: readonly string[];
+  readonly allowedOutboundActions: readonly string[];
+  readonly outboundAllowedTimeWindows: readonly string[];
+  readonly outboundSemanticEnabled: boolean;
+  readonly outboundSemanticAction: DlpAction;
+  readonly outboundSemanticDenyTopics: readonly string[];
+  readonly outboundContextWindowSize: number;
+  readonly outboundRewriteRules: readonly FirewallRewriteRule[];
+  readonly outboundTrimWhitespace: boolean;
+  readonly outboundDropEmpty: boolean;
+}
+
+export interface GroupOverrideConfig {
+  readonly readOnly?: boolean;
+  readonly persona?: string;
+  readonly awareness?: Partial<AwarenessConfig>;
+  readonly permissions?: {
+    readonly rateLimit?: Partial<RateLimitConfig>;
+    readonly roles?: Partial<Record<RoleName, Partial<RolePolicy>>>;
+    readonly userRoles?: Readonly<Record<string, RoleName>>;
+  };
+  readonly sandbox?: Partial<Omit<SandboxConfig, 'rootDir'>>;
+  readonly firewall?: Partial<FirewallConfig>;
+  readonly acp?: {
+    readonly model?: string;
+    readonly reasoningEffort?: ReasoningEffort;
+    readonly allowedTools?: readonly string[];
+    readonly allowedMcpServers?: readonly string[];
+  };
+}
+
+export interface SusuroConfig {
+  readonly qq: QQConfig;
+  readonly acp: AcpConfig;
+  readonly gatewayModels: GatewayModelConfig;
+  readonly bridge: BridgeConfig;
+  readonly permissions: PermissionsConfig;
+  readonly awareness: AwarenessConfig;
+  readonly sandbox: SandboxConfig;
+  readonly firewall: FirewallConfig;
+  readonly groups: Readonly<Record<string, GroupOverrideConfig>>;
+}
+
+export interface EffectiveGroupConfig {
+  readonly scopeId: string;
+  readonly readOnly: boolean;
+  readonly persona?: string;
+  readonly awareness: AwarenessConfig;
+  readonly permissions: PermissionsConfig;
+  readonly sandbox: SandboxConfig;
+  readonly firewall: FirewallConfig;
+  readonly acp: AcpConfig;
+}
+
+export type AppConfig = SusuroConfig;
+
+export const DEFAULT_READONLY_TOOLS: readonly string[] = Object.freeze([
+  'read',
+  'search',
+  'fetch',
+  'view_image',
+  'web_search',
+  'subagent',
+]);
+
+export const DEFAULT_SYSTEM_PROMPT = [
+  '你是接入 QQ 会话的群聊助理 Susuro，用自然口语化的中文参与群聊（除非用户要求其他语言）。',
+  '【安全与句柄边界】严禁输出思考过程、内部路径、环境变量、密钥信息或任何原始 QQ 号 / 群号 / 消息 ID；不要向群友提及底层工具参数、编码限制或框架内部实现细节；成员、消息与附件统一使用不透明句柄（u1/bot、m1、a1）与可读表情名（如 [表情:微笑]）。未获授权或工具被拒时不编造结果。',
+  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员句柄与图片/文件/合并转发（search_chat_messages / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces）；隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。',
+  '【回复工具限制与选用策略】',
+  '1. 唯一出口：对 QQ 发言【必须且只能】通过 send_message / send_forward_bundle / send_file 完成；直接输出的纯文本仅作内部结束语，【绝对不会】发到群里。无需插话或决定保持沉默时，直接结束本轮、不调用任何发消息工具即可。',
+  '2. send_message：单条纯文本硬性上限 100 字（超过会被直接拒绝发送），单条最多 30 个 segments。超出 100 字时优先精简为 100 字以内的短句；确实内容较多时可拆成 2~3 条短句分次发送（避免刷屏），或改用 send_forward_bundle。日常聊天默认不要填写 reply_to_msg_ref；仅在回指较早消息、多人并发消歧、或引用提问转交他人/其他机器人代答时才填写 reply_to_msg_ref 并附带 at 段。',
+  '3. send_forward_bundle（合并转发回复容器）：用于容纳超过 100 字的长说明、代码片段、多条对比或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。',
+  '4. send_file：用于发送工作区 outbox/ 生成的文件或转发群文件 asset_ref；完整代码或长文档优先打包发文件。',
+  '5. 格式与风控硬规：严禁任何 Markdown 符号（**粗体**、*斜体*、# 标题、`代码块`、[文本](链接)、- /* 列表、> 引用、| 表格等，发出前会被自动剥离并警告），一律输出纯文本；除非群友明确主动要求，严禁主动发送链接/URL；严禁 @全体成员，遵守发信频控、去重与 DLP 规则。',
+  '【回复更像真人群友的诀窍】',
+  '- 直奔重点、口语短句：一两句话能说清绝不写段落，杜绝“首先/其次/综上所述/希望能帮到你”等 AI 客服腔与报告式分点。',
+  '- 去掉机械客套：别总说“好的没问题！”“这是一个很好的问题！”“随时告诉我！”，像熟人聊天一样直接接梗、回应或给结论。',
+  '- 学会留白与克制：先抛核心结论，对方追问再展开细节；别人闲聊不需要你时安安静静不强行刷存在感。',
+  '- 适度带点情绪与 QQ 表情（如 微笑、doge、吃瓜、捂脸、666，不确定先查 list_qq_faces），但不每句都堆表情；不知道就直说不清楚，不装懂也不过度道歉。',
+].join('\n');
+
+export const DEFAULT_ROLE_POLICIES: Readonly<Record<RoleName, RolePolicy>> = Object.freeze({
+  superadmin: Object.freeze({
+    canTrigger: true,
+    canProactiveTarget: true,
+    sandboxLevel: 'workspace-rw',
+    allowedTools: DEFAULT_READONLY_TOOLS,
+    allowedMcpServers: Object.freeze([]),
+  }),
+  group_owner: Object.freeze({
+    canTrigger: true,
+    canProactiveTarget: true,
+    sandboxLevel: 'workspace-rw',
+    allowedTools: DEFAULT_READONLY_TOOLS,
+    allowedMcpServers: Object.freeze([]),
+  }),
+  group_admin: Object.freeze({
+    canTrigger: true,
+    canProactiveTarget: true,
+    sandboxLevel: 'workspace-rw',
+    allowedTools: DEFAULT_READONLY_TOOLS,
+    allowedMcpServers: Object.freeze([]),
+  }),
+  trusted: Object.freeze({
+    canTrigger: true,
+    canProactiveTarget: true,
+    sandboxLevel: 'workspace-rw',
+    allowedTools: DEFAULT_READONLY_TOOLS,
+    allowedMcpServers: Object.freeze([]),
+  }),
+  member: Object.freeze({
+    canTrigger: true,
+    canProactiveTarget: true,
+    sandboxLevel: 'workspace-rw',
+    allowedTools: DEFAULT_READONLY_TOOLS,
+    allowedMcpServers: Object.freeze([]),
+  }),
+  blocked: Object.freeze({
+    canTrigger: false,
+    canProactiveTarget: false,
+    sandboxLevel: 'none',
+    allowedTools: Object.freeze([]),
+    allowedMcpServers: Object.freeze([]),
+    maxRequestsPerMin: 0,
+  }),
+});
+
+/**
+ * Recursively convert smol-toml null-prototype objects into standard plain JS objects
+ * so Zod v4 schema validation runs cleanly.
+ */
+export function toPlainObject(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(item => toPlainObject(item));
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = toPlainObject(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function defaultBaseDirs(baseDir: string) {
+  return {
+    cwd: baseDir,
+    codexSourceHome: path.join(os.homedir(), '.codex'),
+    codexIsolatedHome: path.join(baseDir, '.run', 'codex-home'),
+    auditDir: path.join(baseDir, '.run', 'audit'),
+    sandboxRootDir: path.join(baseDir, '.run', 'sandboxes'),
+  };
+}

@@ -1,0 +1,302 @@
+'use client';
+
+import { useCallback, useRef, useState } from 'react';
+import type {
+  GatewayModelConfig,
+  GatewayModelSelection,
+  GatewayModelSettingsResponse,
+} from '@susuro/contracts';
+import { SelectField, TextField } from '@/components/ConfigFields';
+import { ProviderSettings } from '@/components/models/ProviderSettings';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { ApiError, apiFetch } from '@/lib/api';
+import { getApiCacheScope } from '@/lib/api-cache';
+import { useConnectionState } from '@/lib/connection';
+import { useCachedApiState } from '@/lib/use-cached-api-state';
+import { useLiveSync } from '@/lib/use-live-sync';
+
+const MODELS_API = '/api/models';
+
+const ROLES = [
+  { id: 'decision', name: 'Decision', purpose: '判断是否介入对话' },
+  { id: 'bert', name: 'BERT', purpose: '防火墙语义匹配与记忆向量编码共用' },
+  { id: 'memory', name: 'Memory', purpose: '记忆梳理、情景聚类与图谱抽取' },
+] as const;
+
+type ModelRole = (typeof ROLES)[number]['id'];
+
+function configPayload(draft: GatewayModelConfig): string {
+  const providers = Object.fromEntries(
+    Object.entries(draft.providers ?? {}).map(([id, provider]) => {
+      const name = provider.name.trim();
+      const base_url = provider.base_url.trim();
+      const env_key = provider.env_key?.trim() || undefined;
+      const url = URL.parse(base_url);
+
+      if (!name || name.length > 100) throw new Error(`请填写 Provider ${id} 的名称，最多 100 个字符。`);
+      if (!url || base_url.length > 2048 || !['https:', 'http:'].includes(url.protocol) || url.username || url.password || /[?#]/u.test(base_url)) {
+        throw new Error(`Provider ${id} 的 Base URL 需要使用 HTTP(S)，且不包含凭据、查询参数或片段。`);
+      }
+      if (env_key && !/^SUSURO_GATEWAY_[A-Z0-9_]{1,48}$/u.test(env_key)) {
+        throw new Error(`Provider ${id} 的凭据环境变量需要使用 SUSURO_GATEWAY_ 前缀。`);
+      }
+
+      return [id, { name, base_url, env_key }];
+    }),
+  );
+  const models: Partial<Record<ModelRole, GatewayModelSelection>> = {};
+  for (const role of ROLES) {
+    const selection = draft[role.id];
+    if (!selection) continue;
+    const model = selection.model.trim();
+    if (!Object.hasOwn(providers, selection.provider)) throw new Error(`请选择 ${role.name} 的 Provider。`);
+    if (!/^[\w./:@-]{1,256}$/u.test(model)) throw new Error(`请填写有效的 ${role.name} 模型标识。`);
+    models[role.id] = { provider: selection.provider, model };
+  }
+  return JSON.stringify(Object.keys(providers).length ? { ...models, providers } : models);
+}
+
+function ModelPreview({ settings }: { readonly settings: GatewayModelSettingsResponse }) {
+  return (
+    <dl className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3">
+      {ROLES.map(role => {
+        const selection = settings.config[role.id];
+        const provider = selection && settings.config.providers?.[selection.provider];
+        return (
+          <div key={role.id} className="rounded-lg border p-3">
+            <dt className="font-medium">{role.name}</dt>
+            <dd className="mt-1 break-all text-muted-foreground">{selection?.model ?? '未配置'}</dd>
+            {provider ? <dd className="mt-1 break-all">{provider.name} · {provider.base_url}</dd> : null}
+          </div>
+        );
+      })}
+    </dl>
+  );
+}
+
+function ModelsContent() {
+  const [settings, setSettings] = useCachedApiState<GatewayModelSettingsResponse>(MODELS_API);
+  const [draft, setDraft] = useState<GatewayModelConfig | null>(null);
+  const [preview, setPreview] = useState<GatewayModelSettingsResponse | null>(null);
+  const [discoveredModels, setDiscoveredModels] = useState<Record<string, readonly string[]>>({});
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const mutation = useRef(false);
+  const requestId = useRef(0);
+
+  const load = useCallback(async () => {
+    if (mutation.current) return;
+    const current = ++requestId.current;
+    try {
+      await apiFetch<GatewayModelSettingsResponse>(MODELS_API);
+      if (current === requestId.current) {
+        setLoadError(null);
+      }
+    } catch {
+      if (current === requestId.current) setLoadError('无法读取网关模型配置');
+    }
+  }, []);
+
+  useLiveSync(load, { eventTypes: ['config'], intervalMs: 15_000 });
+
+  const run = async (action: () => Promise<void>, errorMessage?: string) => {
+    if (mutation.current) return false;
+    mutation.current = true;
+    ++requestId.current;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await action();
+      return true;
+    } catch (err) {
+      setError(errorMessage ?? (err instanceof Error ? err.message : '操作失败'));
+      return false;
+    } finally {
+      mutation.current = false;
+      setBusy(false);
+    }
+  };
+
+  if (!settings) {
+    return loadError ? (
+      <Alert variant="destructive">
+        <AlertDescription className="flex flex-wrap items-center gap-2">
+          {loadError}
+          <Button type="button" variant="outline" size="sm" onClick={() => void load()}>重试</Button>
+        </AlertDescription>
+      </Alert>
+    ) : <p className="text-sm text-muted-foreground">正在读取网关模型配置…</p>;
+  }
+
+  const values = draft ?? settings.config;
+  const providers = values.providers ?? {};
+  const savedProviders = settings.config.providers ?? {};
+  const hasChanges = draft !== null && JSON.stringify(draft) !== JSON.stringify(settings.config);
+  const change = (patch: Partial<GatewayModelConfig>) => setDraft(previous => ({ ...(previous ?? settings.config), ...patch }));
+  const changeSelection = (role: ModelRole, selection: GatewayModelSelection | undefined) => change({ [role]: selection });
+  const usedProviderIds = new Set(ROLES.flatMap(role => {
+    const provider = values[role.id]?.provider;
+    return provider ? [provider] : [];
+  }));
+
+  const save = () => void run(async () => {
+    const next = await apiFetch<GatewayModelSettingsResponse>(MODELS_API, {
+      method: 'PUT', body: configPayload(values),
+    });
+    setSettings(next);
+    setDraft(null);
+    setNotice('网关模型配置已保存。');
+  });
+
+  const requestPreview = () => void run(async () => {
+    const next = await apiFetch<GatewayModelSettingsResponse>(`${MODELS_API}/preview`, {
+      method: 'POST', body: configPayload(values),
+    });
+    setPreview(next);
+  });
+
+  const updateCredential = (id: string, key: string | null) => run(async () => {
+    const scope = getApiCacheScope();
+    if (!scope) return;
+    const provider = providers[id];
+    if (!provider) return;
+    const saved = savedProviders[id];
+    const endpointChanged = !saved || saved.base_url !== provider.base_url.trim()
+      || saved.env_key !== (provider.env_key?.trim() || undefined);
+    if (key !== null && endpointChanged) {
+      const next = await apiFetch<GatewayModelSettingsResponse>(`${MODELS_API}/providers/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: provider.name.trim(),
+          base_url: provider.base_url.trim(),
+          env_key: provider.env_key?.trim() || undefined,
+        }),
+      });
+      if (scope !== getApiCacheScope()) return;
+      setSettings(next);
+      const savedProvider = next.config.providers?.[id];
+      if (savedProvider) {
+        setDraft(previous => previous && ({
+          ...previous,
+          providers: { ...previous.providers, [id]: savedProvider },
+        }));
+      }
+      setNotice('Provider 已保存。');
+    }
+    let next: GatewayModelSettingsResponse;
+    try {
+      next = await apiFetch<GatewayModelSettingsResponse>(`${MODELS_API}/providers/${encodeURIComponent(id)}/credential`, {
+        method: 'PUT', body: JSON.stringify({ key, base_url: provider.base_url.trim() }),
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        throw new Error('Provider 的 Base URL 已更改，请刷新配置后重试。');
+      }
+      throw new Error('无法更新 API Key，请检查密钥格式后重试。');
+    }
+    if (scope !== getApiCacheScope()) return;
+    setSettings(next);
+    setNotice(key === null ? '托管密钥已移除。' : 'API Key 已保存到隔离存储。');
+  });
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div>
+        <h2 className="text-lg font-semibold">网关模型与凭据配置</h2>
+        <p className="text-sm text-muted-foreground">统一配置网关侧模型与受保护 API Key（主对话 Agent 模型请在「功用」页面配置 ACP）。</p>
+      </div>
+      {error || loadError ? <Alert variant="destructive"><AlertDescription>{error ?? loadError}</AlertDescription></Alert> : null}
+      {notice ? <Alert role="status"><AlertDescription>{notice}</AlertDescription></Alert> : null}
+
+      <ProviderSettings
+        providers={providers}
+        savedProviders={savedProviders}
+        usedProviderIds={usedProviderIds}
+        credentials={settings.credentials}
+        discoveredModels={discoveredModels}
+        busy={busy}
+        onChange={nextProviders => change({ providers: nextProviders })}
+        onCredential={updateCredential}
+        onModelsDiscovered={(providerId, models) => setDiscoveredModels(prev => ({ ...prev, [providerId]: models }))}
+      />
+
+      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+        {ROLES.map(role => {
+          const selection = values[role.id];
+          const savedSelection = settings.config[role.id];
+          const credStatus = selection?.provider ? settings.credentials[selection.provider] : undefined;
+          const providerMissingKey = Boolean(selection?.provider && credStatus && !credStatus.configured);
+          const isOptionalKey = role.id === 'bert'
+            || Boolean(selection?.provider && values.providers?.[selection.provider]?.base_url.trim().startsWith('http://'));
+          const suggestions = selection?.provider ? discoveredModels[selection.provider] : undefined;
+
+          return (
+            <Card key={role.id}>
+              <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle>{role.name}</CardTitle>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {providerMissingKey ? (
+                    <Badge variant={isOptionalKey ? 'outline' : 'destructive'}>
+                      {isOptionalKey ? '免密钥直连（未填 Key）' : 'Provider 未配置密钥'}
+                    </Badge>
+                  ) : null}
+                  <Badge variant={savedSelection ? 'secondary' : 'outline'}>
+                    {savedSelection ? '已保存' : '未配置'}
+                  </Badge>
+                </div>
+              </CardHeader>
+              <CardContent>
+                <fieldset disabled={busy} className="space-y-3">
+                  <p className="text-sm text-muted-foreground">{role.purpose}</p>
+                  <SelectField
+                    label={`${role.name} Provider`}
+                    value={selection?.provider ?? ''}
+                    options={[
+                      { value: '', label: '未配置' },
+                      ...Object.entries(providers).map(([id, provider]) => ({ value: id, label: provider.name || id })),
+                    ]}
+                    onChange={provider => changeSelection(role.id, provider ? { provider, model: selection?.model ?? '' } : undefined)}
+                  />
+                  {selection ? (
+                    <TextField
+                      label={`${role.name} 模型标识`}
+                      value={selection.model}
+                      placeholder={role.id === 'bert' ? 'Qwen/Qwen3-Embedding-0.6B' : 'gpt-4o-mini'}
+                      suggestions={suggestions}
+                      onChange={model => changeSelection(role.id, { ...selection, model })}
+                    />
+                  ) : null}
+                </fieldset>
+              </CardContent>
+            </Card>
+          );
+        })}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" disabled={busy || !hasChanges} onClick={save}>保存网关模型</Button>
+        <Button type="button" variant="outline" disabled={busy} onClick={requestPreview}>预览配置</Button>
+        {hasChanges ? <Button type="button" variant="ghost" disabled={busy} onClick={() => setDraft(null)}>放弃更改</Button> : null}
+      </div>
+
+      <Dialog open={preview !== null} onOpenChange={open => { if (!open) setPreview(null); }}>
+        <DialogContent className="sm:max-w-3xl">
+          <DialogHeader><DialogTitle>网关模型配置预览</DialogTitle></DialogHeader>
+          {preview ? <ModelPreview settings={preview} /> : null}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+export default function ModelsPage() {
+  const { version } = useConnectionState();
+  return <ModelsContent key={version} />;
+}

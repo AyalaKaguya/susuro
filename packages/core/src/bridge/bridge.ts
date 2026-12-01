@@ -1,0 +1,541 @@
+import type { AcpDriver } from '../acp/client.js';
+import type { ConfigService } from '../infra/config/service.js';
+import type { AwarenessEngine } from '../infra/awareness/engine.js';
+import { FirewallEngine } from '../infra/firewall/engine.js';
+import type { PermissionEngine } from '../infra/permission/engine.js';
+import type { ActorIdentity } from '../infra/permission/types.js';
+import type { SandboxManager } from '../infra/sandbox/manager.js';
+import type { OneBotClient, QQObservedFileUpload } from '../onebot/client.js';
+import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
+import { numericId, positiveId } from '../onebot/protocol.js';
+import { ChatContextStore } from './chat-context-store.js';
+import { ChatMcpServer } from './chat-mcp-server.js';
+import {
+  ConversationLoop,
+  type LoopStatus,
+  type MemoryRecallProvider,
+} from './conversation-loop.js';
+
+// QQ face ID reported by OneBot for the hourglass sent in the group.
+const PENDING_REACTION_EMOJI_ID = '481';
+
+function splitMessageChunks(text: string, maxChars: number): string[] {
+  const normalized = text.trim();
+  if (!normalized) return [];
+  if (normalized.length <= maxChars) return [normalized];
+
+  const chunks: string[] = [];
+  let cursor = 0;
+  while (cursor < normalized.length) {
+    let end = Math.min(cursor + maxChars, normalized.length);
+    if (end < normalized.length) {
+      const lastNewline = normalized.lastIndexOf('\n', end);
+      if (lastNewline > cursor + Math.floor(maxChars / 2)) {
+        end = lastNewline;
+      }
+    }
+    const piece = normalized.slice(cursor, end).trim();
+    if (piece) chunks.push(piece);
+    cursor = end;
+  }
+  return chunks;
+}
+
+/**
+ * Bridges OneBot v11 conversations to independent per-conversation ACP loops,
+ * backed by ConfigService, AwarenessEngine, PermissionEngine, and SandboxManager.
+ * Contains ZERO slash-command interception.
+ */
+export class AcpBridge {
+  private readonly loops = new Map<string, ConversationLoop>();
+  private readonly activePendingReactions = new Set<string>();
+  private readonly pendingReactionSetOps = new Map<string, Promise<void>>();
+  private readonly inboundHandler: (inbound: QQInbound) => void;
+  private readonly fileUploadHandler: (upload: QQObservedFileUpload) => void;
+  private readonly firewall: FirewallEngine;
+  private memoryRecallProvider?: MemoryRecallProvider;
+  readonly contextStore: ChatContextStore;
+  readonly chatMcp: ChatMcpServer;
+
+  constructor(
+    private readonly configService: ConfigService,
+    private readonly onebot: OneBotClient,
+    private readonly acp: AcpDriver,
+    private readonly awareness: AwarenessEngine,
+    private readonly permission: PermissionEngine,
+    private readonly sandbox: SandboxManager,
+    firewall?: FirewallEngine,
+  ) {
+    this.firewall = firewall ?? new FirewallEngine(configService, permission.audit);
+    this.contextStore = new ChatContextStore({
+      botId: configService.get().qq.botId,
+      awareness,
+      onebot,
+      sandbox,
+    });
+    this.chatMcp = new ChatMcpServer(this.contextStore, {
+      sendSegments: params => this.sendRichSegments(params),
+      sendForwardBundle: params => this.sendForwardBundle(params),
+      sendFile: params => this.uploadConversationFile(params),
+      canWriteWorkspace: ({ actor }) => {
+        if (!actor) {
+          return { allowed: false, reason: 'missing_actor' };
+        }
+        const perms = this.permission.resolvePermissions(actor);
+        if (perms.role === 'blocked') {
+          return { allowed: false, role: perms.role, sandboxLevel: perms.sandboxLevel, reason: 'role_blocked' };
+        }
+        if (perms.sandboxLevel !== 'workspace-rw' && perms.sandboxLevel !== 'exec-sandboxed') {
+          return { allowed: false, role: perms.role, sandboxLevel: perms.sandboxLevel, reason: `sandbox_${perms.sandboxLevel}_readonly` };
+        }
+        return { allowed: true, role: perms.role, sandboxLevel: perms.sandboxLevel, reason: 'ok' };
+      },
+      recordWorkspaceAudit: event => {
+        const role = event.actor ? this.permission.resolveRole(event.actor) : undefined;
+        this.permission.audit.record({
+          kind: event.kind,
+          scopeId: event.scopeId,
+          userId: event.actor?.userId,
+          role,
+          action: event.action,
+          allowed: event.allowed,
+          reason: event.reason,
+          meta: event.meta,
+        });
+      },
+    });
+    this.inboundHandler = inbound => this.handleInbound(inbound);
+    this.fileUploadHandler = upload => {
+      this.contextStore.recordGroupFileUpload(upload);
+    };
+  }
+
+  start(): void {
+    this.onebot.on('inbound', this.inboundHandler);
+    this.onebot.on('file_upload', this.fileUploadHandler);
+    void this.chatMcp.start().catch(err => {
+      process.stderr.write(
+        `[susuro:bridge] failed to start chat MCP server: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    });
+  }
+
+  async stop(): Promise<void> {
+    this.onebot.off('inbound', this.inboundHandler);
+    this.onebot.off('file_upload', this.fileUploadHandler);
+    await Promise.all([...this.loops.values()].map(loop => loop.stop()));
+    this.loops.clear();
+    this.activePendingReactions.clear();
+    this.pendingReactionSetOps.clear();
+    await this.chatMcp.stop();
+  }
+
+  setMemoryRecallProvider(provider?: MemoryRecallProvider): void {
+    this.memoryRecallProvider = provider;
+  }
+
+  getLoopStatus(scopeId: string): LoopStatus {
+    const loop = this.loops.get(scopeId);
+    if (!loop) {
+      return {
+        hasPrimarySession: false,
+        busy: false,
+        turnCount: 0,
+        lastUsedAt: null,
+        activeTaskCount: 0,
+        queueLength: 0,
+        contextMessageCount: 0,
+      };
+    }
+    return loop.getStatus();
+  }
+
+  private getOrCreateLoop(scopeId: string): ConversationLoop {
+    let loop = this.loops.get(scopeId);
+    if (!loop) {
+      const cfg = this.configService.get();
+      loop = new ConversationLoop(
+        scopeId,
+        cfg.qq.botId,
+        this.acp,
+        cfg.bridge,
+        (targetScope, text, replyToMessageId) => this.sendReply(targetScope, text, replyToMessageId),
+        {
+          awareness: this.awareness,
+          permission: this.permission,
+          sandbox: this.sandbox,
+          mapper: this.contextStore.getMapper(scopeId),
+          chatMcp: this.chatMcp,
+          contextStore: this.contextStore,
+          recallMemory: req => (this.memoryRecallProvider ? this.memoryRecallProvider(req) : Promise.resolve(null)),
+          getEffectiveConfig: scope => this.configService.getEffectiveGroupConfig(scope),
+          getSessionModelOverrides: scope => this.configService.get().groups[scope]?.acp,
+          setPendingReaction: (scope, msgId, active) => this.setPendingReaction(scope, msgId, active),
+        },
+      );
+      this.loops.set(scopeId, loop);
+    }
+    return loop;
+  }
+
+  private handleInbound(rawInbound: QQInbound): void {
+    const replyText = rawInbound.replyToMsgId
+      ? this.awareness.extractReplyChain(rawInbound.groupId, rawInbound.replyToMsgId, 1)[0]?.text
+      : undefined;
+    const rawMemberProfile = this.awareness.roster.getMember(rawInbound.groupId, rawInbound.userId);
+    const actorRole = this.permission.resolveRole({
+      scopeId: rawInbound.groupId,
+      userId: rawInbound.userId,
+      qqRole: rawInbound.sender?.role ?? rawMemberProfile?.role,
+    });
+    const fwVerdict = this.firewall.inspectInbound(rawInbound, Date.now(), {
+      replyText,
+      actorRole,
+    });
+    if (!fwVerdict.allowed) {
+      process.stderr.write(
+        `[susuro:firewall] blocked inbound (${rawInbound.groupId}, user=${rawInbound.userId}, reason=${fwVerdict.reason}, rule=${fwVerdict.rule ?? 'none'})\n`,
+      );
+      return;
+    }
+
+    const inbound = fwVerdict.inbound;
+    this.awareness.ingest(inbound);
+    if (inbound.kind !== 'message') return;
+
+    const displayName = this.awareness.roster.getDisplayLabel(inbound.groupId, inbound.userId);
+    const recorded = this.contextStore.recordInbound(inbound, displayName, rawInbound);
+    const loop = this.getOrCreateLoop(inbound.groupId);
+    const isReplyToBot = Boolean(
+      inbound.replyToMsgId && this.onebot.isOwnMessage(inbound.groupId, inbound.replyToMsgId),
+    );
+    const intervention = this.awareness.evaluateIntervention(inbound, { isReplyToBot });
+
+    if (!intervention.trigger || intervention.mode === 'none') {
+      loop.recordPassiveMessage(inbound, displayName);
+      return;
+    }
+
+    const memberProfile = this.awareness.roster.getMember(inbound.groupId, inbound.userId);
+    const actor: ActorIdentity = {
+      scopeId: inbound.groupId,
+      userId: inbound.userId,
+      qqRole: inbound.sender?.role ?? memberProfile?.role,
+      displayName,
+    };
+
+    const permCheck = this.permission.checkTrigger(actor, intervention.mode, inbound.ts);
+    if (!permCheck.allowed) {
+      process.stderr.write(
+        `[susuro:perm] blocked trigger (${inbound.groupId}, user=${inbound.userId}, reason=${permCheck.reason})\n`,
+      );
+      loop.recordPassiveMessage(inbound, displayName);
+      return;
+    }
+
+    if (intervention.mode === 'follow_up' || intervention.mode === 'ambient') {
+      this.awareness.recordProactiveTriggered(inbound.groupId, intervention.mode, inbound.ts);
+    }
+
+    loop.enqueueInbound(inbound, {
+      allowSilentSkip: intervention.allowSilentSkip,
+      wakeWord: intervention.wakeWord,
+      nameMention: intervention.mode === 'name_mention',
+      actor,
+      riskNote: fwVerdict.riskNote,
+      groupPrompt: fwVerdict.groupPrompt,
+      assetRefs: recorded.assetRefs,
+    });
+  }
+
+  private async setPendingReaction(scopeId: string, messageId: string, active: boolean): Promise<void> {
+    if (scopeId.startsWith('private:')) return;
+    const msgNum = numericId(messageId);
+    if (msgNum === undefined) return;
+    const key = `${scopeId}:${msgNum}`;
+
+    if (active) {
+      if (this.activePendingReactions.has(key) || this.pendingReactionSetOps.has(key)) return;
+      const op = (async () => {
+        try {
+          const receipt = await this.onebot.send(scopeId, {
+            action: 'set_msg_emoji_like',
+            params: { message_id: msgNum, emoji_id: PENDING_REACTION_EMOJI_ID, set: true },
+          });
+          if (receipt.outcome === 'confirmed') {
+            this.activePendingReactions.add(key);
+          }
+        } catch (err) {
+          process.stderr.write(
+            `[susuro:bridge] pending reaction failed (${scopeId}, msg=${msgNum}): ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
+      })();
+      this.pendingReactionSetOps.set(key, op);
+      try {
+        await op;
+      } finally {
+        if (this.pendingReactionSetOps.get(key) === op) {
+          this.pendingReactionSetOps.delete(key);
+        }
+      }
+      return;
+    }
+
+    const inflightSet = this.pendingReactionSetOps.get(key);
+    if (inflightSet) {
+      await inflightSet;
+    }
+    if (!this.activePendingReactions.delete(key)) return;
+    try {
+      await this.onebot.send(scopeId, {
+        action: 'set_msg_emoji_like',
+        params: { message_id: msgNum, emoji_id: PENDING_REACTION_EMOJI_ID, set: false },
+      });
+    } catch (err) {
+      process.stderr.write(
+        `[susuro:bridge] clear pending reaction failed (${scopeId}, msg=${msgNum}): ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+  }
+
+  private resolveOneBotTarget(scopeId: string): { isPrivate: true; userId: number } | { isPrivate: false; groupId: number } | undefined {
+    if (scopeId.startsWith('private:')) {
+      const userId = positiveId(scopeId.slice('private:'.length));
+      return userId ? { isPrivate: true, userId } : undefined;
+    }
+    const groupId = positiveId(scopeId);
+    return groupId ? { isPrivate: false, groupId } : undefined;
+  }
+
+  private recordBotMessageEverywhere(
+    scopeId: string,
+    text: string,
+    messageId?: string,
+    replyToMsgId?: string,
+    targetUserId = 0,
+  ): void {
+    this.contextStore.recordBotOutbound(scopeId, text, messageId, replyToMsgId);
+    this.awareness.recordBotReply(scopeId, messageId, targetUserId, text);
+    this.loops.get(scopeId)?.context.appendAssistant(text, messageId);
+  }
+
+  private async sendRichSegments(params: {
+    readonly scopeId: string;
+    readonly segments: readonly QQSendSegment[];
+    readonly summaryText: string;
+    readonly replyToMsgId?: string;
+    readonly replyToText?: string;
+    readonly targetUserId?: number;
+  }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }> {
+    const target = this.resolveOneBotTarget(params.scopeId);
+    if (!target) return { sent: false, reason: 'invalid_scope' };
+
+    const outboundAction = target.isPrivate ? 'send_private_msg' : 'send_group_msg';
+    const segments: QQSendSegment[] = [];
+    if (!target.isPrivate && params.replyToMsgId) {
+      segments.push({ type: 'reply', data: { id: params.replyToMsgId } });
+    }
+    segments.push(...params.segments);
+    const outVerdict = this.firewall.inspectOutbound({
+      scopeId: params.scopeId,
+      action: outboundAction,
+      text: params.summaryText,
+      segments,
+    });
+    if (!outVerdict.allowed) {
+      return { sent: false, reason: `firewall_${outVerdict.reason}` };
+    }
+    const finalSegments = outVerdict.segments;
+    if (!finalSegments?.some(segment => segment.type !== 'reply')) {
+      return { sent: false, reason: 'empty_payload' };
+    }
+
+    const receipt = target.isPrivate
+      ? await this.onebot.send(params.scopeId, {
+          action: 'send_private_msg',
+          params: { user_id: target.userId, message: finalSegments },
+        })
+      : await this.onebot.send(params.scopeId, {
+          action: 'send_group_msg',
+          params: { group_id: target.groupId, message: finalSegments },
+        });
+
+    if (receipt.outcome === 'confirmed') {
+      this.recordBotMessageEverywhere(
+        params.scopeId,
+        this.contextStore.getMapper(params.scopeId).sanitizeText(outVerdict.text),
+        receipt.messageId,
+        params.replyToMsgId,
+        params.targetUserId ?? 0,
+      );
+      return { sent: true, messageId: receipt.messageId };
+    }
+    return { sent: false, reason: `onebot_${receipt.outcome}` };
+  }
+
+  private async sendForwardBundle(params: {
+    readonly scopeId: string;
+    readonly nodes: readonly ForwardNode[];
+    readonly summaryText: string;
+    readonly forwardReferenceTexts?: Readonly<Record<string, string>>;
+    readonly targetUserId?: number;
+  }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }> {
+    const target = this.resolveOneBotTarget(params.scopeId);
+    if (!target) return { sent: false, reason: 'invalid_scope' };
+
+    const outboundAction = target.isPrivate ? 'send_private_forward_msg' : 'send_group_forward_msg';
+    const outVerdict = this.firewall.inspectOutbound({
+      scopeId: params.scopeId,
+      action: outboundAction,
+      text: params.summaryText,
+      forwardNodes: params.nodes,
+      forwardReferenceTexts: params.forwardReferenceTexts,
+    });
+    if (!outVerdict.allowed) {
+      return { sent: false, reason: `firewall_${outVerdict.reason}` };
+    }
+
+    const safeNodes = outVerdict.forwardNodes;
+    if (!safeNodes?.length) return { sent: false, reason: 'empty_payload' };
+
+    const receipt = target.isPrivate
+      ? await this.onebot.send(params.scopeId, {
+          action: 'send_private_forward_msg',
+          params: { user_id: target.userId, messages: safeNodes },
+        })
+      : await this.onebot.send(params.scopeId, {
+          action: 'send_group_forward_msg',
+          params: { group_id: target.groupId, messages: safeNodes },
+        });
+
+    if (receipt.outcome === 'confirmed') {
+      const summary = this.contextStore.getMapper(params.scopeId).sanitizeText(outVerdict.text);
+      this.recordBotMessageEverywhere(
+        params.scopeId,
+        `[合并转发 x${safeNodes.length}] ${summary.slice(0, 120)}`,
+        receipt.messageId,
+        undefined,
+        params.targetUserId ?? 0,
+      );
+      return { sent: true, messageId: receipt.messageId };
+    }
+    return { sent: false, reason: `onebot_${receipt.outcome}` };
+  }
+
+  private async uploadConversationFile(params: {
+    readonly scopeId: string;
+    readonly fileDataUri: string;
+    readonly fileName: string;
+    readonly bytes: number;
+    readonly targetUserId?: number;
+  }): Promise<{ readonly sent: boolean; readonly fileName?: string; readonly reason?: string }> {
+    const target = this.resolveOneBotTarget(params.scopeId);
+    if (!target) return { sent: false, reason: 'invalid_scope' };
+
+    const outboundAction = target.isPrivate ? 'upload_private_file' : 'upload_group_file';
+    const outVerdict = this.firewall.inspectOutbound({
+      scopeId: params.scopeId,
+      action: outboundAction,
+      text: params.fileName,
+    });
+    if (!outVerdict.allowed) {
+      return { sent: false, reason: `firewall_${outVerdict.reason}` };
+    }
+    const fileName = outVerdict.text;
+    if (!fileName) return { sent: false, reason: 'empty_payload' };
+
+    const receipt = target.isPrivate
+      ? await this.onebot.send(params.scopeId, {
+          action: 'upload_private_file',
+          params: { user_id: target.userId, file: params.fileDataUri, name: fileName },
+        })
+      : await this.onebot.send(params.scopeId, {
+          action: 'upload_group_file',
+          params: { group_id: target.groupId, file: params.fileDataUri, name: fileName },
+        });
+
+    if (receipt.outcome === 'confirmed') {
+      this.recordBotMessageEverywhere(
+        params.scopeId,
+        `[文件:${fileName}]`,
+        receipt.messageId,
+        undefined,
+        params.targetUserId ?? 0,
+      );
+      return { sent: true, fileName };
+    }
+    return { sent: false, reason: `onebot_${receipt.outcome}` };
+  }
+
+  private async sendReply(
+    scopeId: string,
+    text: string,
+    replyToMessageId?: string,
+  ): Promise<string | undefined> {
+    const outboundAction = scopeId.startsWith('private:') ? 'send_private_msg' : 'send_group_msg';
+    const outVerdict = this.firewall.inspectOutbound({
+      scopeId,
+      action: outboundAction,
+      text,
+    });
+    if (!outVerdict.allowed) {
+      process.stderr.write(
+        `[susuro:firewall] blocked outbound (${scopeId}, reason=${outVerdict.reason}, rule=${outVerdict.rule ?? 'none'})\n`,
+      );
+      return undefined;
+    }
+
+    const replyMaxChars = this.configService.get().bridge.replyMaxChars;
+    const chunks = splitMessageChunks(outVerdict.text, replyMaxChars);
+    let firstSentId: string | undefined;
+
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]!;
+      const segments: QQSendSegment[] = [];
+      if (i === 0 && !scopeId.startsWith('private:') && replyToMessageId) {
+        segments.push({ type: 'reply', data: { id: replyToMessageId } });
+      }
+      segments.push({ type: 'text', data: { text: chunk } });
+
+      try {
+        let result;
+        if (scopeId.startsWith('private:')) {
+          const userId = positiveId(scopeId.slice('private:'.length));
+          if (!userId) return firstSentId;
+          result = await this.onebot.send(scopeId, {
+            action: 'send_private_msg',
+            params: { user_id: userId, message: segments },
+          });
+        } else {
+          const groupId = positiveId(scopeId);
+          if (!groupId) return firstSentId;
+          result = await this.onebot.send(scopeId, {
+            action: 'send_group_msg',
+            params: { group_id: groupId, message: segments },
+          });
+        }
+
+        if (i === 0 && result.outcome === 'confirmed') {
+          firstSentId = result.messageId;
+        }
+        if (result.outcome !== 'confirmed') {
+          process.stderr.write(
+            `[susuro:bridge] outbound ${result.outcome} (${scopeId}, retcode=${result.retcode ?? 'none'})\n`,
+          );
+          if (result.outcome === 'unknown') break;
+        }
+      } catch (error) {
+        process.stderr.write(
+          `[susuro:bridge] failed to send reply (${scopeId}): ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        break;
+      }
+    }
+
+    if (firstSentId) {
+      this.contextStore.recordBotOutbound(scopeId, outVerdict.text, firstSentId, replyToMessageId);
+    }
+    return firstSentId;
+  }
+}

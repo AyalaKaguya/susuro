@@ -1,0 +1,158 @@
+# Susuro 非敏感结构化配置（敏感凭据如 ONEBOT_ACCESS_TOKEN 请留在 .env 中）
+
+[acp]
+preset = "codex"
+# 全局 Skills 可在控制台「功用」配置。
+global_skills = []
+sandbox_mode = "read-only"
+initial_mode = "read-only"
+allowed_tools = []
+allowed_mcp_servers = []
+request_timeout_ms = 120000
+
+# 聊天增强模型与 ACP 分开，按实际部署填写 Provider 与模型名称。
+# [gateway_models.providers.local]
+# name = "本地模型"
+# base_url = "https://example.com/v1"
+# env_key = "SUSURO_GATEWAY_LOCAL"
+#
+# [gateway_models.decision]
+# provider = "local"
+# model = "decision-model"
+#
+# [gateway_models.bert]
+# provider = "local"
+# model = "bert-model"
+#
+# [gateway_models.llm]
+# provider = "local"
+# model = "llm-model"
+
+[bridge]
+context_max_messages = 20
+context_max_chars = 6000
+session_idle_ms = 1800000
+session_max_turns = 40
+async_threshold_ms = 3000
+async_mode = "tool"
+async_max_ms = 300000
+async_notice = true
+reply_max_chars = 1500
+private_high_priv_only = false
+group_reply_triggers = true
+
+[permissions]
+audit_enabled = true
+audit_dir = ".run/audit"
+
+[permissions.rate_limit]
+user_per_minute = 8
+group_per_minute = 24
+superadmin_exempt = true
+
+[permissions.roles.superadmin]
+can_trigger = true
+can_proactive_target = true
+sandbox_level = "workspace-ro"
+allowed_tools = []
+allowed_mcp_servers = []
+
+[permissions.roles.group_owner]
+can_trigger = true
+can_proactive_target = true
+sandbox_level = "workspace-ro"
+allowed_tools = []
+allowed_mcp_servers = []
+
+[permissions.roles.group_admin]
+can_trigger = true
+can_proactive_target = true
+sandbox_level = "none"
+allowed_tools = []
+allowed_mcp_servers = []
+
+[permissions.roles.trusted]
+can_trigger = true
+can_proactive_target = true
+sandbox_level = "none"
+allowed_tools = []
+allowed_mcp_servers = []
+
+[permissions.roles.member]
+can_trigger = true
+can_proactive_target = true
+sandbox_level = "none"
+allowed_tools = []
+allowed_mcp_servers = []
+
+[permissions.roles.blocked]
+can_trigger = false
+can_proactive_target = false
+sandbox_level = "none"
+allowed_tools = []
+allowed_mcp_servers = []
+max_requests_per_min = 0
+
+[awareness]
+roster_ttl_ms = 600000
+activity_window_1m_ms = 60000
+activity_window_5m_ms = 300000
+activity_window_15m_ms = 900000
+flood_msgs_per_min = 25
+max_reply_chain_depth = 5
+follow_up_window_ms = 45000
+follow_up_cooldown_ms = 15000
+ambient_enabled = false
+ambient_cooldown_ms = 120000
+ambient_max_per_10m = 3
+ambient_keywords = []
+wake_words = ["苏苏洛", "susuro"]
+persona_wake_words = []
+# 示例：persona_wake_words = [{ word = "技术苏苏洛", persona = "用简短、具体的语言回答技术问题。" }]
+
+[sandbox]
+root_dir = ".run/sandboxes"
+executor = "none"
+max_workspace_bytes = 67108864
+max_workspace_files = 200
+exec_timeout_ms = 10000
+max_output_bytes = 65536
+network_enabled = false
+
+[firewall]
+enabled = true
+inbound_enabled = true
+outbound_enabled = true
+blocked_groups = []
+blocked_users = []
+max_inbound_chars = 2000
+inbound_oversize_action = "truncate"
+max_inbound_mentions = 10
+block_inbound_forward = false
+inbound_dedup_window_ms = 5000
+builtin_prompt_injection_guard = true
+prompt_injection_action = "block"
+inbound_deny_patterns = []
+# 按列表顺序执行正则替换，replacement 可为空，按字面值插入。
+inbound_rewrite_rules = []
+# inbound_rewrite_rules = [{ pattern = "旧名称", replacement = "新名称" }]
+max_outbound_chars = 4000
+max_outbound_per_minute = 12
+outbound_dedup_window_ms = 10000
+allow_outbound_at_all = false
+block_outbound_urls = false
+builtin_dlp_guard = true
+dlp_action = "block"
+outbound_deny_patterns = []
+outbound_rewrite_rules = []
+# outbound_rewrite_rules = [{ pattern = "内部简称", replacement = "对外名称" }]
+outbound_trim_whitespace = false
+outbound_drop_empty = false
+allowed_outbound_actions = ["send_group_msg", "send_private_msg"]
+
+# 按群覆盖示例：
+# [groups."100000001"]
+# read_only = false
+# [groups."100000001".awareness]
+# follow_up_window_ms = 45000
+# ambient_enabled = false

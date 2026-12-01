@@ -1,0 +1,1710 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  BUILTIN_SAMPLE_DATASET_ID,
+  BUILTIN_SAMPLE_DATASET_NAME,
+  BUILTIN_SAMPLE_MESSAGES,
+} from './fixtures/sample-group-chat.js';
+import { sliceMessagesIntoBatches, type SliceOptions } from './slicer.js';
+import type {
+  MemoryBatchSlice,
+  MemoryBatchStatus,
+  MemoryBatchSummary,
+  MemoryDatasetSourceType,
+  MemoryDatasetSummary,
+  MemoryDiscardedRecord,
+  MemoryEntityRecord,
+  MemoryEntityType,
+  MemoryEpisodeRecord,
+  MemoryParseStatus,
+  MemoryProfileDiffRecord,
+  MemoryProfileSnapshotRecord,
+  MemoryRawMessage,
+  MemoryRelationRecord,
+  MemoryRunDetailResponse,
+  MemoryRunMode,
+  MemoryRunStats,
+  MemoryRunStatus,
+  MemoryRunSummary,
+  MemorySlangDiffRecord,
+  MemorySlangEntryRecord,
+  MemoryStageName,
+  MemoryTraceDetail,
+  MemoryTraceRetryEntry,
+  MemoryTraceSummary,
+  MemoryWindowStrategy,
+} from './types.js';
+import { SqliteVectorIndex } from './vector-index.js';
+
+export interface MemoryPendingSummary {
+  readonly pendingMessages: number;
+  readonly unbatchedMessages: number;
+  readonly lastUnbatchedMessageAt: number | null;
+  readonly pendingBatchCount: number;
+  readonly failedBatchCount: number;
+}
+
+function parseJsonArray(raw: unknown): string[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.map(x => String(x)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseRetries(raw: unknown): MemoryTraceRetryEntry[] {
+  if (typeof raw !== 'string') return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((x): x is MemoryTraceRetryEntry => typeof x === 'object' && x !== null && typeof (x as MemoryTraceRetryEntry).attempt === 'number')
+      .map(x => ({
+        attempt: x.attempt,
+        error: String(x.error ?? ''),
+        rawResponse: String(x.rawResponse ?? ''),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export interface TraceInput {
+  readonly runId: string;
+  readonly batchId: string;
+  readonly stage: MemoryStageName;
+  readonly providerMode: MemoryRunMode;
+  readonly model: string;
+  readonly promptVersion: string;
+  readonly systemPrompt: string;
+  readonly userPrompt: string;
+  readonly rawResponse: string;
+  readonly parseStatus: MemoryParseStatus;
+  readonly retryCount: number;
+  readonly retries: readonly MemoryTraceRetryEntry[];
+  readonly durationMs: number;
+  readonly promptTokens: number | null;
+  readonly completionTokens: number | null;
+  readonly totalTokens: number | null;
+  readonly errorMessage?: string | null;
+}
+
+export class MemoryConsolidationStore {
+  readonly db: DatabaseSync;
+  readonly vectorIndex: SqliteVectorIndex;
+
+  constructor(filePath: string) {
+    if (filePath !== ':memory:') {
+      mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    }
+    this.db = new DatabaseSync(filePath, { allowExtension: true });
+    try {
+      this.db.exec(`
+        PRAGMA busy_timeout = 3000;
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+      `);
+      this.initSchema();
+      this.vectorIndex = new SqliteVectorIndex(this.db);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_datasets (
+        dataset_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        source_type TEXT NOT NULL CHECK(source_type IN ('builtin', 'upload', 'history', 'live_scope')),
+        source_ref TEXT,
+        message_count INTEGER NOT NULL,
+        speaker_count INTEGER NOT NULL,
+        start_ts INTEGER,
+        end_ts INTEGER,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_raw_messages (
+        dataset_id TEXT NOT NULL REFERENCES memory_datasets(dataset_id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        msg_id TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        sender_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        reply_to TEXT,
+        PRIMARY KEY (dataset_id, msg_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_raw_messages_seq ON memory_raw_messages(dataset_id, seq);
+
+      CREATE TABLE IF NOT EXISTS memory_runs (
+        run_id TEXT PRIMARY KEY,
+        dataset_id TEXT NOT NULL REFERENCES memory_datasets(dataset_id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK(status IN ('created', 'running', 'completed', 'failed', 'cancelled')),
+        mode TEXT NOT NULL CHECK(mode IN ('mock', 'gateway', 'env')),
+        provider_id TEXT,
+        model TEXT NOT NULL,
+        embedding_model TEXT,
+        prompt_version TEXT NOT NULL,
+        window_strategy TEXT NOT NULL CHECK(window_strategy IN ('count', 'silence_gap')),
+        window_size INTEGER NOT NULL,
+        silence_gap_ms INTEGER NOT NULL,
+        total_batches INTEGER NOT NULL,
+        completed_batches INTEGER NOT NULL,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_batches (
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL,
+        batch_index INTEGER NOT NULL,
+        start_seq INTEGER NOT NULL,
+        end_seq INTEGER NOT NULL,
+        msg_count INTEGER NOT NULL,
+        start_ts INTEGER NOT NULL,
+        end_ts INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending', 'running', 'completed', 'failed')),
+        error_message TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        PRIMARY KEY (run_id, batch_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_batches_order ON memory_batches(run_id, batch_index);
+
+      CREATE TABLE IF NOT EXISTS memory_episodes (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        participants_json TEXT NOT NULL,
+        start_ts INTEGER NOT NULL,
+        end_ts INTEGER NOT NULL,
+        importance INTEGER NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_episodes_run_batch ON memory_episodes(run_id, batch_id);
+
+      CREATE TABLE IF NOT EXISTS memory_discarded (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_discarded_run_batch ON memory_discarded(run_id, batch_id);
+
+      CREATE TABLE IF NOT EXISTS memory_entities (
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        entity_id TEXT NOT NULL,
+        canonical_name TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        aliases_json TEXT NOT NULL,
+        description TEXT NOT NULL,
+        first_batch_id TEXT NOT NULL,
+        last_batch_id TEXT NOT NULL,
+        mention_count INTEGER NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, entity_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_entities_run ON memory_entities(run_id, last_batch_id);
+
+      CREATE TABLE IF NOT EXISTS memory_relations (
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        relation_id TEXT NOT NULL,
+        source_entity_id TEXT NOT NULL,
+        predicate TEXT NOT NULL,
+        target_entity_id TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        weight INTEGER NOT NULL,
+        first_batch_id TEXT NOT NULL,
+        last_batch_id TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, relation_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_relations_run ON memory_relations(run_id, last_batch_id);
+
+      CREATE TABLE IF NOT EXISTS memory_profile_snapshots (
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        person_id TEXT NOT NULL,
+        person_name TEXT NOT NULL,
+        field TEXT NOT NULL,
+        value TEXT NOT NULL,
+        last_batch_id TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, person_id, field)
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_profile_diffs (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL,
+        person_id TEXT NOT NULL,
+        person_name TEXT NOT NULL,
+        field TEXT NOT NULL,
+        op TEXT NOT NULL CHECK(op IN ('add', 'update', 'remove')),
+        old_value TEXT,
+        new_value TEXT,
+        evidence_ids_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_profile_diffs_run_batch ON memory_profile_diffs(run_id, batch_id);
+
+      CREATE TABLE IF NOT EXISTS memory_slang_entries (
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        term TEXT NOT NULL,
+        meaning TEXT NOT NULL,
+        examples_json TEXT NOT NULL,
+        first_batch_id TEXT NOT NULL,
+        last_batch_id TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, term)
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_slang_diffs (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL,
+        term TEXT NOT NULL,
+        op TEXT NOT NULL CHECK(op IN ('add', 'update', 'remove')),
+        old_meaning TEXT,
+        new_meaning TEXT,
+        examples_json TEXT NOT NULL,
+        evidence_ids_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_slang_diffs_run_batch ON memory_slang_diffs(run_id, batch_id);
+
+      CREATE TABLE IF NOT EXISTS memory_traces (
+        trace_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('episodes', 'graph', 'social')),
+        provider_mode TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_version TEXT NOT NULL,
+        system_prompt TEXT NOT NULL,
+        user_prompt TEXT NOT NULL,
+        raw_response TEXT NOT NULL,
+        parse_status TEXT NOT NULL CHECK(parse_status IN ('ok', 'repaired', 'failed')),
+        retry_count INTEGER NOT NULL,
+        retries_json TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        total_tokens INTEGER,
+        error_message TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_traces_run_batch ON memory_traces(run_id, batch_id);
+    `);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private runInTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  ensureBuiltinDataset(): MemoryDatasetSummary {
+    const existing = this.getDataset(BUILTIN_SAMPLE_DATASET_ID);
+    if (existing) return existing;
+    return this.createDataset({
+      datasetId: BUILTIN_SAMPLE_DATASET_ID,
+      name: BUILTIN_SAMPLE_DATASET_NAME,
+      sourceType: 'builtin',
+      sourceRef: 'builtin-v1',
+      messages: BUILTIN_SAMPLE_MESSAGES,
+    });
+  }
+
+  createDataset(input: {
+    readonly datasetId?: string;
+    readonly name: string;
+    readonly sourceType: MemoryDatasetSourceType;
+    readonly sourceRef?: string;
+    readonly messages: readonly MemoryRawMessage[];
+  }): MemoryDatasetSummary {
+    if (input.messages.length === 0) {
+      throw new Error('Dataset must contain at least one message');
+    }
+
+    const sorted = input.messages
+      .map((m, idx) => ({ m, idx }))
+      .sort((a, b) => (a.m.timestamp - b.m.timestamp) || (a.idx - b.idx))
+      .map(x => x.m);
+
+    const datasetId = input.datasetId ?? `ds-${randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const speakers = new Set(sorted.map(m => m.sender_id)).size;
+    const startTs = sorted[0]?.timestamp ?? null;
+    const endTs = sorted[sorted.length - 1]?.timestamp ?? null;
+
+    this.runInTransaction(() => {
+      this.db.prepare(`
+        INSERT INTO memory_datasets (dataset_id, name, source_type, source_ref, message_count, speaker_count, start_ts, end_ts, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        datasetId,
+        input.name.trim(),
+        input.sourceType,
+        input.sourceRef ?? null,
+        sorted.length,
+        speakers,
+        startTs,
+        endTs,
+        now,
+      );
+
+      const insertMsg = this.db.prepare(`
+        INSERT OR REPLACE INTO memory_raw_messages (dataset_id, seq, msg_id, timestamp, sender_id, sender_name, content, reply_to)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      sorted.forEach((m, index) => {
+        insertMsg.run(
+          datasetId,
+          index + 1,
+          m.msg_id,
+          m.timestamp,
+          m.sender_id,
+          m.sender_name,
+          m.content,
+          m.reply_to ?? null,
+        );
+      });
+    });
+
+    return {
+      datasetId,
+      name: input.name.trim(),
+      sourceType: input.sourceType,
+      sourceRef: input.sourceRef,
+      messageCount: sorted.length,
+      speakerCount: speakers,
+      startTs,
+      endTs,
+      createdAt: now,
+    };
+  }
+
+  listDatasets(): MemoryDatasetSummary[] {
+    const rows = this.db.prepare(`
+      SELECT dataset_id, name, source_type, source_ref, message_count, speaker_count, start_ts, end_ts, created_at
+      FROM memory_datasets
+      ORDER BY CASE WHEN source_type = 'builtin' THEN 0 ELSE 1 END, created_at DESC
+    `).all() as Record<string, unknown>[];
+
+    return rows.map(row => ({
+      datasetId: String(row.dataset_id),
+      name: String(row.name),
+      sourceType: String(row.source_type) as MemoryDatasetSourceType,
+      ...(row.source_ref ? { sourceRef: String(row.source_ref) } : {}),
+      messageCount: Number(row.message_count),
+      speakerCount: Number(row.speaker_count),
+      startTs: row.start_ts === null ? null : Number(row.start_ts),
+      endTs: row.end_ts === null ? null : Number(row.end_ts),
+      createdAt: String(row.created_at),
+    }));
+  }
+
+  getDataset(datasetId: string): MemoryDatasetSummary | undefined {
+    const row = this.db.prepare(`
+      SELECT dataset_id, name, source_type, source_ref, message_count, speaker_count, start_ts, end_ts, created_at
+      FROM memory_datasets
+      WHERE dataset_id = ?
+    `).get(datasetId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    return {
+      datasetId: String(row.dataset_id),
+      name: String(row.name),
+      sourceType: String(row.source_type) as MemoryDatasetSourceType,
+      ...(row.source_ref ? { sourceRef: String(row.source_ref) } : {}),
+      messageCount: Number(row.message_count),
+      speakerCount: Number(row.speaker_count),
+      startTs: row.start_ts === null ? null : Number(row.start_ts),
+      endTs: row.end_ts === null ? null : Number(row.end_ts),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  deleteDataset(datasetId: string): boolean {
+    const existing = this.getDataset(datasetId);
+    if (!existing || existing.sourceType === 'builtin') return false;
+    const res = this.db.prepare('DELETE FROM memory_datasets WHERE dataset_id = ?').run(datasetId);
+    return Number(res.changes) > 0;
+  }
+
+  /**
+   * Incrementally appends new real messages into an existing or new dataset without
+   * altering the `seq` ordering of already-ingested messages (essential for batch stability).
+   */
+  upsertDatasetMessages(input: {
+    readonly datasetId: string;
+    readonly name: string;
+    readonly sourceType: MemoryDatasetSourceType;
+    readonly sourceRef?: string;
+    readonly messages: readonly MemoryRawMessage[];
+  }): { readonly dataset: MemoryDatasetSummary; readonly insertedCount: number } {
+    const now = new Date().toISOString();
+    let insertedCount = 0;
+
+    const sorted = input.messages
+      .map((m, idx) => ({ m, idx }))
+      .sort((a, b) => (a.m.timestamp - b.m.timestamp) || (a.idx - b.idx))
+      .map(x => x.m);
+
+    this.runInTransaction(() => {
+      const existingDs = this.getDataset(input.datasetId);
+      if (!existingDs) {
+        this.db.prepare(`
+          INSERT INTO memory_datasets (dataset_id, name, source_type, source_ref, message_count, speaker_count, start_ts, end_ts, created_at)
+          VALUES (?, ?, ?, ?, 0, 0, NULL, NULL, ?)
+        `).run(input.datasetId, input.name.trim(), input.sourceType, input.sourceRef ?? null, now);
+      } else if (existingDs.name !== input.name.trim()) {
+        this.db.prepare('UPDATE memory_datasets SET name = ? WHERE dataset_id = ?').run(input.name.trim(), input.datasetId);
+      }
+
+      const existingIds = new Set(
+        (this.db.prepare('SELECT msg_id FROM memory_raw_messages WHERE dataset_id = ?').all(input.datasetId) as Array<{ msg_id: string }>)
+          .map(r => String(r.msg_id)),
+      );
+      const maxSeqRow = this.db.prepare(
+        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM memory_raw_messages WHERE dataset_id = ?',
+      ).get(input.datasetId) as { max_seq: number };
+      let nextSeq = Number(maxSeqRow.max_seq);
+
+      const insertMsg = this.db.prepare(`
+        INSERT OR IGNORE INTO memory_raw_messages (dataset_id, seq, msg_id, timestamp, sender_id, sender_name, content, reply_to)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const m of sorted) {
+        if (existingIds.has(m.msg_id)) continue;
+        existingIds.add(m.msg_id);
+        nextSeq += 1;
+        insertMsg.run(
+          input.datasetId,
+          nextSeq,
+          m.msg_id,
+          m.timestamp,
+          m.sender_id,
+          m.sender_name,
+          m.content,
+          m.reply_to ?? null,
+        );
+        insertedCount += 1;
+      }
+
+      if (insertedCount > 0 || !existingDs) {
+        const stats = this.db.prepare(`
+          SELECT COUNT(*) AS cnt, COUNT(DISTINCT sender_id) AS speakers, MIN(timestamp) AS min_ts, MAX(timestamp) AS max_ts
+          FROM memory_raw_messages
+          WHERE dataset_id = ?
+        `).get(input.datasetId) as { cnt: number; speakers: number; min_ts: number | null; max_ts: number | null };
+        this.db.prepare(`
+          UPDATE memory_datasets
+          SET message_count = ?, speaker_count = ?, start_ts = ?, end_ts = ?
+          WHERE dataset_id = ?
+        `).run(Number(stats.cnt), Number(stats.speakers), stats.min_ts, stats.max_ts, input.datasetId);
+      }
+    });
+
+    const dataset = this.getDataset(input.datasetId)!;
+    return { dataset, insertedCount };
+  }
+
+  ensureScopeRun(input: {
+    readonly scopeId: string;
+    readonly datasetId: string;
+    readonly mode: MemoryRunMode;
+    readonly providerId?: string | null;
+    readonly model: string;
+    readonly embeddingModel?: string | null;
+    readonly promptVersion: string;
+    readonly windowStrategy: MemoryWindowStrategy;
+    readonly windowSize: number;
+    readonly silenceGapMs: number;
+  }): MemoryRunDetailResponse {
+    const runId = `scope:${input.scopeId}`;
+    const existing = this.getRunDetail(runId);
+    const now = new Date().toISOString();
+    if (!existing) {
+      this.db.prepare(`
+        INSERT INTO memory_runs (
+          run_id, dataset_id, status, mode, provider_id, model, embedding_model,
+          prompt_version, window_strategy, window_size, silence_gap_ms,
+          total_batches, completed_batches, error_message, created_at, updated_at
+        ) VALUES (?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?, ?)
+      `).run(
+        runId,
+        input.datasetId,
+        input.mode,
+        input.providerId ?? null,
+        input.model,
+        input.embeddingModel ?? null,
+        input.promptVersion,
+        input.windowStrategy,
+        input.windowSize,
+        input.silenceGapMs,
+        now,
+        now,
+      );
+      return this.getRunDetail(runId)!;
+    }
+
+    this.db.prepare(`
+      UPDATE memory_runs
+      SET mode = ?, provider_id = ?, model = ?, embedding_model = ?,
+          window_strategy = ?, window_size = ?, silence_gap_ms = ?, updated_at = ?
+      WHERE run_id = ?
+    `).run(
+      input.mode,
+      input.providerId ?? null,
+      input.model,
+      input.embeddingModel ?? null,
+      input.windowStrategy,
+      input.windowSize,
+      input.silenceGapMs,
+      now,
+      runId,
+    );
+    return this.getRunDetail(runId)!;
+  }
+
+  getMaxBatchedSeq(runId: string): number {
+    const row = this.db.prepare(
+      'SELECT COALESCE(MAX(end_seq), 0) AS max_seq FROM memory_batches WHERE run_id = ?',
+    ).get(runId) as { max_seq: number };
+    return Number(row.max_seq);
+  }
+
+  getPendingMessageCount(runId: string, datasetId: string): number {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS cnt
+      FROM memory_raw_messages m
+      WHERE m.dataset_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM memory_batches b
+          WHERE b.run_id = ? AND b.status = 'completed' AND m.seq >= b.start_seq AND m.seq <= b.end_seq
+        )
+    `).get(datasetId, runId) as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  getPendingSummary(runId: string, datasetId: string): MemoryPendingSummary {
+    const pendingMessages = this.getPendingMessageCount(runId, datasetId);
+    const maxBatchedSeq = this.getMaxBatchedSeq(runId);
+    const unbatchedRow = this.db.prepare(`
+      SELECT COUNT(*) AS cnt, MAX(timestamp) AS last_ts
+      FROM memory_raw_messages
+      WHERE dataset_id = ? AND seq > ?
+    `).get(datasetId, maxBatchedSeq) as { cnt: number; last_ts: number | null };
+
+    const batchRows = this.db.prepare(`
+      SELECT status, COUNT(*) AS cnt
+      FROM memory_batches
+      WHERE run_id = ? AND status IN ('pending', 'failed')
+      GROUP BY status
+    `).all(runId) as Array<{ status: string; cnt: number }>;
+
+    let pendingBatchCount = 0;
+    let failedBatchCount = 0;
+    for (const r of batchRows) {
+      if (r.status === 'pending') pendingBatchCount = Number(r.cnt);
+      else if (r.status === 'failed') failedBatchCount = Number(r.cnt);
+    }
+
+    return {
+      pendingMessages,
+      unbatchedMessages: Number(unbatchedRow.cnt),
+      lastUnbatchedMessageAt: unbatchedRow.last_ts === null ? null : Number(unbatchedRow.last_ts),
+      pendingBatchCount,
+      failedBatchCount,
+    };
+  }
+
+  appendPendingBatches(runId: string, datasetId: string, options: SliceOptions): MemoryBatchSummary[] {
+    const maxBatchedSeq = this.getMaxBatchedSeq(runId);
+    const maxBatchIdxRow = this.db.prepare(
+      'SELECT COALESCE(MAX(batch_index), 0) AS max_idx FROM memory_batches WHERE run_id = ?',
+    ).get(runId) as { max_idx: number };
+    let nextBatchIdx = Number(maxBatchIdxRow.max_idx);
+
+    const rows = this.db.prepare(`
+      SELECT seq, msg_id, timestamp, sender_id, sender_name, content, reply_to
+      FROM memory_raw_messages
+      WHERE dataset_id = ? AND seq > ?
+      ORDER BY seq ASC
+    `).all(datasetId, maxBatchedSeq) as Record<string, unknown>[];
+
+    if (rows.length === 0) return [];
+
+    const unbatched: Array<MemoryRawMessage & { readonly seq: number }> = rows.map(r => ({
+      seq: Number(r.seq),
+      msg_id: String(r.msg_id),
+      timestamp: Number(r.timestamp),
+      sender_id: String(r.sender_id),
+      sender_name: String(r.sender_name),
+      content: String(r.content),
+      reply_to: r.reply_to === null ? null : String(r.reply_to),
+    }));
+
+    const slices = sliceMessagesIntoBatches(unbatched, options);
+    const created: MemoryBatchSummary[] = [];
+    const now = new Date().toISOString();
+
+    this.runInTransaction(() => {
+      const insertBatch = this.db.prepare(`
+        INSERT INTO memory_batches (
+          run_id, batch_id, batch_index, start_seq, end_seq, msg_count,
+          start_ts, end_ts, status, error_message, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)
+      `);
+      for (const slice of slices) {
+        nextBatchIdx += 1;
+        const batchId = `batch-${String(nextBatchIdx).padStart(3, '0')}`;
+        const realStartSeq = slice.messages[0]!.seq;
+        const realEndSeq = slice.messages[slice.messages.length - 1]!.seq;
+        insertBatch.run(
+          runId,
+          batchId,
+          nextBatchIdx,
+          realStartSeq,
+          realEndSeq,
+          slice.msgCount,
+          slice.startTs,
+          slice.endTs,
+        );
+        created.push({
+          runId,
+          batchId,
+          batchIndex: nextBatchIdx,
+          startSeq: realStartSeq,
+          endSeq: realEndSeq,
+          msgCount: slice.msgCount,
+          startTs: slice.startTs,
+          endTs: slice.endTs,
+          status: 'pending',
+          errorMessage: null,
+          startedAt: null,
+          finishedAt: null,
+        });
+      }
+
+      const totalRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_batches WHERE run_id = ?').get(runId) as { cnt: number };
+      this.db.prepare('UPDATE memory_runs SET total_batches = ?, updated_at = ? WHERE run_id = ?')
+        .run(Number(totalRow.cnt), now, runId);
+    });
+
+    return created;
+  }
+
+  updateRunModelMetadata(
+    runId: string,
+    mode: MemoryRunMode,
+    providerId: string | null,
+    model: string,
+    embeddingModel: string | null,
+  ): void {
+    this.db.prepare(`
+      UPDATE memory_runs SET mode = ?, provider_id = ?, model = ?, embedding_model = ?, updated_at = ?
+      WHERE run_id = ?
+    `).run(mode, providerId, model, embeddingModel, new Date().toISOString(), runId);
+  }
+
+  resetRunConsolidation(runId: string): void {
+    const now = new Date().toISOString();
+    this.runInTransaction(() => {
+      this.db.prepare('DELETE FROM memory_episodes WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_discarded WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_entities WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_relations WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_profile_snapshots WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_profile_diffs WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_slang_entries WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_slang_diffs WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_traces WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_batches WHERE run_id = ?').run(runId);
+      this.vectorIndex.clearRun(runId);
+      this.db.prepare(`
+        UPDATE memory_runs
+        SET status = 'created', total_batches = 0, completed_batches = 0, error_message = NULL, updated_at = ?
+        WHERE run_id = ?
+      `).run(now, runId);
+    });
+  }
+
+  getRunMessages(
+    runId: string,
+    batchId?: string,
+    limit = 300,
+  ): Array<MemoryRawMessage & { readonly seq: number; readonly batchId?: string | null }> {
+    if (batchId) {
+      return this.getBatchMessages(runId, batchId);
+    }
+    const detail = this.getRunDetail(runId);
+    if (!detail) return [];
+    const safeLimit = Math.max(10, Math.min(2000, Math.floor(limit)));
+    const batches = detail.batches;
+    const rows = this.db.prepare(`
+      SELECT seq, msg_id, timestamp, sender_id, sender_name, content, reply_to
+      FROM memory_raw_messages
+      WHERE dataset_id = ?
+      ORDER BY seq DESC
+      LIMIT ?
+    `).all(detail.run.datasetId, safeLimit) as Record<string, unknown>[];
+
+    rows.reverse();
+    return rows.map(r => {
+      const seq = Number(r.seq);
+      const ownerBatch = batches.find(b => seq >= b.startSeq && seq <= b.endSeq)?.batchId ?? null;
+      return {
+        seq,
+        msg_id: String(r.msg_id),
+        timestamp: Number(r.timestamp),
+        sender_id: String(r.sender_id),
+        sender_name: String(r.sender_name),
+        content: String(r.content),
+        reply_to: r.reply_to === null ? null : String(r.reply_to),
+        batchId: ownerBatch,
+      };
+    });
+  }
+
+  getDatasetMessages(datasetId: string): Array<MemoryRawMessage & { readonly seq: number }> {
+    const rows = this.db.prepare(`
+      SELECT seq, msg_id, timestamp, sender_id, sender_name, content, reply_to
+      FROM memory_raw_messages
+      WHERE dataset_id = ?
+      ORDER BY seq ASC
+    `).all(datasetId) as Record<string, unknown>[];
+
+    return rows.map(r => ({
+      seq: Number(r.seq),
+      msg_id: String(r.msg_id),
+      timestamp: Number(r.timestamp),
+      sender_id: String(r.sender_id),
+      sender_name: String(r.sender_name),
+      content: String(r.content),
+      reply_to: r.reply_to === null ? null : String(r.reply_to),
+    }));
+  }
+
+  getMessagesByIds(datasetId: string, msgIds: readonly string[]): Record<string, MemoryRawMessage> {
+    if (msgIds.length === 0) return {};
+    const unique = [...new Set(msgIds)];
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = this.db.prepare(`
+      SELECT msg_id, timestamp, sender_id, sender_name, content, reply_to
+      FROM memory_raw_messages
+      WHERE dataset_id = ? AND msg_id IN (${placeholders})
+    `).all(datasetId, ...unique) as Record<string, unknown>[];
+
+    const out: Record<string, MemoryRawMessage> = {};
+    for (const r of rows) {
+      const id = String(r.msg_id);
+      out[id] = {
+        msg_id: id,
+        timestamp: Number(r.timestamp),
+        sender_id: String(r.sender_id),
+        sender_name: String(r.sender_name),
+        content: String(r.content),
+        reply_to: r.reply_to === null ? null : String(r.reply_to),
+      };
+    }
+    return out;
+  }
+
+  updateRawMessageContent(datasetId: string, msgId: string, content: string): boolean {
+    const cleaned = content.trim();
+    if (!cleaned) return false;
+    const res = this.db.prepare(
+      'UPDATE memory_raw_messages SET content = ? WHERE dataset_id = ? AND msg_id = ?',
+    ).run(cleaned, datasetId, msgId);
+    return Number(res.changes) > 0;
+  }
+
+  createRunWithBatches(input: {
+    readonly datasetId: string;
+    readonly mode: MemoryRunMode;
+    readonly providerId?: string | null;
+    readonly model: string;
+    readonly embeddingModel?: string | null;
+    readonly promptVersion: string;
+    readonly windowStrategy: MemoryWindowStrategy;
+    readonly windowSize: number;
+    readonly silenceGapMs: number;
+    readonly batches: readonly MemoryBatchSlice[];
+  }): MemoryRunDetailResponse {
+    if (input.batches.length === 0) {
+      throw new Error('Cannot create run with 0 batches');
+    }
+    const runId = `run-${randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+
+    this.runInTransaction(() => {
+      this.db.prepare(`
+        INSERT INTO memory_runs (
+          run_id, dataset_id, status, mode, provider_id, model, embedding_model,
+          prompt_version, window_strategy, window_size, silence_gap_ms,
+          total_batches, completed_batches, error_message, created_at, updated_at
+        ) VALUES (?, ?, 'created', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+      `).run(
+        runId,
+        input.datasetId,
+        input.mode,
+        input.providerId ?? null,
+        input.model,
+        input.embeddingModel ?? null,
+        input.promptVersion,
+        input.windowStrategy,
+        input.windowSize,
+        input.silenceGapMs,
+        input.batches.length,
+        now,
+        now,
+      );
+
+      const insertBatch = this.db.prepare(`
+        INSERT INTO memory_batches (
+          run_id, batch_id, batch_index, start_seq, end_seq, msg_count,
+          start_ts, end_ts, status, error_message, started_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL)
+      `);
+      for (const b of input.batches) {
+        insertBatch.run(
+          runId,
+          b.batchId,
+          b.batchIndex,
+          b.startSeq,
+          b.endSeq,
+          b.msgCount,
+          b.startTs,
+          b.endTs,
+        );
+      }
+    });
+
+    const detail = this.getRunDetail(runId);
+    if (!detail) throw new Error('Run creation failed');
+    return detail;
+  }
+
+  listRuns(datasetId?: string): MemoryRunSummary[] {
+    const sql = `
+      SELECT r.*, d.name AS dataset_name
+      FROM memory_runs r
+      JOIN memory_datasets d ON d.dataset_id = r.dataset_id
+      ${datasetId ? 'WHERE r.dataset_id = ?' : ''}
+      ORDER BY r.created_at DESC
+    `;
+    const rows = (datasetId ? this.db.prepare(sql).all(datasetId) : this.db.prepare(sql).all()) as Record<string, unknown>[];
+    return rows.map(row => this.mapRunRow(row));
+  }
+
+  private mapRunRow(row: Record<string, unknown>): MemoryRunSummary {
+    return {
+      runId: String(row.run_id),
+      datasetId: String(row.dataset_id),
+      datasetName: String(row.dataset_name ?? row.dataset_id),
+      status: String(row.status) as MemoryRunStatus,
+      mode: String(row.mode) as MemoryRunMode,
+      providerId: row.provider_id === null ? null : String(row.provider_id),
+      model: String(row.model),
+      embeddingModel: row.embedding_model === null ? null : String(row.embedding_model),
+      promptVersion: String(row.prompt_version),
+      windowStrategy: String(row.window_strategy) as MemoryWindowStrategy,
+      windowSize: Number(row.window_size),
+      silenceGapMs: Number(row.silence_gap_ms),
+      totalBatches: Number(row.total_batches),
+      completedBatches: Number(row.completed_batches),
+      errorMessage: row.error_message === null ? null : String(row.error_message),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  private mapBatchRow(row: Record<string, unknown>): MemoryBatchSummary {
+    return {
+      runId: String(row.run_id),
+      batchId: String(row.batch_id),
+      batchIndex: Number(row.batch_index),
+      startSeq: Number(row.start_seq),
+      endSeq: Number(row.end_seq),
+      msgCount: Number(row.msg_count),
+      startTs: Number(row.start_ts),
+      endTs: Number(row.end_ts),
+      status: String(row.status) as MemoryBatchStatus,
+      errorMessage: row.error_message === null ? null : String(row.error_message),
+      startedAt: row.started_at === null ? null : String(row.started_at),
+      finishedAt: row.finished_at === null ? null : String(row.finished_at),
+    };
+  }
+
+  getRunDetail(runId: string): MemoryRunDetailResponse | undefined {
+    const row = this.db.prepare(`
+      SELECT r.*, d.name AS dataset_name
+      FROM memory_runs r
+      JOIN memory_datasets d ON d.dataset_id = r.dataset_id
+      WHERE r.run_id = ?
+    `).get(runId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+
+    const batchRows = this.db.prepare(`
+      SELECT * FROM memory_batches WHERE run_id = ? ORDER BY batch_index ASC
+    `).all(runId) as Record<string, unknown>[];
+
+    const countScalar = (table: string): number => {
+      const res = this.db.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE run_id = ?`).get(runId) as { cnt: number };
+      return Number(res.cnt);
+    };
+
+    const stats: MemoryRunStats = {
+      episodeCount: countScalar('memory_episodes'),
+      discardedCount: countScalar('memory_discarded'),
+      entityCount: countScalar('memory_entities'),
+      relationCount: countScalar('memory_relations'),
+      profileDiffCount: countScalar('memory_profile_diffs'),
+      slangDiffCount: countScalar('memory_slang_diffs'),
+      traceCount: countScalar('memory_traces'),
+      vectorBackend: this.vectorIndex.backend,
+    };
+
+    return {
+      run: this.mapRunRow(row),
+      batches: batchRows.map(b => this.mapBatchRow(b)),
+      stats,
+    };
+  }
+
+  getNextPendingBatch(runId: string): MemoryBatchSummary | undefined {
+    const row = this.db.prepare(`
+      SELECT * FROM memory_batches
+      WHERE run_id = ? AND status IN ('pending', 'failed')
+      ORDER BY batch_index ASC
+      LIMIT 1
+    `).get(runId) as Record<string, unknown> | undefined;
+    return row ? this.mapBatchRow(row) : undefined;
+  }
+
+  getBatch(runId: string, batchId: string): MemoryBatchSummary | undefined {
+    const row = this.db.prepare(`
+      SELECT * FROM memory_batches WHERE run_id = ? AND batch_id = ?
+    `).get(runId, batchId) as Record<string, unknown> | undefined;
+    return row ? this.mapBatchRow(row) : undefined;
+  }
+
+  getBatchMessages(runId: string, batchId: string): Array<MemoryRawMessage & { readonly seq: number; readonly batchId: string }> {
+    const run = this.getRunDetail(runId)?.run;
+    const batch = this.getBatch(runId, batchId);
+    if (!run || !batch) return [];
+    const rows = this.db.prepare(`
+      SELECT seq, msg_id, timestamp, sender_id, sender_name, content, reply_to
+      FROM memory_raw_messages
+      WHERE dataset_id = ? AND seq >= ? AND seq <= ?
+      ORDER BY seq ASC
+    `).all(run.datasetId, batch.startSeq, batch.endSeq) as Record<string, unknown>[];
+
+    return rows.map(r => ({
+      seq: Number(r.seq),
+      msg_id: String(r.msg_id),
+      timestamp: Number(r.timestamp),
+      sender_id: String(r.sender_id),
+      sender_name: String(r.sender_name),
+      content: String(r.content),
+      reply_to: r.reply_to === null ? null : String(r.reply_to),
+      batchId,
+    }));
+  }
+
+  updateRunStatus(runId: string, status: MemoryRunStatus, errorMessage?: string | null): void {
+    const now = new Date().toISOString();
+    const completed = this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM memory_batches WHERE run_id = ? AND status = 'completed'`,
+    ).get(runId) as { cnt: number };
+
+    this.db.prepare(`
+      UPDATE memory_runs
+      SET status = ?, completed_batches = ?, error_message = ?, updated_at = ?
+      WHERE run_id = ?
+    `).run(status, Number(completed.cnt), errorMessage ?? null, now, runId);
+  }
+
+  updateBatchStatus(runId: string, batchId: string, status: MemoryBatchStatus, errorMessage?: string | null): void {
+    const now = new Date().toISOString();
+    if (status === 'running') {
+      this.db.prepare(`
+        UPDATE memory_batches SET status = 'running', error_message = NULL, started_at = ?, finished_at = NULL
+        WHERE run_id = ? AND batch_id = ?
+      `).run(now, runId, batchId);
+    } else {
+      this.db.prepare(`
+        UPDATE memory_batches SET status = ?, error_message = ?, finished_at = ?
+        WHERE run_id = ? AND batch_id = ?
+      `).run(status, errorMessage ?? null, now, runId, batchId);
+    }
+    const completed = this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM memory_batches WHERE run_id = ? AND status = 'completed'`,
+    ).get(runId) as { cnt: number };
+    this.db.prepare('UPDATE memory_runs SET completed_batches = ?, updated_at = ? WHERE run_id = ?')
+      .run(Number(completed.cnt), now, runId);
+  }
+
+  private clearBatchArtifactsInTx(runId: string, batchId: string): void {
+    this.db.prepare('DELETE FROM memory_episodes WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+    this.db.prepare('DELETE FROM memory_discarded WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+    this.db.prepare('DELETE FROM memory_traces WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+    this.db.prepare('DELETE FROM memory_profile_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+    this.db.prepare('DELETE FROM memory_slang_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+  }
+
+  private resetRunningBatchesInTx(runId: string): number {
+    const runningBatches = this.db.prepare(`
+      SELECT batch_id FROM memory_batches WHERE run_id = ? AND status = 'running'
+    `).all(runId) as Array<{ batch_id: string }>;
+
+    if (runningBatches.length === 0) return 0;
+
+    const resetStmt = this.db.prepare(`
+      UPDATE memory_batches
+      SET status = 'pending', error_message = NULL, started_at = NULL, finished_at = NULL
+      WHERE run_id = ? AND batch_id = ?
+    `);
+    for (const row of runningBatches) {
+      const batchId = String(row.batch_id);
+      this.clearBatchArtifactsInTx(runId, batchId);
+      resetStmt.run(runId, batchId);
+    }
+
+    const now = new Date().toISOString();
+    const completed = this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM memory_batches WHERE run_id = ? AND status = 'completed'`,
+    ).get(runId) as { cnt: number };
+    this.db.prepare('UPDATE memory_runs SET completed_batches = ?, updated_at = ? WHERE run_id = ?')
+      .run(Number(completed.cnt), now, runId);
+
+    return runningBatches.length;
+  }
+
+  resetRunningBatches(runId: string): number {
+    return this.runInTransaction(() => this.resetRunningBatchesInTx(runId));
+  }
+
+  recoverInterruptedRuns(): string[] {
+    return this.runInTransaction(() => {
+      const rows = this.db.prepare(`
+        SELECT DISTINCT run_id FROM memory_runs
+        WHERE status = 'running'
+           OR EXISTS (
+             SELECT 1 FROM memory_batches b
+             WHERE b.run_id = memory_runs.run_id AND b.status = 'running'
+           )
+      `).all() as Array<{ run_id: string }>;
+
+      if (rows.length === 0) return [];
+
+      const now = new Date().toISOString();
+      const recovered: string[] = [];
+      const updateRun = this.db.prepare(`
+        UPDATE memory_runs
+        SET status = 'created', error_message = NULL, updated_at = ?
+        WHERE run_id = ?
+      `);
+
+      for (const row of rows) {
+        const runId = String(row.run_id);
+        this.resetRunningBatchesInTx(runId);
+        updateRun.run(now, runId);
+        recovered.push(runId);
+      }
+
+      return recovered;
+    });
+  }
+
+  clearBatchArtifacts(runId: string, batchId: string): void {
+    this.runInTransaction(() => {
+      this.clearBatchArtifactsInTx(runId, batchId);
+    });
+  }
+
+  saveEpisodesStage(
+    runId: string,
+    batchId: string,
+    episodes: readonly Omit<MemoryEpisodeRecord, 'createdAt'>[],
+    discarded: readonly Omit<MemoryDiscardedRecord, 'createdAt'>[],
+  ): { readonly episodes: MemoryEpisodeRecord[]; readonly discarded: MemoryDiscardedRecord[] } {
+    const now = new Date().toISOString();
+    const savedEpisodes: MemoryEpisodeRecord[] = [];
+    const savedDiscarded: MemoryDiscardedRecord[] = [];
+
+    this.runInTransaction(() => {
+      this.db.prepare('DELETE FROM memory_episodes WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+      this.db.prepare('DELETE FROM memory_discarded WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+
+      const insEp = this.db.prepare(`
+        INSERT INTO memory_episodes (
+          id, run_id, batch_id, title, summary, participants_json,
+          start_ts, end_ts, importance, evidence_ids_json, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const ep of episodes) {
+        insEp.run(
+          ep.id,
+          runId,
+          batchId,
+          ep.title,
+          ep.summary,
+          JSON.stringify(ep.participants),
+          ep.startTs,
+          ep.endTs,
+          ep.importance,
+          JSON.stringify(ep.evidenceIds),
+          ep.reason,
+          now,
+        );
+        savedEpisodes.push({ ...ep, createdAt: now });
+      }
+
+      const insDis = this.db.prepare(`
+        INSERT INTO memory_discarded (
+          id, run_id, batch_id, msg_id, category, evidence_ids_json, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const d of discarded) {
+        insDis.run(
+          d.id,
+          runId,
+          batchId,
+          d.msgId,
+          d.category,
+          JSON.stringify(d.evidenceIds),
+          d.reason,
+          now,
+        );
+        savedDiscarded.push({ ...d, createdAt: now });
+      }
+    });
+
+    return { episodes: savedEpisodes, discarded: savedDiscarded };
+  }
+
+  saveGraphStage(
+    runId: string,
+    entities: readonly MemoryEntityRecord[],
+    relations: readonly MemoryRelationRecord[],
+  ): void {
+    this.runInTransaction(() => {
+      this.db.prepare('DELETE FROM memory_entities WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_relations WHERE run_id = ?').run(runId);
+
+      const insEnt = this.db.prepare(`
+        INSERT INTO memory_entities (
+          run_id, entity_id, canonical_name, entity_type, aliases_json, description,
+          first_batch_id, last_batch_id, mention_count, evidence_ids_json, reason, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const e of entities) {
+        insEnt.run(
+          runId,
+          e.entityId,
+          e.canonicalName,
+          e.entityType,
+          JSON.stringify(e.aliases),
+          e.description,
+          e.firstBatchId,
+          e.lastBatchId,
+          e.mentionCount,
+          JSON.stringify(e.evidenceIds),
+          e.reason,
+          e.updatedAt,
+        );
+      }
+
+      const insRel = this.db.prepare(`
+        INSERT INTO memory_relations (
+          run_id, relation_id, source_entity_id, predicate, target_entity_id,
+          confidence, weight, first_batch_id, last_batch_id, evidence_ids_json, reason, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const r of relations) {
+        insRel.run(
+          runId,
+          r.relationId,
+          r.sourceEntityId,
+          r.predicate,
+          r.targetEntityId,
+          r.confidence,
+          r.weight,
+          r.firstBatchId,
+          r.lastBatchId,
+          JSON.stringify(r.evidenceIds),
+          r.reason,
+          r.updatedAt,
+        );
+      }
+    });
+  }
+
+  saveSocialStage(
+    runId: string,
+    batchId: string,
+    profileDiffs: readonly MemoryProfileDiffRecord[],
+    profileSnapshots: readonly MemoryProfileSnapshotRecord[],
+    slangDiffs: readonly MemorySlangDiffRecord[],
+    slangEntries: readonly MemorySlangEntryRecord[],
+  ): void {
+    this.runInTransaction(() => {
+      this.db.prepare('DELETE FROM memory_profile_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+      this.db.prepare('DELETE FROM memory_slang_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+      this.db.prepare('DELETE FROM memory_profile_snapshots WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_slang_entries WHERE run_id = ?').run(runId);
+
+      const insPDiff = this.db.prepare(`
+        INSERT INTO memory_profile_diffs (
+          id, run_id, batch_id, person_id, person_name, field, op,
+          old_value, new_value, evidence_ids_json, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const d of profileDiffs) {
+        insPDiff.run(
+          d.id,
+          runId,
+          batchId,
+          d.personId,
+          d.personName,
+          d.field,
+          d.op,
+          d.oldValue,
+          d.newValue,
+          JSON.stringify(d.evidenceIds),
+          d.reason,
+          d.createdAt,
+        );
+      }
+
+      const insPSnap = this.db.prepare(`
+        INSERT INTO memory_profile_snapshots (
+          run_id, person_id, person_name, field, value, last_batch_id, evidence_ids_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const s of profileSnapshots) {
+        insPSnap.run(
+          runId,
+          s.personId,
+          s.personName,
+          s.field,
+          s.value,
+          s.lastBatchId,
+          JSON.stringify(s.evidenceIds),
+          s.updatedAt,
+        );
+      }
+
+      const insSDiff = this.db.prepare(`
+        INSERT INTO memory_slang_diffs (
+          id, run_id, batch_id, term, op, old_meaning, new_meaning,
+          examples_json, evidence_ids_json, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const d of slangDiffs) {
+        insSDiff.run(
+          d.id,
+          runId,
+          batchId,
+          d.term,
+          d.op,
+          d.oldMeaning,
+          d.newMeaning,
+          JSON.stringify(d.examples),
+          JSON.stringify(d.evidenceIds),
+          d.reason,
+          d.createdAt,
+        );
+      }
+
+      const insSEntry = this.db.prepare(`
+        INSERT INTO memory_slang_entries (
+          run_id, term, meaning, examples_json, first_batch_id, last_batch_id, evidence_ids_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const e of slangEntries) {
+        insSEntry.run(
+          runId,
+          e.term,
+          e.meaning,
+          JSON.stringify(e.examples),
+          e.firstBatchId,
+          e.lastBatchId,
+          JSON.stringify(e.evidenceIds),
+          e.updatedAt,
+        );
+      }
+    });
+  }
+
+  saveTrace(input: TraceInput): MemoryTraceDetail {
+    const traceId = `tr-${randomUUID().slice(0, 10)}`;
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO memory_traces (
+        trace_id, run_id, batch_id, stage, provider_mode, model, prompt_version,
+        system_prompt, user_prompt, raw_response, parse_status, retry_count, retries_json,
+        duration_ms, prompt_tokens, completion_tokens, total_tokens, error_message, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      traceId,
+      input.runId,
+      input.batchId,
+      input.stage,
+      input.providerMode,
+      input.model,
+      input.promptVersion,
+      input.systemPrompt,
+      input.userPrompt,
+      input.rawResponse,
+      input.parseStatus,
+      input.retryCount,
+      JSON.stringify(input.retries),
+      input.durationMs,
+      input.promptTokens,
+      input.completionTokens,
+      input.totalTokens,
+      input.errorMessage ?? null,
+      now,
+    );
+
+    return {
+      traceId,
+      runId: input.runId,
+      batchId: input.batchId,
+      stage: input.stage,
+      providerMode: input.providerMode,
+      model: input.model,
+      promptVersion: input.promptVersion,
+      systemPrompt: input.systemPrompt,
+      userPrompt: input.userPrompt,
+      rawResponse: input.rawResponse,
+      parseStatus: input.parseStatus,
+      retryCount: input.retryCount,
+      retries: input.retries,
+      durationMs: input.durationMs,
+      promptTokens: input.promptTokens,
+      completionTokens: input.completionTokens,
+      totalTokens: input.totalTokens,
+      errorMessage: input.errorMessage ?? null,
+      createdAt: now,
+    };
+  }
+
+  queryEpisodesAndDiscarded(runId: string, batchId?: string): {
+    readonly episodes: MemoryEpisodeRecord[];
+    readonly discarded: MemoryDiscardedRecord[];
+  } {
+    const epSql = `
+      SELECT * FROM memory_episodes
+      WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
+      ORDER BY batch_id ASC, importance DESC, start_ts ASC
+    `;
+    const disSql = `
+      SELECT * FROM memory_discarded
+      WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
+      ORDER BY batch_id ASC, msg_id ASC
+    `;
+    const epRows = (batchId ? this.db.prepare(epSql).all(runId, batchId) : this.db.prepare(epSql).all(runId)) as Record<string, unknown>[];
+    const disRows = (batchId ? this.db.prepare(disSql).all(runId, batchId) : this.db.prepare(disSql).all(runId)) as Record<string, unknown>[];
+
+    return {
+      episodes: epRows.map(r => this.mapEpisodeRow(r)),
+      discarded: disRows.map(r => ({
+        id: String(r.id),
+        runId: String(r.run_id),
+        batchId: String(r.batch_id),
+        msgId: String(r.msg_id),
+        category: String(r.category),
+        evidenceIds: parseJsonArray(r.evidence_ids_json),
+        reason: String(r.reason),
+        createdAt: String(r.created_at),
+      })),
+    };
+  }
+
+  private mapEpisodeRow(r: Record<string, unknown>): MemoryEpisodeRecord {
+    return {
+      id: String(r.id),
+      runId: String(r.run_id),
+      batchId: String(r.batch_id),
+      title: String(r.title),
+      summary: String(r.summary),
+      participants: parseJsonArray(r.participants_json),
+      startTs: Number(r.start_ts),
+      endTs: Number(r.end_ts),
+      importance: Number(r.importance),
+      evidenceIds: parseJsonArray(r.evidence_ids_json),
+      reason: String(r.reason),
+      createdAt: String(r.created_at),
+    };
+  }
+
+  getEpisodesByIds(runId: string, ids: readonly string[]): MemoryEpisodeRecord[] {
+    if (ids.length === 0) return [];
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = this.db.prepare(`
+      SELECT * FROM memory_episodes WHERE run_id = ? AND id IN (${placeholders})
+    `).all(runId, ...ids) as Record<string, unknown>[];
+    return rows.map(r => this.mapEpisodeRow(r));
+  }
+
+  queryGraph(
+    runId: string,
+    filters?: {
+      readonly q?: string;
+      readonly entityType?: MemoryEntityType;
+      readonly minConfidence?: number;
+      readonly upToBatchId?: string;
+    },
+  ): { readonly entities: MemoryEntityRecord[]; readonly relations: MemoryRelationRecord[] } {
+    const entityRows = this.db.prepare(`
+      SELECT * FROM memory_entities WHERE run_id = ? ORDER BY mention_count DESC, canonical_name ASC
+    `).all(runId) as Record<string, unknown>[];
+    const relationRows = this.db.prepare(`
+      SELECT * FROM memory_relations WHERE run_id = ? ORDER BY confidence DESC, weight DESC
+    `).all(runId) as Record<string, unknown>[];
+
+    let entities: MemoryEntityRecord[] = entityRows.map(r => ({
+      entityId: String(r.entity_id),
+      runId: String(r.run_id),
+      canonicalName: String(r.canonical_name),
+      entityType: String(r.entity_type) as MemoryEntityType,
+      aliases: parseJsonArray(r.aliases_json),
+      description: String(r.description),
+      firstBatchId: String(r.first_batch_id),
+      lastBatchId: String(r.last_batch_id),
+      mentionCount: Number(r.mention_count),
+      evidenceIds: parseJsonArray(r.evidence_ids_json),
+      reason: String(r.reason),
+      updatedAt: String(r.updated_at),
+    }));
+
+    if (filters?.upToBatchId) {
+      entities = entities.filter(e => e.firstBatchId <= filters.upToBatchId!);
+    }
+    if (filters?.entityType) {
+      entities = entities.filter(e => e.entityType === filters.entityType);
+    }
+    if (filters?.q?.trim()) {
+      const needle = filters.q.trim().toLowerCase();
+      entities = entities.filter(e =>
+        e.canonicalName.toLowerCase().includes(needle)
+        || e.description.toLowerCase().includes(needle)
+        || e.aliases.some(a => a.toLowerCase().includes(needle)),
+      );
+    }
+
+    const allowedIds = new Set(entities.map(e => e.entityId));
+    const minConfidence = filters?.minConfidence ?? 0;
+
+    let relations: MemoryRelationRecord[] = relationRows
+      .map(r => ({
+        relationId: String(r.relation_id),
+        runId: String(r.run_id),
+        sourceEntityId: String(r.source_entity_id),
+        predicate: String(r.predicate),
+        targetEntityId: String(r.target_entity_id),
+        confidence: Number(r.confidence),
+        weight: Number(r.weight),
+        firstBatchId: String(r.first_batch_id),
+        lastBatchId: String(r.last_batch_id),
+        evidenceIds: parseJsonArray(r.evidence_ids_json),
+        reason: String(r.reason),
+        updatedAt: String(r.updated_at),
+      }))
+      .filter(rel => allowedIds.has(rel.sourceEntityId) && allowedIds.has(rel.targetEntityId) && rel.confidence >= minConfidence);
+
+    if (filters?.upToBatchId) {
+      relations = relations.filter(rel => rel.firstBatchId <= filters.upToBatchId!);
+    }
+
+    return { entities, relations };
+  }
+
+  getEntitiesByIds(runId: string, ids: readonly string[]): MemoryEntityRecord[] {
+    if (ids.length === 0) return [];
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = this.db.prepare(`
+      SELECT * FROM memory_entities WHERE run_id = ? AND entity_id IN (${placeholders})
+    `).all(runId, ...ids) as Record<string, unknown>[];
+
+    return rows.map(r => ({
+      entityId: String(r.entity_id),
+      runId: String(r.run_id),
+      canonicalName: String(r.canonical_name),
+      entityType: String(r.entity_type) as MemoryEntityType,
+      aliases: parseJsonArray(r.aliases_json),
+      description: String(r.description),
+      firstBatchId: String(r.first_batch_id),
+      lastBatchId: String(r.last_batch_id),
+      mentionCount: Number(r.mention_count),
+      evidenceIds: parseJsonArray(r.evidence_ids_json),
+      reason: String(r.reason),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  querySocial(runId: string, batchId?: string): {
+    readonly profileDiffs: MemoryProfileDiffRecord[];
+    readonly profileSnapshots: MemoryProfileSnapshotRecord[];
+    readonly slangDiffs: MemorySlangDiffRecord[];
+    readonly slangEntries: MemorySlangEntryRecord[];
+  } {
+    const pdSql = `
+      SELECT * FROM memory_profile_diffs WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
+      ORDER BY batch_id ASC, created_at ASC
+    `;
+    const sdSql = `
+      SELECT * FROM memory_slang_diffs WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
+      ORDER BY batch_id ASC, created_at ASC
+    `;
+    const pdRows = (batchId ? this.db.prepare(pdSql).all(runId, batchId) : this.db.prepare(pdSql).all(runId)) as Record<string, unknown>[];
+    const sdRows = (batchId ? this.db.prepare(sdSql).all(runId, batchId) : this.db.prepare(sdSql).all(runId)) as Record<string, unknown>[];
+    const psRows = this.db.prepare('SELECT * FROM memory_profile_snapshots WHERE run_id = ? ORDER BY person_name ASC, field ASC').all(runId) as Record<string, unknown>[];
+    const seRows = this.db.prepare('SELECT * FROM memory_slang_entries WHERE run_id = ? ORDER BY last_batch_id DESC, term ASC').all(runId) as Record<string, unknown>[];
+
+    return {
+      profileDiffs: pdRows.map(r => ({
+        id: String(r.id),
+        runId: String(r.run_id),
+        batchId: String(r.batch_id),
+        personId: String(r.person_id),
+        personName: String(r.person_name),
+        field: String(r.field),
+        op: String(r.op) as MemoryProfileDiffRecord['op'],
+        oldValue: r.old_value === null ? null : String(r.old_value),
+        newValue: r.new_value === null ? null : String(r.new_value),
+        evidenceIds: parseJsonArray(r.evidence_ids_json),
+        reason: String(r.reason),
+        createdAt: String(r.created_at),
+      })),
+      profileSnapshots: psRows.map(r => ({
+        runId: String(r.run_id),
+        personId: String(r.person_id),
+        personName: String(r.person_name),
+        field: String(r.field),
+        value: String(r.value),
+        lastBatchId: String(r.last_batch_id),
+        evidenceIds: parseJsonArray(r.evidence_ids_json),
+        updatedAt: String(r.updated_at),
+      })),
+      slangDiffs: sdRows.map(r => ({
+        id: String(r.id),
+        runId: String(r.run_id),
+        batchId: String(r.batch_id),
+        term: String(r.term),
+        op: String(r.op) as MemorySlangDiffRecord['op'],
+        oldMeaning: r.old_meaning === null ? null : String(r.old_meaning),
+        newMeaning: r.new_meaning === null ? null : String(r.new_meaning),
+        examples: parseJsonArray(r.examples_json),
+        evidenceIds: parseJsonArray(r.evidence_ids_json),
+        reason: String(r.reason),
+        createdAt: String(r.created_at),
+      })),
+      slangEntries: seRows.map(r => ({
+        runId: String(r.run_id),
+        term: String(r.term),
+        meaning: String(r.meaning),
+        examples: parseJsonArray(r.examples_json),
+        firstBatchId: String(r.first_batch_id),
+        lastBatchId: String(r.last_batch_id),
+        evidenceIds: parseJsonArray(r.evidence_ids_json),
+        updatedAt: String(r.updated_at),
+      })),
+    };
+  }
+
+  listTraces(runId: string, batchId?: string): MemoryTraceSummary[] {
+    const sql = `
+      SELECT trace_id, run_id, batch_id, stage, provider_mode, model, prompt_version,
+             parse_status, retry_count, duration_ms, prompt_tokens, completion_tokens,
+             total_tokens, error_message, created_at
+      FROM memory_traces
+      WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
+      ORDER BY created_at DESC
+    `;
+    const rows = (batchId ? this.db.prepare(sql).all(runId, batchId) : this.db.prepare(sql).all(runId)) as Record<string, unknown>[];
+    return rows.map(r => ({
+      traceId: String(r.trace_id),
+      runId: String(r.run_id),
+      batchId: String(r.batch_id),
+      stage: String(r.stage) as MemoryStageName,
+      providerMode: String(r.provider_mode) as MemoryRunMode,
+      model: String(r.model),
+      promptVersion: String(r.prompt_version),
+      parseStatus: String(r.parse_status) as MemoryParseStatus,
+      retryCount: Number(r.retry_count),
+      durationMs: Number(r.duration_ms),
+      promptTokens: r.prompt_tokens === null ? null : Number(r.prompt_tokens),
+      completionTokens: r.completion_tokens === null ? null : Number(r.completion_tokens),
+      totalTokens: r.total_tokens === null ? null : Number(r.total_tokens),
+      errorMessage: r.error_message === null ? null : String(r.error_message),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  getTraceDetail(runId: string, traceId: string): MemoryTraceDetail | undefined {
+    const r = this.db.prepare(`
+      SELECT * FROM memory_traces WHERE run_id = ? AND trace_id = ?
+    `).get(runId, traceId) as Record<string, unknown> | undefined;
+    if (!r) return undefined;
+    return {
+      traceId: String(r.trace_id),
+      runId: String(r.run_id),
+      batchId: String(r.batch_id),
+      stage: String(r.stage) as MemoryStageName,
+      providerMode: String(r.provider_mode) as MemoryRunMode,
+      model: String(r.model),
+      promptVersion: String(r.prompt_version),
+      systemPrompt: String(r.system_prompt),
+      userPrompt: String(r.user_prompt),
+      rawResponse: String(r.raw_response),
+      parseStatus: String(r.parse_status) as MemoryParseStatus,
+      retryCount: Number(r.retry_count),
+      retries: parseRetries(r.retries_json),
+      durationMs: Number(r.duration_ms),
+      promptTokens: r.prompt_tokens === null ? null : Number(r.prompt_tokens),
+      completionTokens: r.completion_tokens === null ? null : Number(r.completion_tokens),
+      totalTokens: r.total_tokens === null ? null : Number(r.total_tokens),
+      errorMessage: r.error_message === null ? null : String(r.error_message),
+      createdAt: String(r.created_at),
+    };
+  }
+}

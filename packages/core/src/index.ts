@@ -1,0 +1,211 @@
+export {
+  AcpGroupModelTomlSchema,
+  AcpModelTomlSchema,
+  GatewayModelTomlSchema,
+  ConfigService,
+  DEFAULT_ROLE_POLICIES,
+  TomlConfigSchema,
+  buildSusuroConfig,
+  readAppConfig,
+  toPlainObject,
+  type AcpConfig,
+  type AcpModelProvider,
+  type AppConfig,
+  type AwarenessConfig,
+  type BridgeConfig,
+  type EffectiveGroupConfig,
+  type FirewallConfig,
+  type GatewayModelConfig,
+  type GroupOverrideConfig,
+  type InboundKind,
+  type InboundOversizeAction,
+  type PersonaWakeWord,
+  type PermissionsConfig,
+  type PromptInjectionAction,
+  type QQConfig,
+  type RateLimitConfig,
+  type RoleName,
+  type RolePolicy,
+  type SandboxConfig,
+  type SandboxExecutorType,
+  type SandboxLevel,
+  type SemanticAction,
+  type SusuroConfig,
+  type DlpAction,
+  withAcpModelSettings,
+} from './config.js';
+export { OneBotClient } from './onebot/client.js';
+export type {
+  OneBotQueryAction,
+  QQActionResult,
+  QQConnectionEvent,
+  QQObservedContact,
+  QQObservedFileUpload,
+} from './onebot/client.js';
+export { normalizeOneBotEvent, parseMessageContent, parseSender } from './onebot/protocol.js';
+export type {
+  ForwardNode,
+  ParsedMessageContent,
+  QQAction,
+  QQInbound,
+  QQInboundFile,
+  QQInboundForward,
+  QQInboundImage,
+  QQSegment,
+  QQSendSegment,
+  QQSenderInfo,
+  QQSenderRole,
+} from './onebot/protocol.js';
+export { faceIdToName, faceNameToId, listKnownFaces, replaceFaceIdsInText } from './onebot/qq-faces.js';
+export {
+  buildSanitizedCodexConfig,
+  collectRuntimeAllowedTools,
+  inspectCodexNativeSettings,
+  prepareIsolatedCodexHome,
+  updateAcpProviderApiKey,
+  updateCodexNativeSettings,
+  type ResolvedAcpModelSettings,
+} from './acp/codex-home.js';
+export { buildClientCapabilities, evaluatePermission } from './acp/policy.js';
+export { mergePermissionToolCall, StdioAcpClient } from './acp/client.js';
+export type {
+  AcpDriver,
+  AcpMcpServerDeclaration,
+  AcpPermissionEvaluator,
+  AcpPromptCallbacks,
+  AcpPromptImage,
+  AcpPromptResult,
+  AcpSessionCreateOptions,
+  AcpSessionHandle,
+  AcpToolCallInfo,
+  CachedToolCallMeta,
+  StdioAcpClientOptions,
+} from './acp/client.js';
+export { AuditLogger } from './infra/permission/audit.js';
+export { SlidingWindowRateLimiter } from './infra/permission/rate-limiter.js';
+export { PermissionEngine } from './infra/permission/engine.js';
+export type { ActorIdentity, AuditEvent, EffectivePermissions, TriggerCheckResult } from './infra/permission/types.js';
+export { GroupRosterCache } from './infra/awareness/roster.js';
+export {
+  ContactDirectory,
+  type DirectoryGroupRecord,
+  type DirectoryPageResult,
+  type DirectoryQueryOptions,
+  type DirectorySummaryRecord,
+  type DirectoryUserRecord,
+} from './infra/directory/directory.js';
+export { AwarenessEngine, type AwarenessEngineOptions } from './infra/awareness/engine.js';
+export type {
+  ActivityLevel,
+  ActivityMetrics,
+  AwarenessSnapshot,
+  GroupConversationDigest,
+  GroupRoster,
+  GroupSpeakerStat,
+  GroupThreadSummary,
+  GroupTimelineEntry,
+  GroupTopicTerm,
+  InterventionDecision,
+  MemberProfile,
+  ReplyThreadEntry,
+  TimelineEntryKind,
+  TimelineReplyPreview,
+  TriggerMode,
+  WakeWordMatch,
+} from './infra/awareness/types.js';
+export { WorkspaceManager, toSafeScopeKey } from './infra/sandbox/workspace.js';
+export {
+  CodexSandboxExecutor,
+  DockerSandboxExecutor,
+  NodePermissionExecutor,
+  NoopSandboxExecutor,
+  createSandboxExecutor,
+} from './infra/sandbox/executors.js';
+export { SandboxManager } from './infra/sandbox/manager.js';
+export type {
+  QuotaStatus,
+  SandboxExecRequest,
+  SandboxExecResult,
+  SandboxExecutor,
+  SandboxWorkspace,
+} from './infra/sandbox/types.js';
+export { FirewallEngine, OUTBOUND_STAGE_IDS, type FirewallMessageBlock } from './infra/firewall/engine.js';
+export {
+  BUILTIN_DLP_RULES,
+  BUILTIN_OUTBOUND_SEMANTIC_RULES,
+  BUILTIN_PROMPT_INJECTION_RULES,
+  BUILTIN_SEMANTIC_TEXT_RULES,
+} from './infra/firewall/rules.js';
+export type {
+  FirewallDecisionRecord,
+  FirewallMatch,
+  FirewallStageId,
+  FirewallStageStats,
+  FirewallStageStatus,
+  FirewallStageTrace,
+  InboundFirewallAction,
+  InboundFirewallVerdict,
+  InboundInspectOptions,
+  OutboundFirewallAction,
+  OutboundFirewallRequest,
+  OutboundFirewallVerdict,
+} from './infra/firewall/types.js';
+export { OpaqueIdMapper } from './bridge/opaque-ids.js';
+export {
+  ChatContextStore,
+  type AssetKind,
+  type ChatAssetDto,
+  type ChatMemberDto,
+  type ChatMessageDto,
+  type ReadAssetResult,
+  type ReadWorkspaceFileResult,
+  type WorkspaceFileEntry,
+} from './bridge/chat-context-store.js';
+export { ChatMcpServer, type ChatMcpOutboundCallbacks } from './bridge/chat-mcp-server.js';
+export { ContextBuffer } from './bridge/context-buffer.js';
+export {
+  ConversationLoop,
+  type LoopInfraHooks,
+  type LoopStatus,
+  type MemoryRecallContextRequest,
+  type MemoryRecallContextResult,
+  type MemoryRecallProvider,
+} from './bridge/conversation-loop.js';
+export { AcpBridge } from './bridge/bridge.js';
+export {
+  QQ_SINGLE_MESSAGE_MAX_CHARS,
+  countGroupPromptMentions,
+  countVisibleChars,
+  formatMarkdownKindsZh,
+  resolveGroupPromptMentions,
+  stripMarkdownFormatting,
+  type MarkdownStripResult,
+  type ResolvedGroupPromptMention,
+} from './bridge/reply-format.js';
+export { getGlobalAcpSkillCatalog } from './acp/global-skills.js';
+export {
+  inspectGatewayModelSettings,
+  resolveGatewayProviderEndpoint,
+  resolveGatewayRoleEndpoint,
+  updateGatewayProviderCredential,
+  type GatewayModelCredentialStatus,
+  type GatewayModelRole,
+  type ResolvedGatewayProviderEndpoint,
+  type ResolvedGatewayRoleEndpoint,
+} from './infra/gateway/models.js';
+export {
+  gatewayChatCompletion,
+  gatewayCreateEmbeddings,
+  normalizeOpenAiUrl,
+  probeGatewayProvider,
+  setGatewayEmbeddingUsageListener,
+  type GatewayChatCompletionOptions,
+  type GatewayChatCompletionResult,
+  type GatewayEmbeddingUsageEvent,
+  type GatewayEmbeddingUsageListener,
+  type GatewayEmbeddingsOptions,
+  type GatewayEmbeddingsResult,
+  type GatewayProviderProbeResult,
+  type GatewayTokenUsage,
+} from './infra/gateway/client.js';
+export * from './infra/memory/index.js';

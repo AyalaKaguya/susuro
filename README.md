@@ -1,33 +1,88 @@
-# Civilis
+# Susuro
 
-Civilis 为 DeepSeek Harness 提供两个插件。配置插件从环境读取 QQ 账号和允许访问的会话，连接器通过 OneBot v11 正向 WebSocket 接入 QQ。收到消息只发布事件，出站由调用方显式发起。
+Susuro 是一款面向 QQ 群聊与私聊的助理 Agent 基础设施（**pnpm Workspaces Monorepo**），采用 **OneBot v11 客户端 + ACP (Agent Client Protocol) Bridge** 架构，优先桥接本地配置好的 **Codex**（`@agentclientprotocol/codex-acp`），不包含任何 Slash Command。
 
-## 启动
+## Monorepo 结构
 
-需要 Node.js 24.9 或更高版本。首次部署时，将 `.env.example` 的字段填入本地 `.env`。其中 `QQ_BOT_ID` 是网关登录的账号，`ONEBOT_URL` 是网关监听地址。网关启用了认证时填写 `ONEBOT_ACCESS_TOKEN`。
-
-```sh
-npm ci
-npm run typecheck
-npm run build
-npm start
+```text
+susuro/
+├── pnpm-workspace.yaml
+├── tsconfig.base.json
+├── packages/
+│   ├── core/          # @susuro/core 核心运行时与基础设施库（含单元测试）
+│   └── contracts/     # @susuro/contracts 控制台共享 DTO 与 SSE 事件类型
+└── apps/
+    ├── bot/           # @susuro/bot 独立无头 Bot 运行入口
+    ├── api/           # @susuro/api NestJS 控制台后端（127.0.0.1:4000）
+    └── web/           # @susuro/web Next.js + shadcn/ui 控制台前端（127.0.0.1:3000）
 ```
 
-`npm start` 使用锁定版本的 DSH 和 `sdk-minimal` profile，通过 `cordis.patch.yml` 装配插件。默认状态目录是 `.run/dsh`。需要复用独立状态目录时，从进程环境设置 `DSH_HOME`。OneBot 连接状态输出到标准错误。当前部署可通过 `journalctl --user -u civilis-qq-bot.service` 查看连接日志。
+## 基础设施模块（`packages/core/src/`）
 
-- `QQ_GROUP_IDS` 是以逗号分隔的群白名单。留空时所有群都被过滤。
-- `QQ_PRIVATE_ENABLED` 默认为 `0`，设为 `1` 才启用私聊。可以通过 `QQ_READ_ONLY_GROUP_IDS` 将已允许的群设为只读。
-- 默认复用同一个连接收消息和发动作。网关分开提供 API 和事件连接时，额外设置 `ONEBOT_EVENT_URL`。
+1. **配置模块（`packages/core/src/infra/config/`）**
+   - 采用根目录 `susuro.toml`（`smol-toml` + `zod` v4 强校验）作为主配置文件，支持按群覆盖（`[groups."<groupId>"]`）与安全热更新（校验失败自动保留旧配置）。
+   - 敏感凭据（如 `ONEBOT_ACCESS_TOKEN`）始终留在 `.env` 中，环境变量优先级高于 TOML。
+2. **用户权限模块（`packages/core/src/infra/permission/`）**
+   - 结合静态配置与 OneBot 实时群角色提供 6 级 RBAC（`superadmin > group_owner > group_admin > trusted > member > blocked`）。
+   - 支持用户/群双层滑动窗口限流、按会话与触发者动态裁决 ACP `session/request_permission` 工具请求，以及脱敏 JSONL 审计日志（`.run/audit/`）。
+3. **群聊态势感知模块（`packages/core/src/infra/awareness/`）**
+   - 通过 OneBot 只读接口（`get_group_info` / `get_group_member_list`）与入站 `sender` 元数据维护群花名册与成员称呼。
+   - 跟踪多时间窗活跃度（1m / 5m / 15m）、刷屏告警、撤回/戳一戳事件与多层 `replyToMsgId` 回复链，为 Agent 注入精简 `[群聊态势]` 摘要。
+   - 支持受控主动介入：回复后短时追问窗口（默认 `45s`）与按群显式开启的话题介入（`ambient_enabled`），附带冷却、防刷屏与 `NO_REPLY` 静默协议。
+4. **沙箱模块（`packages/core/src/infra/sandbox/`）**
+   - 按会话隔离独立工作区 `.run/sandboxes/<scopeKey>/{workspace,tmp}` 并接管 ACP Session `cwd`，防止群聊接触宿主源码与 `.env`。
+   - 提供路径穿越/符号链接逃逸校验与工作区字节/文件数配额守卫，并内置可插拔执行器（默认 `none`，支持 `node-permission`、`codex-sandbox` 与 `docker`）。
+5. **群出入站防火墙模块（`packages/core/src/infra/firewall/`）**
+   - 上游消息依次经过准入、黑白名单、全文匹配、语义匹配、上下文、协议匹配和输入重写，再交给 Agent。全文和语义匹配可命中多条规则，并在阶段轨迹中显示规则和匹配目标。
+   - Agent 的输出先按 `outbound_rewrite_rules` 重写，再分别执行全文和语义匹配。全文阶段检查动作、`@全体成员`、链接和 DLP（包括运行期 `ONEBOT_ACCESS_TOKEN`），语义阶段检查主题与跨消息上下文。匹配覆盖富文本、转发内容和发送的文件名。输出处理检查时段、频率、重复消息和长度，并可通过 `outbound_trim_whitespace` 和 `outbound_drop_empty` 配置去除首尾空白和丢弃空文本。
+   - 重写规则按配置顺序应用，每条规则包含正则 `pattern` 和字面替换文本 `replacement`，可在全局或按群配置。
+6. **会话 Loop 与自动异步续接（`packages/core/src/bridge/` & `packages/core/src/acp/`）**
+   - 每个群聊/私聊各自独立运行 `ConversationLoop`，群间完全不阻塞。
+   - 工具调用超过 `async_threshold_ms`（默认 `3000ms`）时自动转为后台异步执行并释放前台 Loop，后台完成后自动回灌结果让 Agent 续接回复。
+   - 隔离 `.run/codex-home/` 从 `~/.codex/config.toml` 仅继承模型与 provider，剥离桌面端插件、hooks 与未授权 MCP。
 
-## 插件接口
+## 安装、构建与测试
 
-配置插件提供 `ctx.qqConfig`。连接器提供 `ctx.qq`，依赖它的 Cordis 插件声明 `inject = ['qq']`。
+需要 Node.js 24.9+ 与 `pnpm`（10.x）：
 
-| 接口 | 行为 |
-| --- | --- |
-| `qq/connection` | 报告网关连接、关闭和连接错误 |
-| `qq/inbound/normalized` | 发布当前会话的消息、群撤回和戳一戳，附带规范化字段和 OneBot 消息段 |
-| `ctx.qq.send(groupId, action, signal?)` | 显式发起动作，支持文本、引用、图片、表情、戳一戳、撤回、文件和合并转发 |
-| `qq/outbound/result` | 发布网关回执。超时、发送后取消或断开等无法确认结果的情况记为 `unknown` |
+```sh
+pnpm install
+pnpm build
+pnpm typecheck
+pnpm test
+```
 
-调用 `send` 时，群聊传群号字符串，私聊传 `private:<QQ号>`。动作目标必须属于该会话。引用、贴表情和合并转发可引用连接器近期见过的同会话消息。撤回限机器人自己最近发出的消息。会话或目标校验失败会拒绝调用。结果未知的动作不会自动重发。
+## 运行
+
+首次配置时，将 `.env.example` 和 `susuro.example.toml` 分别复制为 `.env` 和 `susuro.toml`，再填写 OneBot 凭据、QQ 群白名单及其他部署设置。Git 会忽略这两个本地配置文件和 `.run/` 运行数据目录。
+
+### 1. 独立 Bot（`@susuro/bot`）
+
+```sh
+pnpm start:bot
+```
+
+若通过 SSH 隧道连接远程主机上的 OneBot 网关，可先保持端口转发：
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -L 127.0.0.1:3001:127.0.0.1:3001 user@gateway.example.com
+```
+
+### 2. 控制台程序（`@susuro/api` + `@susuro/web`）
+
+- **全局 Skills** 在「功用」里启用随项目安装的 Skill。Susuro 将选中的规则加载到隔离 Codex ACP，群聊和私聊共享这组设置。启用列表保存在 `[acp].global_skills`，现有任务结束后自动重载。
+- **群聊唤醒** 在「功用」设置唤醒词和关联人设，可在「群聊 → 群策略」为单个群覆盖。默认匹配「苏苏洛」和 `susuro`。按名字唤醒后，ACP 先判断是否需要回复，关联人设仅作用于该次唤醒。
+- **消息与拦截趋势** 从本地 `.run/traffic/messages.sqlite` 读取统计，记录保留 30 天，图表显示最近 15 分钟、1 小时或 24 小时。启动时会从已有群聊快照和防火墙审计一次性补录可恢复记录。趋势库只保存时间、类型和消息去重标识。群聊正文仍由 `.run/awareness/` 的有界快照保存。
+- **功用** 管理 ACP。模型保存到 Codex 源配置，优先读取源目录中的 `codex.toml`，否则使用 `config.toml`。已有 `[acp]` 模型字段可作为旧配置回退。内置 ACP 支持从页面为当前 Provider 写入 API Key，按 Provider 和地址独立保管。移除托管密钥后会回退到已有的原生认证或环境变量。ChatGPT OAuth 通过隔离 Codex Home 登录。保存后 ACP 会等待当前请求结束再重载。
+- **模型** 管理网关聊天增强的 Decision、BERT 和 LLM 及其 Provider。设置保存到 `[gateway_models]`，由后续聊天增强调用读取。网关 API Key 可以来自 `SUSURO_GATEWAY_*` 环境变量或模型页的单独写入接口。后者按 Provider ID 和 Base URL 绑定，在 Windows 使用当前用户 DPAPI，其他平台使用 `0600` 的独立凭据文件。
+
+- **后端（`apps/api`，NestJS，默认 `127.0.0.1:4000`）**：托管 Susuro 运行时，提供总览、SSE 实时事件流、群态势与花名册自动同步、出入站防火墙仿真、RBAC 权限检测、沙箱配额/清理、审计日志查询及结构化 `susuro.toml` 热重载接口；支持可选 `CONSOLE_ADMIN_TOKEN` 鉴权。
+- **前端（`apps/web`，Next.js App Router + `shadcn/ui` `dashboard-01`，默认 `127.0.0.1:3000`）**：可视化管理面板，通过 `/api/*` 代理至 NestJS 后端。
+
+```sh
+# 1. 启动 NestJS 后端（127.0.0.1:4000）
+pnpm start:api
+
+# 2. 另开终端启动 Next.js 控制台（127.0.0.1:3000，开发可用 pnpm dev:web）
+pnpm start:web
+```

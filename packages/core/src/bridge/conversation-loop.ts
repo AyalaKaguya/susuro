@@ -1,0 +1,849 @@
+import { mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import type { AcpDriver, AcpPromptImage, AcpPromptResult, AcpSessionCreateOptions, AcpToolCallInfo } from '../acp/client.js';
+import type { AcpConfig, BridgeConfig, EffectiveGroupConfig } from '../config.js';
+import type { AwarenessEngine } from '../infra/awareness/engine.js';
+import type { WakeWordMatch } from '../infra/awareness/types.js';
+import type { PermissionEngine } from '../infra/permission/engine.js';
+import type { ActorIdentity } from '../infra/permission/types.js';
+import type { SandboxManager } from '../infra/sandbox/manager.js';
+import type { QQInbound } from '../onebot/protocol.js';
+import type { ChatContextStore } from './chat-context-store.js';
+import type { ChatMcpServer } from './chat-mcp-server.js';
+import { ContextBuffer } from './context-buffer.js';
+import type { OpaqueIdMapper } from './opaque-ids.js';
+import { resolveGroupPromptMentions } from './reply-format.js';
+
+export type ReplySender = (
+  scopeId: string,
+  text: string,
+  replyToMessageId?: string,
+) => Promise<string | undefined>;
+
+export interface MemoryRecallContextRequest {
+  readonly scopeId: string;
+  readonly query: string;
+  readonly senderName?: string;
+  readonly recentSpeakers?: readonly string[];
+  readonly maxChars?: number;
+}
+
+export interface MemoryRecallContextResult {
+  readonly formattedSection: string;
+  readonly hitCount: number;
+  readonly degraded?: boolean;
+  readonly mode?: 'semantic' | 'lexical-fallback' | 'empty';
+}
+
+export type MemoryRecallProvider = (
+  req: MemoryRecallContextRequest,
+) => Promise<MemoryRecallContextResult | null | undefined>;
+
+export interface LoopInfraHooks {
+  readonly awareness?: AwarenessEngine;
+  readonly permission?: PermissionEngine;
+  readonly sandbox?: SandboxManager;
+  readonly mapper?: OpaqueIdMapper;
+  readonly chatMcp?: ChatMcpServer;
+  readonly contextStore?: ChatContextStore;
+  readonly recallMemory?: MemoryRecallProvider;
+  readonly memoryRecallTimeoutMs?: number;
+  readonly getEffectiveConfig?: (scopeId: string) => EffectiveGroupConfig;
+  readonly getSessionModelOverrides?: (scopeId: string) => Partial<Pick<AcpConfig, 'model' | 'reasoningEffort'>> | undefined;
+  readonly setPendingReaction?: (scopeId: string, messageId: string, active: boolean) => Promise<void>;
+}
+
+export interface InboundTurnMeta {
+  readonly allowSilentSkip?: boolean;
+  readonly nameMention?: boolean;
+  readonly wakeWord?: WakeWordMatch;
+  readonly actor?: ActorIdentity;
+  readonly riskNote?: string;
+  readonly groupPrompt?: string;
+  readonly assetRefs?: readonly string[];
+}
+
+export interface LoopStatus {
+  readonly hasPrimarySession: boolean;
+  readonly busy: boolean;
+  readonly turnCount: number;
+  readonly lastUsedAt: number | null;
+  readonly activeTaskCount: number;
+  readonly queueLength: number;
+  readonly contextMessageCount: number;
+}
+
+interface PrimarySessionState {
+  sessionId: string;
+  readonly modelOptions: SessionModelOptions;
+  turnCount: number;
+  lastUsedAt: number;
+  busy: boolean;
+  systemInjected: boolean;
+  lastMemorySection?: string;
+}
+
+type SessionModelOptions = Pick<AcpSessionCreateOptions, 'model' | 'reasoningEffort'>;
+
+interface ActiveTask {
+  readonly taskId: string;
+  readonly triggerInbound: QQInbound;
+  readonly startedAt: number;
+}
+
+type QueueItem =
+  | { kind: 'inbound'; inbound: QQInbound; meta: InboundTurnMeta }
+  | {
+      kind: 'async_completed';
+      taskId: string;
+      triggerInbound: QQInbound;
+      actor?: ActorIdentity;
+      ranOnPrimary: boolean;
+      detachTurnSeq: number;
+      sentViaMcp: number;
+      allowSilentSkip: boolean;
+      nameMention?: boolean;
+      wakeWord?: WakeWordMatch;
+      reactedMessageId?: string;
+      toolCalls: readonly AcpToolCallInfo[];
+      result?: AcpPromptResult;
+      errorMessage?: string;
+    };
+
+function isSilentReply(text: string): boolean {
+  return text.trim().toUpperCase() === 'NO_REPLY';
+}
+
+function isOutboundDeliveryTool(title: string): boolean {
+  return /\b(?:send_message|send_forward_bundle|send_file)\b/iu.test(title);
+}
+
+/**
+ * Independent execution loop for one QQ conversation (group or private chat).
+ * Processes foreground turns sequentially, detaches slow (>asyncThresholdMs)
+ * tool executions into background tasks, and routes completion back into the
+ * agent for seamless continuation without blocking other conversations or new messages.
+ */
+export class ConversationLoop {
+  readonly context: ContextBuffer;
+  private readonly queue: QueueItem[] = [];
+  private readonly activeTasks = new Map<string, ActiveTask>();
+  private readonly backgroundPromises = new Set<Promise<void>>();
+  private readonly sessionMcpTokens = new Map<string, string>();
+  private primarySession: PrimarySessionState | undefined;
+  private pumping = false;
+  private stopped = false;
+  private taskSeq = 0;
+  private foregroundTurnSeq = 0;
+  private idleDrainResolvers: Array<() => void> = [];
+
+  constructor(
+    readonly scopeId: string,
+    botId: number,
+    private readonly acp: AcpDriver,
+    private readonly config: BridgeConfig,
+    private readonly sendReply: ReplySender,
+    private readonly infra: LoopInfraHooks = {},
+  ) {
+    this.context = new ContextBuffer(scopeId, botId, config, infra.mapper);
+  }
+
+  recordPassiveMessage(inbound: QQInbound, displayName?: string): void {
+    this.context.appendUser(inbound, displayName);
+  }
+
+  getStatus(): LoopStatus {
+    const primary = this.primarySession;
+    const present = primary && this.acp.hasSession?.(primary.sessionId) !== false ? primary : undefined;
+    return {
+      hasPrimarySession: Boolean(present),
+      busy: Boolean(present?.busy),
+      turnCount: present?.turnCount ?? 0,
+      lastUsedAt: present?.lastUsedAt ?? null,
+      activeTaskCount: this.activeTasks.size,
+      queueLength: this.queue.length,
+      contextMessageCount: this.context.currentSeq,
+    };
+  }
+
+  enqueueInbound(inbound: QQInbound, meta: InboundTurnMeta = {}): void {
+    if (this.stopped) return;
+    const displayName = meta.actor?.displayName ?? this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId);
+    this.context.appendUser(inbound, displayName);
+    this.queue.push({ kind: 'inbound', inbound, meta });
+    this.kickPump();
+  }
+
+  /**
+   * Wait until queue is empty, pump is idle, and all detached background tasks settle.
+   */
+  async drain(): Promise<void> {
+    while (this.pumping || this.queue.length > 0 || this.backgroundPromises.size > 0) {
+      if (this.pumping || this.queue.length > 0) {
+        await new Promise<void>(resolve => this.idleDrainResolvers.push(resolve));
+      }
+      if (this.backgroundPromises.size > 0) {
+        await Promise.all([...this.backgroundPromises]);
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.queue.length = 0;
+    const primary = this.primarySession;
+    this.primarySession = undefined;
+    if (primary) {
+      await this.acp.cancelSession(primary.sessionId);
+      await this.closeAcpSession(primary.sessionId);
+    }
+    for (const token of this.sessionMcpTokens.values()) {
+      this.infra.chatMcp?.unregisterSession(token);
+    }
+    this.sessionMcpTokens.clear();
+  }
+
+  private kickPump(): void {
+    if (this.pumping || this.stopped) return;
+    this.pumping = true;
+    void this.pumpLoop();
+  }
+
+  private async pumpLoop(): Promise<void> {
+    try {
+      while (!this.stopped && this.queue.length > 0) {
+        const item = this.queue.shift()!;
+        try {
+          if (item.kind === 'inbound') {
+            await this.handleInboundTurn(item.inbound, item.meta);
+          } else {
+            await this.handleAsyncCompleted(item);
+          }
+        } catch (error) {
+          process.stderr.write(
+            `[susuro:bridge] loop error in ${this.scopeId}: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+        }
+      }
+    } finally {
+      this.pumping = false;
+      if (!this.stopped && this.queue.length > 0) {
+        this.kickPump();
+      } else {
+        const resolvers = this.idleDrainResolvers.splice(0);
+        for (const resolve of resolvers) resolve();
+      }
+    }
+  }
+
+  private async closeAcpSession(sessionId: string): Promise<void> {
+    const token = this.sessionMcpTokens.get(sessionId);
+    this.sessionMcpTokens.delete(sessionId);
+    this.infra.chatMcp?.unregisterSession(token);
+    await this.acp.closeSession(sessionId);
+  }
+
+  private sessionModelOptions(): SessionModelOptions {
+    const overrides = this.infra.getSessionModelOverrides?.(this.scopeId);
+    return {
+      ...(overrides?.model ? { model: overrides.model } : {}),
+      ...(overrides?.reasoningEffort && overrides.reasoningEffort !== 'inherit'
+        ? { reasoningEffort: overrides.reasoningEffort } : {}),
+    };
+  }
+
+  private async createScopedSession(actor?: ActorIdentity, modelOptions = this.sessionModelOptions()): Promise<{ sessionId: string }> {
+    const sandboxLevel = actor && this.infra.permission
+      ? this.infra.permission.resolvePermissions(actor).sandboxLevel
+      : 'none';
+    const wsHandle = this.infra.sandbox
+      ? await this.infra.sandbox.prepareSessionWorkspace(this.scopeId, sandboxLevel)
+      : undefined;
+    if (wsHandle) {
+      await mkdir(path.join(wsHandle.workspace.workspaceDir, 'inbox'), { recursive: true }).catch(() => {});
+      await mkdir(path.join(wsHandle.workspace.workspaceDir, 'outbox'), { recursive: true }).catch(() => {});
+    }
+
+    let mcpToken: string | undefined;
+    let mcpServers;
+    if (this.infra.chatMcp) {
+      await this.infra.chatMcp.start();
+      mcpToken = this.infra.chatMcp.registerSession(this.scopeId);
+      mcpServers = [this.infra.chatMcp.getMcpDeclaration(mcpToken)];
+    }
+
+    try {
+      const handle = await this.acp.createSession({
+        scopeId: this.scopeId,
+        cwd: wsHandle?.cwd,
+        ...modelOptions,
+        ...(mcpServers ? { mcpServers } : {}),
+      });
+      if (mcpToken) {
+        this.sessionMcpTokens.set(handle.sessionId, mcpToken);
+      }
+      return handle;
+    } catch (error) {
+      this.infra.chatMcp?.unregisterSession(mcpToken);
+      throw error;
+    }
+  }
+
+  private async ensurePrimarySession(actor?: ActorIdentity): Promise<PrimarySessionState> {
+    await this.acp.waitForReload?.();
+    const now = Date.now();
+    const modelOptions = this.sessionModelOptions();
+    if (
+      this.primarySession &&
+      !this.primarySession.busy &&
+      (this.acp.hasSession?.(this.primarySession.sessionId) === false ||
+        this.primarySession.modelOptions.model !== modelOptions.model ||
+        this.primarySession.modelOptions.reasoningEffort !== modelOptions.reasoningEffort ||
+        now - this.primarySession.lastUsedAt > this.config.sessionIdleMs ||
+        this.primarySession.turnCount >= this.config.sessionMaxTurns)
+    ) {
+      const expired = this.primarySession;
+      this.primarySession = undefined;
+      this.context.resetPrimaryCursor();
+      await this.closeAcpSession(expired.sessionId);
+    }
+
+    if (!this.primarySession) {
+      const handle = await this.createScopedSession(actor, modelOptions);
+      this.context.resetPrimaryCursor();
+      this.primarySession = {
+        sessionId: handle.sessionId,
+        modelOptions,
+        turnCount: 0,
+        lastUsedAt: now,
+        busy: false,
+        systemInjected: false,
+      };
+    }
+    return this.primarySession;
+  }
+
+  private async acquireSessionForTurn(actor?: ActorIdentity, isolated = false): Promise<{
+    sessionId: string;
+    isPrimary: boolean;
+    isNewSession: boolean;
+  }> {
+    if (isolated || this.primarySession?.busy) {
+      const ephemeral = await this.createScopedSession(actor);
+      return { sessionId: ephemeral.sessionId, isPrimary: false, isNewSession: true };
+    }
+    const primary = await this.ensurePrimarySession(actor);
+    const isNewSession = !primary.systemInjected;
+    return { sessionId: primary.sessionId, isPrimary: true, isNewSession };
+  }
+
+  private async resolveMemorySection(
+    inbound: QQInbound,
+    speakerLabel: string | undefined,
+    effectiveGroup: EffectiveGroupConfig | undefined,
+  ): Promise<string | undefined> {
+    if (!this.infra.recallMemory) return undefined;
+    if (effectiveGroup && !effectiveGroup.firewall.memoryRecallEnabled) return undefined;
+
+    const { query, recentSpeakers } = this.context.buildMemoryRecallQuery(inbound, { speakerLabel });
+    if (!query) return undefined;
+
+    const timeoutMs = this.infra.memoryRecallTimeoutMs ?? 2000;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeoutPromise = new Promise<null>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`memory recall timeout (${timeoutMs}ms)`));
+        }, timeoutMs);
+        timer.unref();
+      });
+
+      const res = await Promise.race([
+        this.infra.recallMemory({
+          scopeId: this.scopeId,
+          query,
+          senderName: speakerLabel,
+          recentSpeakers,
+          maxChars: 1800,
+        }),
+        timeoutPromise,
+      ]);
+      return res?.formattedSection?.trim() || undefined;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[susuro:memory] recall degraded in ${this.scopeId}: ${msg}\n`);
+      return undefined;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private resolvePromptDisplayName(userId: number): string | undefined {
+    const member = this.infra.awareness?.roster.getMember(this.scopeId, userId);
+    const name = member?.card?.trim() || member?.nickname?.trim();
+    return name || undefined;
+  }
+
+  private findMemberUserIdByName(rawName: string): number | undefined {
+    const target = rawName.trim().toLowerCase();
+    if (!target) return undefined;
+    const roster = this.infra.awareness?.roster.getRoster(this.scopeId);
+    if (!roster) return undefined;
+
+    let matchedUid: number | undefined;
+    for (const member of roster.members.values()) {
+      const card = member.card?.trim().toLowerCase();
+      const nick = member.nickname?.trim().toLowerCase();
+      if (card === target || nick === target) {
+        if (matchedUid !== undefined && matchedUid !== member.userId) {
+          return undefined;
+        }
+        matchedUid = member.userId;
+      }
+    }
+    return matchedUid;
+  }
+
+  private async handleInboundTurn(inbound: QQInbound, meta: InboundTurnMeta): Promise<void> {
+    if (this.infra.awareness) {
+      await this.infra.awareness.refreshRosterIfNeeded(this.scopeId);
+    }
+
+    const actor: ActorIdentity = meta.actor ?? {
+      scopeId: this.scopeId,
+      userId: inbound.userId,
+      qqRole: inbound.sender?.role,
+      displayName: this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId),
+    };
+
+    const attachedImages = this.infra.contextStore
+      ? await this.infra.contextStore.collectPromptImages(this.scopeId, {
+          inboundAssetRefs: meta.assetRefs,
+          replyToMsgId: inbound.replyToMsgId,
+          maxImages: 4,
+        })
+      : [];
+    const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(actor, Boolean(meta.wakeWord?.persona));
+    const awarenessSnapshot = this.infra.awareness?.buildSnapshot(this.scopeId, inbound);
+    const effectiveGroup = this.infra.getEffectiveConfig?.(this.scopeId);
+    const roleName = this.infra.permission?.resolveRole(actor);
+    const recalledMemory = await this.resolveMemorySection(inbound, actor.displayName, effectiveGroup);
+    const memorySection = isPrimary && !isNewSession && recalledMemory && this.primarySession?.lastMemorySection === recalledMemory
+      ? undefined
+      : recalledMemory;
+
+    const rawGroupPrompt = meta.groupPrompt?.trim()
+      || (effectiveGroup?.firewall.groupPromptEnabled ? effectiveGroup.firewall.groupPrompt.trim() : '');
+    const resolvedGroupPrompt = rawGroupPrompt
+      ? resolveGroupPromptMentions(rawGroupPrompt, {
+          mapper: this.infra.mapper,
+          resolveDisplayName: uid => this.resolvePromptDisplayName(uid),
+          findUserIdByName: name => this.findMemberUserIdByName(name),
+        })
+      : undefined;
+
+    const { prompt, maxSeqIncluded } = this.context.formatInboundPrompt(inbound, {
+      includeSystem: isNewSession || !isPrimary,
+      fullSnapshot: isNewSession || !isPrimary,
+      activeTaskIds: [...this.activeTasks.keys()],
+      awarenessSection: awarenessSnapshot?.formattedSection,
+      memorySection,
+      persona: effectiveGroup?.persona,
+      groupPrompt: resolvedGroupPrompt?.text,
+      groupPromptHasMemberRefs: Boolean(resolvedGroupPrompt && resolvedGroupPrompt.resolvedMentions.length > 0),
+      speakerLabel: actor.displayName,
+      roleName,
+      allowSilentSkip: meta.allowSilentSkip,
+      nameMention: meta.nameMention,
+      wakeWord: meta.wakeWord,
+      riskNote: meta.riskNote,
+      assetRefs: meta.assetRefs,
+      attachedImageRefs: attachedImages.map(img => img.assetRef),
+    });
+
+    if (isPrimary && this.primarySession) {
+      this.primarySession.busy = true;
+      this.primarySession.systemInjected = true;
+      this.primarySession.turnCount += 1;
+      this.primarySession.lastUsedAt = Date.now();
+      if (recalledMemory) {
+        this.primarySession.lastMemorySection = recalledMemory;
+      }
+      this.context.markPrimaryDeliveredUpTo(maxSeqIncluded);
+    }
+    this.foregroundTurnSeq += 1;
+
+    await this.runPromptWithAutoAsync({
+      sessionId,
+      isPrimary,
+      promptText: prompt,
+      promptImages: attachedImages.map(img => ({ data: img.data, mimeType: img.mimeType })),
+      triggerInbound: inbound,
+      actor,
+      allowSilentSkip: Boolean(meta.allowSilentSkip),
+      nameMention: meta.nameMention,
+      wakeWord: meta.wakeWord,
+    });
+  }
+
+  private async runPromptWithAutoAsync(params: {
+    sessionId: string;
+    isPrimary: boolean;
+    promptText: string;
+    promptImages?: readonly AcpPromptImage[];
+    triggerInbound: QQInbound;
+    actor: ActorIdentity;
+    allowSilentSkip: boolean;
+    nameMention?: boolean;
+    wakeWord?: WakeWordMatch;
+  }): Promise<void> {
+    const { sessionId, isPrimary, promptText, promptImages, triggerInbound, actor, allowSilentSkip, nameMention, wakeWord } = params;
+    const toolCalls = new Map<string, AcpToolCallInfo>();
+    const abortController = new AbortController();
+    const maxTimer = setTimeout(() => {
+      abortController.abort(new Error(`ACP task exceeded ${this.config.asyncMaxMs}ms limit`));
+      void this.acp.cancelSession(sessionId);
+    }, this.config.asyncMaxMs);
+
+    let asyncTimer: NodeJS.Timeout | undefined;
+    let reactionTimer: NodeJS.Timeout | undefined;
+    let settled = false;
+    let detachedTaskId: string | undefined;
+    let detachTurnSeq = this.foregroundTurnSeq;
+    let reactedMessageId: string | undefined;
+    const canShowPendingReaction = Boolean(
+      (!allowSilentSkip || nameMention)
+      && this.config.asyncNoticeEnabled
+      && triggerInbound.messageId
+      && this.infra.setPendingReaction,
+    );
+
+    const hasActiveTool = (): boolean => {
+      for (const tc of toolCalls.values()) {
+        if (tc.status === 'pending' || tc.status === 'in_progress') return true;
+      }
+      return false;
+    };
+
+    const clearAsyncTimer = () => {
+      if (asyncTimer) {
+        clearTimeout(asyncTimer);
+        asyncTimer = undefined;
+      }
+    };
+
+    const clearReactionTimer = () => {
+      if (reactionTimer) {
+        clearTimeout(reactionTimer);
+        reactionTimer = undefined;
+      }
+    };
+
+    const triggerPendingReaction = () => {
+      if (settled || this.stopped || reactedMessageId || !canShowPendingReaction || !triggerInbound.messageId) {
+        return;
+      }
+      reactedMessageId = triggerInbound.messageId;
+      void this.infra.setPendingReaction!(this.scopeId, triggerInbound.messageId, true).catch(() => {});
+    };
+
+    const clearPendingReaction = async () => {
+      if (!reactedMessageId || !this.infra.setPendingReaction) return;
+      const msgId = reactedMessageId;
+      reactedMessageId = undefined;
+      await this.infra.setPendingReaction(this.scopeId, msgId, false).catch(() => {});
+    };
+
+    let releaseForeground!: () => void;
+    const foregroundPromise = new Promise<void>(resolve => {
+      releaseForeground = resolve;
+    });
+
+    const detachToAsync = () => {
+      clearAsyncTimer();
+      clearReactionTimer();
+      if (settled || detachedTaskId || this.stopped) return;
+      if (this.config.asyncMode === 'tool' && !hasActiveTool()) return;
+
+      const taskId = `T${++this.taskSeq}`;
+      detachedTaskId = taskId;
+      detachTurnSeq = this.foregroundTurnSeq;
+      this.activeTasks.set(taskId, {
+        taskId,
+        triggerInbound,
+        startedAt: Date.now(),
+      });
+
+      process.stderr.write(
+        `[susuro:bridge] detached slow task ${taskId} in ${this.scopeId} (>${this.config.asyncThresholdMs}ms)\n`,
+      );
+      triggerPendingReaction();
+      releaseForeground();
+    };
+
+    const turnStartedAt = Date.now();
+
+    const armAsyncTimer = () => {
+      if (settled || detachedTaskId || asyncTimer) return;
+      asyncTimer = setTimeout(() => {
+        asyncTimer = undefined;
+        detachToAsync();
+      }, this.config.asyncThresholdMs);
+    };
+
+    const armReactionTimer = (delayMs = this.config.asyncThresholdMs) => {
+      if (settled || this.stopped || reactedMessageId || reactionTimer || !canShowPendingReaction) {
+        return;
+      }
+      if (delayMs <= 0) {
+        triggerPendingReaction();
+        return;
+      }
+      reactionTimer = setTimeout(() => {
+        reactionTimer = undefined;
+        triggerPendingReaction();
+      }, delayMs);
+      reactionTimer.unref();
+    };
+
+    if (!allowSilentSkip) {
+      armReactionTimer();
+    }
+
+    if (this.config.asyncMode === 'turn') {
+      armAsyncTimer();
+    }
+
+    const mcpToken = this.sessionMcpTokens.get(sessionId);
+    this.infra.chatMcp?.beginTurn(mcpToken, { actor, triggerInbound });
+    this.acp.setSessionActor?.(sessionId, actor);
+    const promptPromise = this.acp.promptSession(
+      sessionId,
+      promptText,
+      {
+        onToolCall: toolCall => {
+          toolCalls.set(toolCall.toolCallId, toolCall);
+          if (nameMention && canShowPendingReaction && !isOutboundDeliveryTool(toolCall.title)) {
+            const remainingMs = Math.max(0, this.config.asyncThresholdMs - (Date.now() - turnStartedAt));
+            armReactionTimer(remainingMs);
+          }
+          if (this.config.asyncMode === 'tool' && !detachedTaskId) {
+            if (hasActiveTool()) {
+              armAsyncTimer();
+            } else {
+              clearAsyncTimer();
+            }
+          }
+        },
+      },
+      abortController.signal,
+      promptImages && promptImages.length > 0 ? promptImages : undefined,
+    );
+
+    const completionWatcher = promptPromise
+      .then(async result => {
+        settled = true;
+        clearAsyncTimer();
+        clearReactionTimer();
+        clearTimeout(maxTimer);
+        this.acp.setSessionActor?.(sessionId, undefined);
+        const sentViaMcp = this.infra.chatMcp?.getTurnSentCount(mcpToken) ?? 0;
+
+        if (isPrimary && this.primarySession?.sessionId === sessionId) {
+          this.primarySession.busy = false;
+          this.primarySession.lastUsedAt = Date.now();
+        } else {
+          await this.closeAcpSession(sessionId);
+        }
+
+        if (detachedTaskId) {
+          this.activeTasks.delete(detachedTaskId);
+          const handedOffReaction = reactedMessageId;
+          reactedMessageId = undefined;
+          this.queue.push({
+            kind: 'async_completed',
+            taskId: detachedTaskId,
+            triggerInbound,
+            actor,
+            ranOnPrimary: isPrimary,
+            detachTurnSeq,
+            sentViaMcp,
+            allowSilentSkip,
+            nameMention,
+            wakeWord,
+            reactedMessageId: handedOffReaction,
+            toolCalls: result.toolCalls.length > 0 ? result.toolCalls : [...toolCalls.values()],
+            result,
+          });
+          this.kickPump();
+          return;
+        }
+
+        if (!this.infra.chatMcp && sentViaMcp === 0 && result.outputText) {
+          if (allowSilentSkip && isSilentReply(result.outputText)) {
+            await clearPendingReaction();
+            releaseForeground();
+            return;
+          }
+          await this.deliverReply(result.outputText, triggerInbound.messageId, triggerInbound.userId, true);
+        }
+        await clearPendingReaction();
+        releaseForeground();
+      })
+      .catch(async error => {
+        settled = true;
+        clearAsyncTimer();
+        clearReactionTimer();
+        clearTimeout(maxTimer);
+        this.acp.setSessionActor?.(sessionId, undefined);
+        const sentViaMcp = this.infra.chatMcp?.getTurnSentCount(mcpToken) ?? 0;
+
+        if (isPrimary && this.primarySession?.sessionId === sessionId) {
+          this.primarySession.busy = false;
+          this.primarySession.lastUsedAt = Date.now();
+        } else {
+          await this.closeAcpSession(sessionId);
+        }
+
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        if (detachedTaskId) {
+          this.activeTasks.delete(detachedTaskId);
+          const handedOffReaction = reactedMessageId;
+          reactedMessageId = undefined;
+          this.queue.push({
+            kind: 'async_completed',
+            taskId: detachedTaskId,
+            triggerInbound,
+            actor,
+            ranOnPrimary: isPrimary,
+            detachTurnSeq,
+            sentViaMcp,
+            allowSilentSkip,
+            nameMention,
+            wakeWord,
+            reactedMessageId: handedOffReaction,
+            toolCalls: [...toolCalls.values()],
+            errorMessage,
+          });
+          this.kickPump();
+          return;
+        }
+
+        await clearPendingReaction();
+        process.stderr.write(`[susuro:bridge] ACP turn error in ${this.scopeId}: ${errorMessage}\n`);
+        releaseForeground();
+      });
+
+    this.backgroundPromises.add(completionWatcher);
+    void completionWatcher.finally(() => {
+      this.backgroundPromises.delete(completionWatcher);
+    });
+
+    await foregroundPromise;
+  }
+
+  private async handleAsyncCompleted(
+    item: Extract<QueueItem, { kind: 'async_completed' }>,
+  ): Promise<void> {
+    try {
+      if (this.infra.chatMcp && item.sentViaMcp > 0 && !item.errorMessage) {
+        return;
+      }
+
+      const interveningTurns = this.foregroundTurnSeq - item.detachTurnSeq;
+      const result = item.result;
+      if (item.allowSilentSkip && result && (
+        isSilentReply(result.outputText) || (item.nameMention && result.stopReason === 'end_turn' && !result.outputText.trim())
+      )) return;
+
+      if (
+        !this.infra.chatMcp &&
+        item.ranOnPrimary &&
+        interveningTurns === 0 &&
+        !item.errorMessage &&
+        result &&
+        result.stopReason === 'end_turn' &&
+        result.outputText.trim().length > 0
+      ) {
+        await this.deliverReply(result.outputText, item.triggerInbound.messageId, item.triggerInbound.userId, true);
+        return;
+      }
+
+      const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(item.actor, Boolean(item.wakeWord?.persona));
+      const primary = isPrimary && this.primarySession?.sessionId === sessionId ? this.primarySession : undefined;
+      const missedSinceDetach = this.context.sinceSeq(
+        this.context.currentSeq - interveningTurns,
+        item.triggerInbound.messageId,
+      );
+
+      const continuationPrompt = this.context.formatAsyncContinuation(
+        {
+          taskId: item.taskId,
+          triggerInbound: item.triggerInbound,
+          toolCalls: item.toolCalls,
+          outputText: result?.outputText ?? '',
+          stopReason: result?.stopReason,
+          errorMessage: item.errorMessage,
+          missedSinceDetach,
+          nameMention: item.nameMention,
+          wakeWord: item.wakeWord,
+        },
+        isNewSession,
+      );
+
+      if (primary) {
+        primary.busy = true;
+        primary.systemInjected = true;
+        primary.turnCount += 1;
+        primary.lastUsedAt = Date.now();
+        this.context.markPrimaryDeliveredUpTo(this.context.currentSeq);
+      }
+      const mcpToken = this.sessionMcpTokens.get(sessionId);
+      this.infra.chatMcp?.beginTurn(mcpToken, {
+        actor: item.actor,
+        triggerInbound: item.triggerInbound,
+      });
+      this.acp.setSessionActor?.(sessionId, item.actor);
+
+      try {
+        const continuationResult = await this.acp.promptSession(sessionId, continuationPrompt);
+        if (!this.infra.chatMcp) {
+          const reply = continuationResult.outputText.trim();
+          if (reply && !(item.allowSilentSkip && isSilentReply(reply))) {
+            await this.deliverReply(reply, item.triggerInbound.messageId, item.triggerInbound.userId, true);
+          }
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[susuro:bridge] ACP async continuation error (${this.scopeId}, ${item.taskId}): ${msg}\n`);
+      } finally {
+        this.acp.setSessionActor?.(sessionId, undefined);
+        if (primary) {
+          primary.busy = false;
+          primary.lastUsedAt = Date.now();
+        } else {
+          await this.closeAcpSession(sessionId);
+        }
+      }
+    } finally {
+      if (item.reactedMessageId && this.infra.setPendingReaction) {
+        await this.infra.setPendingReaction(this.scopeId, item.reactedMessageId, false).catch(() => {});
+      }
+    }
+  }
+
+  private async deliverReply(
+    text: string,
+    replyToMessageId: string | undefined,
+    targetUserId: number,
+    recordContext: boolean,
+  ): Promise<void> {
+    const clean = text.trim();
+    if (!clean) return;
+    const sentId = await this.sendReply(this.scopeId, clean, replyToMessageId);
+    if (recordContext) {
+      this.context.appendAssistant(clean, sentId);
+      this.infra.awareness?.recordBotReply(this.scopeId, sentId, targetUserId, clean);
+    }
+  }
+}

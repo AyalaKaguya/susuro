@@ -1,0 +1,37 @@
+{
+  "name": "@susuro/core",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Susuro core library (OneBot v11 + ACP Bridge + Infra)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./memory": {
+      "types": "./dist/infra/memory/index.d.ts",
+      "import": "./dist/infra/memory/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm run build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@agentclientprotocol/codex-acp": "^2.12.1",
+    "@agentclientprotocol/sdk": "^2.12.0",
+    "smol-toml": "^1.9.1",
+    "sqlite-vec": "^0.1.9",
+    "ws": "8.22.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "@types/ws": "8.18.1",
+    "typescript": "5.9.3"
+  }
+}
