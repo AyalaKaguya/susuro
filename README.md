@@ -86,3 +86,7 @@ pnpm start:api
 # 2. 另开终端启动 Next.js 控制台（127.0.0.1:3000，开发可用 pnpm dev:web）
 pnpm start:web
 ```
+
+## 许可证
+
+Susuro 采用 [MIT 许可证](LICENSE)。内置第三方组件的版权和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。

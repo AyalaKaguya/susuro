@@ -2,6 +2,7 @@
   "name": "susuro-monorepo",
   "version": "0.4.0",
   "private": true,
+  "license": "MIT",
   "description": "Susuro QQ group chat assistant monorepo (OneBot v11 + ACP Bridge + Console)",
   "type": "module",
   "engines": {
