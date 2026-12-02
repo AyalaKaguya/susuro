@@ -263,6 +263,8 @@ const FirewallTomlSchema = z.object({
   memory_ingest_enabled: z.boolean().optional(),
   memory_auto_consolidate: z.boolean().optional(),
   memory_recall_enabled: z.boolean().optional(),
+  scheduled_task_discovery_enabled: z.boolean().optional(),
+  scheduled_task_agent_enabled: z.boolean().optional(),
   group_prompt_enabled: z.boolean().optional(),
   group_prompt: z.string().max(4000).optional(),
   inbound_rewrite_rules: z.array(FirewallRewriteRuleSchema).optional(),
@@ -468,6 +470,8 @@ export interface FirewallConfig {
   readonly memoryIngestEnabled: boolean;
   readonly memoryAutoConsolidate: boolean;
   readonly memoryRecallEnabled: boolean;
+  readonly scheduledTaskDiscoveryEnabled: boolean;
+  readonly scheduledTaskAgentEnabled: boolean;
   readonly groupPromptEnabled: boolean;
   readonly groupPrompt: string;
   readonly inboundRewriteRules: readonly FirewallRewriteRule[];

@@ -232,7 +232,10 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       async stop() {},
     };
 
-    bridge = new AcpBridge(configEnsure(cfgSvc), onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    const textDelays: number[] = [];
+    bridge = new AcpBridge(configEnsure(cfgSvc), onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall,
+      async delayMs => { textDelays.push(delayMs); },
+    );
     bridge.start();
 
     const parsed = parseMessageContent('[CQ:at,qq=100000005] 帮我看下这个问题怎么处理', 100000005);
@@ -299,6 +302,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
 
       // Verify only the 2 valid outbound actions reached OneBot (not the rejected >100 char message)
       assert.equal(onebot.sent.length, 2);
+      assert.deepEqual(textDelays, [4375]);
       const sentMsg = onebot.sent[0]!.action;
       assert.equal(sentMsg.action, 'send_group_msg');
       if (sentMsg.action === 'send_group_msg') {
@@ -420,7 +424,7 @@ test('write_workspace_file supports strict base64 binary payloads and send_messa
       async stop() {},
     };
 
-    bridge = new AcpBridge(cfgSvc, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge = new AcpBridge(cfgSvc, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall, async () => {});
     bridge.start();
 
     const parsed = parseMessageContent('[CQ:at,qq=100000005] 画个动图', 100000005);

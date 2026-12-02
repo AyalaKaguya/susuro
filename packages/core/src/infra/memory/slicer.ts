@@ -5,6 +5,7 @@ export interface SliceOptions {
   readonly strategy: MemoryWindowStrategy;
   readonly windowSize: number;
   readonly silenceGapMs?: number;
+  readonly preserveInputOrder?: boolean;
 }
 
 export type AutoConsolidateTriggerReason = 'pending_batch' | 'window_full' | 'silence_gap' | 'waiting';
@@ -20,7 +21,7 @@ export function shouldAutoConsolidate(input: {
   readonly silenceGapMs: number;
   readonly now: number;
 }): { readonly shouldRun: boolean; readonly reason: AutoConsolidateTriggerReason } {
-  if (input.pending.pendingBatchCount > 0) {
+  if (input.pending.pendingBatchCount > 0 || input.pending.failedBatchCount > 0) {
     return { shouldRun: true, reason: 'pending_batch' };
   }
   const threshold = Math.max(3, Math.floor(input.windowSize || 20));
@@ -48,37 +49,30 @@ export function sliceMessagesIntoBatches(
   const maxWindow = Math.max(3, Math.min(200, Math.floor(options.windowSize || 20)));
   const silenceGapMs = Math.max(60_000, Math.floor(options.silenceGapMs ?? 20 * 60_000));
 
-  const sorted = messages
-    .map((msg, idx) => ({ msg, idx }))
-    .sort((a, b) => (a.msg.timestamp - b.msg.timestamp) || (a.idx - b.idx))
-    .map((item, idx) => {
-      const maybeSeq = (item.msg as { readonly seq?: unknown }).seq;
-      return {
-        ...item.msg,
-        seq: typeof maybeSeq === 'number' ? Number(maybeSeq) : idx + 1,
-      };
-    });
+  const ordered = [...messages];
+  if (!options.preserveInputOrder) {
+    ordered.sort((a, b) => a.timestamp - b.timestamp);
+  }
 
   const groups: Array<Array<MemoryRawMessage & { readonly seq: number }>> = [];
   let current: Array<MemoryRawMessage & { readonly seq: number }> = [];
+  let latestTimestamp = Number.NEGATIVE_INFINITY;
 
-  for (const item of sorted) {
-    if (current.length === 0) {
-      current.push(item);
-      continue;
-    }
-
-    const prev = current[current.length - 1]!;
+  for (const [index, message] of ordered.entries()) {
     const hitCountCap = current.length >= maxWindow;
     const hitSilenceGap =
-      options.strategy === 'silence_gap' && item.timestamp - prev.timestamp >= silenceGapMs;
+      current.length > 0 && options.strategy === 'silence_gap'
+      && message.timestamp - latestTimestamp >= silenceGapMs;
 
     if (hitCountCap || hitSilenceGap) {
       groups.push(current);
-      current = [item];
-    } else {
-      current.push(item);
+      current = [];
+      latestTimestamp = Number.NEGATIVE_INFINITY;
     }
+    const storedSeq = (message as { readonly seq?: unknown }).seq;
+    const seq = typeof storedSeq === 'number' ? storedSeq : index + 1;
+    current.push({ ...message, seq });
+    latestTimestamp = Math.max(latestTimestamp, message.timestamp);
   }
 
   if (current.length > 0) {
@@ -91,8 +85,8 @@ export function sliceMessagesIntoBatches(
     startSeq: group[0]!.seq,
     endSeq: group[group.length - 1]!.seq,
     msgCount: group.length,
-    startTs: group[0]!.timestamp,
-    endTs: group[group.length - 1]!.timestamp,
+    startTs: Math.min(...group.map(message => message.timestamp)),
+    endTs: Math.max(...group.map(message => message.timestamp)),
     messages: group,
   }));
 }

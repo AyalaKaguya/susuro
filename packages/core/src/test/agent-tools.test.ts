@@ -6,8 +6,10 @@ import path from 'node:path';
 import test from 'node:test';
 import type { AcpDriver, AcpPromptImage, AcpPromptResult, AcpSessionCreateOptions, AcpSessionHandle } from '../acp/client.js';
 import { AcpBridge } from '../bridge/bridge.js';
-import type { ChatMcpServer } from '../bridge/chat-mcp-server.js';
+import { ChatContextStore } from '../bridge/chat-context-store.js';
+import { ChatMcpServer } from '../bridge/chat-mcp-server.js';
 import { ContextBuffer } from '../bridge/context-buffer.js';
+import type { MemoryRecallContextRequest } from '../bridge/conversation-loop.js';
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
 import { ConfigService } from '../infra/config/service.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
@@ -106,6 +108,87 @@ async function callMcpHttp(
     throw err;
   }
 }
+
+test('recall_memory is restricted to its enabled group and validates each call', async () => {
+  const enabledGroup = '100000001';
+  const disabledGroup = '100000002';
+  const privateScope = 'private:20001';
+  const requests: MemoryRecallContextRequest[] = [];
+  let enabled = true;
+  const server = new ChatMcpServer(new ChatContextStore({ botId: 100000005 }), {
+    async sendSegments() { return { sent: false }; },
+    async sendForwardBundle() { return { sent: false }; },
+    async sendFile() { return { sent: false }; },
+    canRecallMemory: scopeId => enabled && scopeId !== disabledGroup,
+    async recallMemory(request) {
+      requests.push(request);
+      return {
+        formattedSection: '上次讨论的是蓝牙连线问题。',
+        hitCount: 1,
+        mode: 'semantic',
+      };
+    },
+  });
+  await server.start();
+  try {
+    const invoke = (scopeId: string) => {
+      const declaration = server.getMcpDeclaration(server.registerSession(scopeId));
+      const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
+      return async (method: string, params: Record<string, unknown> = {}) => {
+        const reply = await callMcpHttp(declaration.url, headers, method, params, server);
+        assert.equal(reply.status, 200);
+        return reply.body.result as {
+          tools?: { name: string }[];
+          content?: { text: string }[];
+          isError?: boolean;
+        };
+      };
+    };
+    const activeGroup = invoke(enabledGroup);
+    const inactiveGroup = invoke(disabledGroup);
+    const privateChat = invoke(privateScope);
+    const tools = await activeGroup('tools/list');
+    assert.ok(tools.tools?.some(tool => tool.name === 'recall_memory'));
+
+    for (const call of [inactiveGroup, privateChat]) {
+      const listed = await call('tools/list');
+      assert.ok(listed.tools?.some(tool => tool.name === 'search_chat_messages'));
+      assert.equal(listed.tools?.some(tool => tool.name === 'recall_memory'), false);
+      const denied = await call('tools/call', { name: 'recall_memory', arguments: { query: '蓝牙' } });
+      assert.equal(denied.isError, true);
+    }
+    const blank = await activeGroup('tools/call', { name: 'recall_memory', arguments: { query: '   ' } });
+    assert.equal(blank.isError, true);
+    assert.equal(requests.length, 0);
+
+    const recalled = await activeGroup('tools/call', {
+      name: 'recall_memory',
+      arguments: { query: '  蓝牙连线  ' },
+    });
+    assert.equal(recalled.isError, false);
+    assert.ok(recalled.content?.some(block => block.text.includes('上次讨论的是蓝牙连线问题')));
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.query, '蓝牙连线');
+    assert.equal(requests[0]?.scopeId, enabledGroup);
+
+    const attemptedOverride = await activeGroup('tools/call', {
+      name: 'recall_memory',
+      arguments: { query: '蓝牙', scopeId: disabledGroup },
+    });
+    assert.equal(attemptedOverride.isError, true);
+    assert.equal(requests.length, 1);
+
+    enabled = false;
+    const disabledAfterList = await activeGroup('tools/call', {
+      name: 'recall_memory',
+      arguments: { query: '蓝牙' },
+    });
+    assert.equal(disabledAfterList.isError, true);
+    assert.equal(requests.length, 1);
+  } finally {
+    await server.stop();
+  }
+});
 
 test('QQ faces map IDs <-> names and parseMessageContent renders readable face names', () => {
   assert.equal(faceIdToName('14'), '微笑');
@@ -488,7 +571,7 @@ test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, f
     await writeFile(path.join(ws.workspaceDir, 'preview.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
     await writeFile(path.join(ws.workspaceDir, 'report.txt'), 'hello report', 'utf8');
 
-    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall, async () => {});
     bridge.start();
 
     const parsedTrigger = parseMessageContent(
@@ -686,7 +769,7 @@ test('AcpBridge hydrates quoted historical image via OneBot get_msg/get_image an
       async stop() {},
     };
 
-    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall, async () => {});
     bridge.start();
 
     const parsedQuoteTrigger = parseMessageContent('[CQ:reply,id=hist-img-msg-1] [CQ:at,qq=100000005] 看看这张图', 100000005);
@@ -813,7 +896,7 @@ test('AcpBridge enforces tool-only replies: plain assistant output stays silent 
       async stop() {},
     };
 
-    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall, async () => {});
     bridge.start();
 
     const makeTrigger = (msgId: string, text: string): QQInbound => {
@@ -986,7 +1069,7 @@ test('AcpBridge reacts with the configured QQ hourglass on slow tool detach, cle
       async stop() {},
     };
 
-    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall, async () => {});
     bridge.start();
 
     const parsedGroup = parseMessageContent('[CQ:at,qq=100000005] 查一下论文', 100000005);
@@ -1327,7 +1410,7 @@ sandbox_level = "workspace-ro"
       async stop() {},
     };
 
-    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall);
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall, async () => {});
     bridge.start();
 
     const makeTrigger = (userId: number, msgId: string, body: string): QQInbound => {

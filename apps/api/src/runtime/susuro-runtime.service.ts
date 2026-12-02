@@ -142,6 +142,8 @@ function firewallConfigToTomlMap(fw?: Partial<FirewallConfig>): Record<string, u
     memory_ingest_enabled: fw.memoryIngestEnabled,
     memory_auto_consolidate: fw.memoryAutoConsolidate,
     memory_recall_enabled: fw.memoryRecallEnabled,
+    scheduled_task_discovery_enabled: fw.scheduledTaskDiscoveryEnabled,
+    scheduled_task_agent_enabled: fw.scheduledTaskAgentEnabled,
     group_prompt_enabled: fw.groupPromptEnabled,
     group_prompt: fw.groupPrompt,
     inbound_rewrite_rules: fw.inboundRewriteRules,
@@ -854,6 +856,10 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (!Number.isFinite(gid)) return undefined;
     const res = this.directory.search(cfg, String(gid), 'group', 5);
     return res.groups.find(g => g.groupId === gid)?.groupName;
+  }
+
+  emitScheduledTaskEvent(summary: string, data: Record<string, unknown>): void {
+    this.pushEvent('scheduled_task', summary, data);
   }
 
   emitMemoryEvent(summary: string, data: Record<string, unknown>): void {
@@ -1654,8 +1660,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         'memory_ingest',
         '记忆',
         'inbound',
-        inboundActive && (fw.memoryIngestEnabled || fw.memoryRecallEnabled),
-        ['memory_ingest_enabled', 'memory_auto_consolidate', 'memory_recall_enabled'],
+        inboundActive && (fw.memoryIngestEnabled || fw.memoryRecallEnabled || fw.scheduledTaskDiscoveryEnabled || fw.scheduledTaskAgentEnabled),
+        ['memory_ingest_enabled', 'memory_auto_consolidate', 'memory_recall_enabled', 'scheduled_task_discovery_enabled', 'scheduled_task_agent_enabled'],
         (() => {
           const statBadges = this.memoryPipelineBadgesProvider?.(scopeId).badges ?? [];
           const modeBadge: FirewallStageBadge = fw.memoryIngestEnabled && fw.memoryRecallEnabled
@@ -1675,7 +1681,12 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
             value: fw.memoryAutoConsolidate ? '开启' : '关闭',
             ...(fw.memoryAutoConsolidate ? { tone: 'ok' as const } : {}),
           };
-          return [modeBadge, recallBadge, autoBadge, ...statBadges];
+          return [
+            modeBadge, recallBadge, autoBadge,
+            { label: '待办发现', value: fw.scheduledTaskDiscoveryEnabled ? '开启' : '关闭' },
+            { label: '任务 Agent', value: fw.scheduledTaskAgentEnabled ? '开启' : '关闭' },
+            ...statBadges,
+          ];
         })(),
       ),
       makeStage(

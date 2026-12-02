@@ -32,6 +32,13 @@ export interface QQInboundForward {
   readonly id?: string;
 }
 
+export interface QQInboundAudio {
+  readonly segmentIndex: number;
+  readonly kind: 'record' | 'file';
+  readonly file?: string;
+  readonly attachment?: QQInboundFile;
+}
+
 export type ForwardNode =
   | { type: 'node'; data: { id: string } }
   | { type: 'node'; data: { user_id: string; nickname: string; content: readonly QQSendSegment[] } };
@@ -69,6 +76,7 @@ export interface QQInbound {
   images?: readonly QQInboundImage[];
   files?: readonly QQInboundFile[];
   forwards?: readonly QQInboundForward[];
+  audios?: readonly QQInboundAudio[];
   ts: number;
   trust: 'HIGH' | 'NORMAL';
 }
@@ -161,6 +169,7 @@ export interface ParsedMessageContent {
   readonly images: readonly QQInboundImage[];
   readonly files: readonly QQInboundFile[];
   readonly forwards: readonly QQInboundForward[];
+  readonly audios: readonly QQInboundAudio[];
 }
 
 function cleanOptionalString(value: unknown, maxLen = 1024): string | undefined {
@@ -178,11 +187,12 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
   const images: QQInboundImage[] = [];
   const files: QQInboundFile[] = [];
   const forwards: QQInboundForward[] = [];
+  const audios: QQInboundAudio[] = [];
   let replyToMsgId: string | undefined;
   let imageCount = 0;
   let hasForward = false;
 
-  for (const { type, data } of segments) {
+  for (const [segmentIndex, { type, data }] of segments.entries()) {
     if (type === 'text' && typeof data.text === 'string') {
       const content = data.text.slice(0, maxText);
       rendered.push(content);
@@ -236,18 +246,28 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
         rendered.push(type === 'image' ? ' [图片] ' : ' [商城表情] ');
         break;
       }
+      case 'record': {
+        audios.push({ segmentIndex, kind: 'record', file: cleanOptionalString(data.file ?? data.file_id, 2048) });
+        rendered.push(' [语音] ');
+        break;
+      }
       case 'file': {
         const name = cleanOptionalString(data.name ?? data.file_name, 256) ?? cleanOptionalString(data.file, 256) ?? '未命名文件';
         const sizeNum = numericId(data.file_size ?? data.size);
         const busid = numericId(data.busid);
-        files.push({
+        const attachment: QQInboundFile = {
           name,
           file: cleanOptionalString(data.file, 512),
           url: cleanOptionalString(data.url, 2048),
           ...(sizeNum !== undefined && sizeNum >= 0 ? { size: sizeNum } : {}),
           fileId: cleanOptionalString(data.file_id ?? data.id, 256),
           ...(busid !== undefined && busid >= 0 ? { busid } : {}),
-        });
+        };
+        files.push(attachment);
+        if (/\.(?:wav|mp3|ogg|opus|m4a|aac|amr|flac|silk|wma|aiff?|caf)$/iu.test(name)
+          || cleanOptionalString(data.mime_type)?.startsWith('audio/')) {
+          audios.push({ segmentIndex, kind: 'file', attachment });
+        }
         rendered.push(` [文件:${name}] `);
         break;
       }
@@ -276,6 +296,7 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
     faceIds,
     images,
     files,
+    audios,
     forwards,
   };
 }
@@ -353,6 +374,7 @@ export function normalizeOneBotEvent(event: RecordData, config: QQConfig): QQInb
     faceIds: parsed.faceIds,
     images: parsed.images,
     files: parsed.files,
+    ...(parsed.audios.length ? { audios: parsed.audios } : {}),
     forwards: parsed.forwards,
     ts: time !== undefined && time >= 0 && time <= Number.MAX_SAFE_INTEGER / 1000 ? time * 1000 : Date.now(),
     trust: typeof event.user_id === 'number' && config.highPrivilegeIds.includes(userId) ? 'HIGH' : 'NORMAL',

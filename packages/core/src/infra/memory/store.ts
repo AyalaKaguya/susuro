@@ -679,7 +679,9 @@ export class MemoryConsolidationStore {
       reply_to: r.reply_to === null ? null : String(r.reply_to),
     }));
 
-    const slices = sliceMessagesIntoBatches(unbatched, options);
+    // Batch membership is read back as a contiguous seq range. A late message can
+    // have an earlier timestamp, so retain the sequence order from the query.
+    const slices = sliceMessagesIntoBatches(unbatched, { ...options, preserveInputOrder: true });
     const created: MemoryBatchSummary[] = [];
     const now = new Date().toISOString();
 

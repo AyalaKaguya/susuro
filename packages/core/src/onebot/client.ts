@@ -20,6 +20,7 @@ export type OneBotQueryAction =
   | 'get_msg'
   | 'get_forward_msg'
   | 'get_image'
+  | 'get_record'
   | 'get_file'
   | 'get_group_file_url'
   | 'get_group_root_files';
@@ -111,6 +112,7 @@ const supportedQueries: ReadonlySet<OneBotQueryAction> = new Set([
   'get_msg',
   'get_forward_msg',
   'get_image',
+  'get_record',
   'get_file',
   'get_group_file_url',
   'get_group_root_files',

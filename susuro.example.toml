@@ -123,6 +123,9 @@ network_enabled = false
 enabled = true
 inbound_enabled = true
 outbound_enabled = true
+# 可由 [groups."<群号>".firewall] 单独开启。
+scheduled_task_discovery_enabled = false
+scheduled_task_agent_enabled = false
 blocked_groups = []
 blocked_users = []
 max_inbound_chars = 2000

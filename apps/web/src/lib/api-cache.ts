@@ -2,7 +2,7 @@ import { getConnectionSnapshot, resolveApiUrl } from './connection';
 
 const CACHE_LIMIT = 64;
 const FRESH_FOR_MS = 1_500;
-const cachedPath = /^\/api\/(?:overview(?:\/traffic)?|groups(?:\/[^/]+)?|firewall(?:\/scopes\/[^/]+)?|directory|permissions|sandboxes|audit|models|tokens(?:\/usage)?|config(?:\/acp(?:\/skills)?)?)(?:\?|$)/u;
+const cachedPath = /^\/api\/(?:overview(?:\/traffic)?|groups(?:\/[^/]+)?|firewall(?:\/scopes\/[^/]+)?|directory|permissions|sandboxes|audit|models|scheduled-tasks|tokens(?:\/usage)?|config(?:\/acp(?:\/skills)?)?)(?:\?|$)/u;
 
 export interface ApiCacheScope {
   readonly version: number;

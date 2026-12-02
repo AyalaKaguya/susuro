@@ -215,6 +215,8 @@ function mapFirewallSection(raw?: NonNullable<TomlConfig['firewall']>): Partial<
     ...(raw.memory_ingest_enabled !== undefined ? { memoryIngestEnabled: raw.memory_ingest_enabled } : {}),
     ...(raw.memory_auto_consolidate !== undefined ? { memoryAutoConsolidate: raw.memory_auto_consolidate } : {}),
     ...(raw.memory_recall_enabled !== undefined ? { memoryRecallEnabled: raw.memory_recall_enabled } : {}),
+    ...(raw.scheduled_task_discovery_enabled !== undefined ? { scheduledTaskDiscoveryEnabled: raw.scheduled_task_discovery_enabled } : {}),
+    ...(raw.scheduled_task_agent_enabled !== undefined ? { scheduledTaskAgentEnabled: raw.scheduled_task_agent_enabled } : {}),
     ...(raw.group_prompt_enabled !== undefined ? { groupPromptEnabled: raw.group_prompt_enabled } : {}),
     ...(raw.group_prompt !== undefined ? { groupPrompt: raw.group_prompt } : {}),
     ...(raw.inbound_rewrite_rules !== undefined
@@ -441,6 +443,8 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     memoryIngestEnabled: true,
     memoryAutoConsolidate: false,
     memoryRecallEnabled: true,
+    scheduledTaskDiscoveryEnabled: false,
+    scheduledTaskAgentEnabled: false,
     groupPromptEnabled: true,
     groupPrompt: '',
     inboundRewriteRules: Object.freeze([]),

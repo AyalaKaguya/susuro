@@ -7,6 +7,7 @@ import { parse } from 'smol-toml';
 import type { AcpDriver, AcpPromptCallbacks, AcpPromptResult, AcpSessionCreateOptions, AcpSessionHandle } from '../acp/client.js';
 import { buildSanitizedCodexConfig, collectRuntimeAllowedTools } from '../acp/codex-home.js';
 import { buildClientCapabilities, evaluatePermission } from '../acp/policy.js';
+import { ContextBuffer } from '../bridge/context-buffer.js';
 import { ConversationLoop, type MemoryRecallContextRequest } from '../bridge/conversation-loop.js';
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
 import { ConfigService, readAppConfig } from '../config.js';
@@ -45,6 +46,67 @@ function makeInbound(overrides: Partial<QQInbound> = {}): QQInbound {
     ...overrides,
   };
 }
+
+test('group turns include nearby messages already delivered to the primary session', () => {
+  const config = makeConfig().bridge;
+  const scopeId = '100000001';
+  const botId = 100000005;
+  const mapper = new OpaqueIdMapper(scopeId, botId);
+  const buffer = new ContextBuffer(scopeId, botId, config, mapper);
+  const now = Date.now();
+  const message = (index: number, text: string) =>
+    makeInbound({ messageId: String(100 + index), text, directText: text, ts: now + index * 1000 });
+  const olderTopic = 'VR 头显选购和体验';
+  buffer.appendUser(message(0, olderTopic), '群友');
+  const delivered = [
+    '吴恩达访谈的第一段',
+    '访谈讨论了软件工程的价值',
+    '减少理解复杂信息的负担',
+    '区分可验证任务与判断任务',
+    '自动化适合容易验证的环节',
+    '同一个模型在不同任务的表现不均匀',
+    '判断仍需结合实际场景',
+    '不同取舍会影响最终决策',
+  ];
+  delivered.forEach((text, index) => buffer.appendUser(message(index + 1, text), '群友'));
+  buffer.markPrimaryDeliveredUpTo(buffer.currentSeq);
+  const latestDiscussion = '把判断所需的证据先整理清楚';
+  buffer.appendUser(message(9, latestDiscussion), '群友');
+  const question = message(10, '苏苏洛怎么看？');
+  buffer.appendUser(question, '提问者');
+
+  const options = { includeSystem: false, fullSnapshot: false };
+  const { prompt } = buffer.formatInboundPrompt(question, options);
+  const [context, trigger] = prompt.split('[当前触发消息 - 当前群聊]');
+  assert.ok(context?.includes('[本轮上下文判断]'));
+  assert.ok(context?.includes('[近期会话上下文 - 当前群聊]'));
+  for (const text of [...delivered, latestDiscussion]) {
+    assert.ok(context?.includes(text), text);
+  }
+  assert.ok(!context?.includes(olderTopic));
+  assert.ok(!context?.includes(question.text));
+  assert.ok(trigger?.includes(`内容: ${question.text}`));
+
+  const quotedQuestion = { ...question, replyToMsgId: '100' };
+  const quoted = buffer.formatInboundPrompt(quotedQuestion, options).prompt;
+  assert.match(quoted, /引用原消息 .*VR 头显选购和体验/u);
+});
+
+test('private turns retain incremental history in a reused session', () => {
+  const scopeId = 'private:100000004';
+  const buffer = new ContextBuffer(scopeId, 100000005, makeConfig().bridge);
+  const earlier = makeInbound({ groupId: scopeId, messageId: '201', text: '已送达的旧消息' });
+  const latest = makeInbound({ groupId: scopeId, messageId: '202', text: '尚未送达的新消息' });
+  const question = makeInbound({ groupId: scopeId, messageId: '203', text: '你怎么看？', directText: '你怎么看？' });
+  buffer.appendUser(earlier);
+  buffer.markPrimaryDeliveredUpTo(buffer.currentSeq);
+  buffer.appendUser(latest);
+
+  const { prompt } = buffer.formatInboundPrompt(question, { includeSystem: false, fullSnapshot: false });
+  assert.ok(prompt.includes(latest.text));
+  assert.ok(!prompt.includes(earlier.text));
+  assert.ok(!prompt.includes('[本轮上下文判断]'));
+});
 
 test('buildSanitizedCodexConfig preserves provider and strips desktop plugins/hooks/MCPs', () => {
   const sourceToml = `

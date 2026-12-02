@@ -13,6 +13,14 @@ const REPLY_STYLE_GUIDANCE = [
   '4. 像真人群友一样说话：口语短句直奔重点，拒绝“首先/其次/综上所述/希望帮到你”等 AI 客服腔与多余客套，先给结论再按需展开。',
 ].join('\n');
 
+const GROUP_CONTEXT_LOOKBACK = 8;
+const GROUP_CONTEXT_GUIDANCE = [
+  '[本轮上下文判断]',
+  '回应前，在本轮直接结合当前消息、引用和近期消息，判断当前发言在回应谁、承接哪段内容。',
+  '有明确引用或点出的对象时，以它为准。遇到「怎么看」「为什么」等省略对象的追问，沿时间顺序把它和触发消息之前的连续讨论连起来看。最近一条可能只是补充，结合前面的原话、发言人和引用判断话题边界。',
+  '关系清楚时直接回答。历史会话和长期记忆只补充当前话题所需的信息。只有当多个对象都合理且会改变回答时，才用一句话澄清。',
+].join('\n');
+
 function appendWakeContext(sections: string[], inbound: QQInbound, wakeWord?: WakeWordMatch, nameMention?: boolean): void {
   if (nameMention && wakeWord) {
     const otherMention = inbound.mentionedUserIds.some(id => id !== inbound.botId) ? '消息还 @ 了其他群成员。' : '';
@@ -292,11 +300,14 @@ export class ContextBuffer {
         ? `私聊会话 (${this.scopeId})`
         : `群聊会话 (${this.scopeId})`;
 
+    const isGroupMessage = inbound.kind === 'message' && !this.scopeId.startsWith('private:');
+    const history = this.messages.filter(msg => !inbound.messageId || msg.messageId !== inbound.messageId);
+    const recentDelivered = new Set(isGroupMessage && !options.fullSnapshot
+      ? history.filter(msg => msg.seq <= this.primaryDeliveredSeq).slice(-GROUP_CONTEXT_LOOKBACK)
+      : []);
     const historyPool = options.fullSnapshot
-      ? this.messages.filter(msg => !inbound.messageId || msg.messageId !== inbound.messageId)
-      : this.messages.filter(
-          msg => msg.seq > this.primaryDeliveredSeq && (!inbound.messageId || msg.messageId !== inbound.messageId),
-        );
+      ? history
+      : history.filter(msg => msg.seq > this.primaryDeliveredSeq || recentDelivered.has(msg));
 
     if (historyPool.length > 0) {
       const historyText = trimLinesByChars(
@@ -348,6 +359,7 @@ export class ContextBuffer {
       : (userRef ?? `QQ:${inbound.userId}`);
     const roleDesc = options.roleName ? ` | 权限角色: ${options.roleName}` : '';
     const msgRefDesc = msgRef ? ` | 消息句柄: ${msgRef}` : '';
+    const timeDesc = isGroupMessage ? ` | 时间: ${formatTimestamp(inbound.ts)}` : '';
     const assetsDesc = options.assetRefs && options.assetRefs.length > 0
       ? `\n附带资源句柄: ${options.assetRefs.join(', ')} (可用 read_chat_asset 查看)`
       : '';
@@ -356,8 +368,9 @@ export class ContextBuffer {
       : '';
     const rawBody = inbound.directText.trim() || inbound.text;
     const cleanBody = this.mapper ? this.mapper.sanitizeText(rawBody) : replaceFaceIdsInText(rawBody);
+    if (isGroupMessage) sections.push(GROUP_CONTEXT_GUIDANCE);
     sections.push(
-      `[当前触发消息 - ${scopeLabel}]\n发送者: ${senderDesc} (信任级别: ${inbound.trust}${roleDesc}${msgRefDesc})${quoteLine}${assetsDesc}${attachedImagesDesc}\n内容: ${cleanBody}`,
+      `[当前触发消息 - ${scopeLabel}]\n发送者: ${senderDesc} (信任级别: ${inbound.trust}${roleDesc}${msgRefDesc}${timeDesc})${quoteLine}${assetsDesc}${attachedImagesDesc}\n内容: ${cleanBody}`,
     );
 
     const maxSeqIncluded = Math.max(

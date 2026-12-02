@@ -1,3 +1,4 @@
+import { setTimeout as wait } from 'node:timers/promises';
 import type { AcpDriver } from '../acp/client.js';
 import type { ConfigService } from '../infra/config/service.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
@@ -5,11 +6,13 @@ import { FirewallEngine } from '../infra/firewall/engine.js';
 import type { PermissionEngine } from '../infra/permission/engine.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
-import type { OneBotClient, QQObservedFileUpload } from '../onebot/client.js';
+import type { OneBotClient, QQAction, QQActionResult, QQObservedFileUpload } from '../onebot/client.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
 import { numericId, positiveId } from '../onebot/protocol.js';
 import { ChatContextStore } from './chat-context-store.js';
 import { ChatMcpServer } from './chat-mcp-server.js';
+import { countVisibleChars } from './reply-format.js';
+import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import {
   ConversationLoop,
   type LoopStatus,
@@ -18,6 +21,8 @@ import {
 
 // QQ face ID reported by OneBot for the hourglass sent in the group.
 const PENDING_REACTION_EMOJI_ID = '481';
+const TYPING_CHARS_PER_SECOND = 8;
+const TEXT_SEND_PAUSE_MS = 3000;
 
 function splitMessageChunks(text: string, maxChars: number): string[] {
   const normalized = text.trim();
@@ -53,7 +58,10 @@ export class AcpBridge {
   private readonly inboundHandler: (inbound: QQInbound) => void;
   private readonly fileUploadHandler: (upload: QQObservedFileUpload) => void;
   private readonly firewall: FirewallEngine;
+  private readonly textSendQueues = new Map<string, Promise<void>>();
+  private sendLifetime = new AbortController();
   private memoryRecallProvider?: MemoryRecallProvider;
+  private scheduledTaskHooks?: ScheduledTaskHooks;
   readonly contextStore: ChatContextStore;
   readonly chatMcp: ChatMcpServer;
 
@@ -65,6 +73,7 @@ export class AcpBridge {
     private readonly permission: PermissionEngine,
     private readonly sandbox: SandboxManager,
     firewall?: FirewallEngine,
+    private readonly waitBeforeTextSend = (ms: number, signal: AbortSignal) => wait(ms, undefined, { signal }),
   ) {
     this.firewall = firewall ?? new FirewallEngine(configService, permission.audit);
     this.contextStore = new ChatContextStore({
@@ -74,6 +83,10 @@ export class AcpBridge {
       sandbox,
     });
     this.chatMcp = new ChatMcpServer(this.contextStore, {
+      canRecallMemory: scopeId => Boolean(this.memoryRecallProvider)
+        && this.configService.getEffectiveGroupConfig(scopeId).firewall.memoryRecallEnabled,
+      recallMemory: req => this.memoryRecallProvider?.(req) ?? Promise.resolve(null),
+      getScheduledTaskHooks: () => this.scheduledTaskHooks,
       sendSegments: params => this.sendRichSegments(params),
       sendForwardBundle: params => this.sendForwardBundle(params),
       sendFile: params => this.uploadConversationFile(params),
@@ -111,6 +124,7 @@ export class AcpBridge {
   }
 
   start(): void {
+    if (this.sendLifetime.signal.aborted) this.sendLifetime = new AbortController();
     this.onebot.on('inbound', this.inboundHandler);
     this.onebot.on('file_upload', this.fileUploadHandler);
     void this.chatMcp.start().catch(err => {
@@ -121,6 +135,8 @@ export class AcpBridge {
   }
 
   async stop(): Promise<void> {
+    this.sendLifetime.abort();
+    this.textSendQueues.clear();
     this.onebot.off('inbound', this.inboundHandler);
     this.onebot.off('file_upload', this.fileUploadHandler);
     await Promise.all([...this.loops.values()].map(loop => loop.stop()));
@@ -132,6 +148,27 @@ export class AcpBridge {
 
   setMemoryRecallProvider(provider?: MemoryRecallProvider): void {
     this.memoryRecallProvider = provider;
+  }
+
+  setScheduledTaskHooks(hooks?: ScheduledTaskHooks): void {
+    this.scheduledTaskHooks = hooks;
+  }
+
+  async wakeScheduledTask(event: ScheduledTaskWake, canDeliver: () => boolean = () => true): Promise<ScheduledTaskWakeResult> {
+    const { scopeId, userId } = event;
+    const group = positiveId(scopeId);
+    if (!group || String(group) !== scopeId || !Number.isSafeInteger(userId) || userId <= 0) return 'unavailable';
+    const canRun = () => {
+      const config = this.configService.get();
+      if (this.sendLifetime.signal.aborted || config.qq.botId === userId || !config.qq.groupIds.includes(group)
+          || this.configService.getEffectiveGroupConfig(scopeId).readOnly || !this.scheduledTaskHooks?.enabled(scopeId)
+          || (event.expiresAt !== undefined && Date.now() >= event.expiresAt) || !canDeliver()) return false;
+      const role = this.awareness.roster.getMember(scopeId, userId)?.role;
+      const permissions = this.permission.resolvePermissions({ scopeId, userId, qqRole: role });
+      return permissions.canTrigger && permissions.canProactiveTarget;
+    };
+    if (!canRun()) return 'unavailable';
+    return this.getOrCreateLoop(scopeId).enqueueScheduledTask(event, { scopeId, userId }, canRun);
   }
 
   getLoopStatus(scopeId: string): LoopStatus {
@@ -320,6 +357,35 @@ export class AcpBridge {
     this.loops.get(scopeId)?.context.appendAssistant(text, messageId);
   }
 
+  private async sendMessageWithPacing(
+    scopeId: string,
+    action: QQAction,
+    segments: readonly QQSendSegment[],
+    canSend?: () => boolean,
+  ): Promise<QQActionResult> {
+    const text = segments.map(segment => segment.type === 'text' ? String(segment.data.text ?? '') : '').join('');
+    const chars = countVisibleChars(text);
+    if (chars === 0 || segments.some(segment => segment.type === 'image')) {
+      return this.onebot.send(scopeId, action);
+    }
+
+    const { signal } = this.sendLifetime;
+    const previous = this.textSendQueues.get(scopeId) ?? Promise.resolve();
+    const sending = previous.then(async () => {
+      signal.throwIfAborted();
+      await this.waitBeforeTextSend(TEXT_SEND_PAUSE_MS + Math.ceil(chars * 1000 / TYPING_CHARS_PER_SECOND), signal);
+      if (canSend && !canSend()) throw new Error('定时提醒已停用、取消或过期');
+      return this.onebot.send(scopeId, action, signal);
+    });
+    const tail = sending.then(() => undefined, () => undefined);
+    this.textSendQueues.set(scopeId, tail);
+    try {
+      return await sending;
+    } finally {
+      if (this.textSendQueues.get(scopeId) === tail) this.textSendQueues.delete(scopeId);
+    }
+  }
+
   private async sendRichSegments(params: {
     readonly scopeId: string;
     readonly segments: readonly QQSendSegment[];
@@ -327,6 +393,7 @@ export class AcpBridge {
     readonly replyToMsgId?: string;
     readonly replyToText?: string;
     readonly targetUserId?: number;
+    readonly canSend?: () => boolean;
   }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }> {
     const target = this.resolveOneBotTarget(params.scopeId);
     if (!target) return { sent: false, reason: 'invalid_scope' };
@@ -350,16 +417,23 @@ export class AcpBridge {
     if (!finalSegments?.some(segment => segment.type !== 'reply')) {
       return { sent: false, reason: 'empty_payload' };
     }
+    if (params.canSend && (!params.canSend()
+        || !finalSegments.some(segment => segment.type === 'at' && String(segment.data.qq) === String(params.targetUserId))
+        || finalSegments.some(segment => segment.type !== 'text'
+          && (segment.type !== 'at' || String(segment.data.qq) !== String(params.targetUserId)))
+        || !finalSegments.some(segment => segment.type === 'text' && String(segment.data.text ?? '').trim()))) {
+      return { sent: false, reason: 'scheduled_target_unavailable' };
+    }
 
     const receipt = target.isPrivate
-      ? await this.onebot.send(params.scopeId, {
+      ? await this.sendMessageWithPacing(params.scopeId, {
           action: 'send_private_msg',
           params: { user_id: target.userId, message: finalSegments },
-        })
-      : await this.onebot.send(params.scopeId, {
+        }, finalSegments, params.canSend)
+      : await this.sendMessageWithPacing(params.scopeId, {
           action: 'send_group_msg',
           params: { group_id: target.groupId, message: finalSegments },
-        });
+        }, finalSegments, params.canSend);
 
     if (receipt.outcome === 'confirmed') {
       this.recordBotMessageEverywhere(
@@ -503,17 +577,17 @@ export class AcpBridge {
         if (scopeId.startsWith('private:')) {
           const userId = positiveId(scopeId.slice('private:'.length));
           if (!userId) return firstSentId;
-          result = await this.onebot.send(scopeId, {
+          result = await this.sendMessageWithPacing(scopeId, {
             action: 'send_private_msg',
             params: { user_id: userId, message: segments },
-          });
+          }, segments);
         } else {
           const groupId = positiveId(scopeId);
           if (!groupId) return firstSentId;
-          result = await this.onebot.send(scopeId, {
+          result = await this.sendMessageWithPacing(scopeId, {
             action: 'send_group_msg',
             params: { group_id: groupId, message: segments },
-          });
+          }, segments);
         }
 
         if (i === 0 && result.outcome === 'confirmed') {

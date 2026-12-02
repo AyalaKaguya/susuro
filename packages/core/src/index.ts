@@ -48,6 +48,7 @@ export type {
   ParsedMessageContent,
   QQAction,
   QQInbound,
+  QQInboundAudio,
   QQInboundFile,
   QQInboundForward,
   QQInboundImage,
@@ -172,6 +173,13 @@ export {
   type MemoryRecallProvider,
 } from './bridge/conversation-loop.js';
 export { AcpBridge } from './bridge/bridge.js';
+export type {
+  ScheduleTaskInput,
+  ScheduledTaskHooks,
+  ScheduledTaskSummary,
+  ScheduledTaskWake,
+  ScheduledTaskWakeResult,
+} from './bridge/scheduled-tasks.js';
 export {
   QQ_SINGLE_MESSAGE_MAX_CHARS,
   countGroupPromptMentions,

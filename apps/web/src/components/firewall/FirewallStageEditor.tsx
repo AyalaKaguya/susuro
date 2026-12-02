@@ -448,6 +448,16 @@ export function FirewallStageEditor({
             checked={asBool(fw.memory_recall_enabled, true)}
             onChange={v => onUpdateField('memory_recall_enabled', v, true)}
           />
+          <SwitchField
+            label="梳理时发现待办并记录候选"
+            checked={asBool(fw.scheduled_task_discovery_enabled, false)}
+            onChange={v => onUpdateField('scheduled_task_discovery_enabled', v, true)}
+          />
+          <SwitchField
+            label="唤醒主 Agent 并开放群内任务工具"
+            checked={asBool(fw.scheduled_task_agent_enabled, false)}
+            onChange={v => onUpdateField('scheduled_task_agent_enabled', v, true)}
+          />
         </div>
       );
 

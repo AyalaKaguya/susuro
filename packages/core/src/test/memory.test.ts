@@ -449,6 +449,51 @@ test('incremental scope sync, appendPendingBatches, multi-path recallTest, and r
   }
 });
 
+test('incremental batches cover each message once when older messages arrive late', () => {
+  const store = new MemoryConsolidationStore(':memory:');
+  try {
+    const scopeId = '900122';
+    const datasetId = `scope:${scopeId}`;
+    const base = BUILTIN_SAMPLE_MESSAGES[0]!;
+    const appendMessages = (timestamps: number[], firstId: number) => store.upsertDatasetMessages({
+      datasetId,
+      name: 'Late messages',
+      sourceType: 'live_scope',
+      messages: timestamps.map((timestamp, index) => ({
+        ...base,
+        msg_id: String(firstId + index),
+        timestamp,
+      })),
+    });
+    appendMessages([120_000, 130_000, 140_000], 1);
+    appendMessages([10_000, 135_000, 200_000], 4);
+    const options = { strategy: 'silence_gap' as const, windowSize: 5, silenceGapMs: 60_000 };
+    const { run } = store.ensureScopeRun({
+      scopeId,
+      datasetId,
+      mode: 'mock',
+      model: 'mock-maibot-v1',
+      promptVersion: MEMORY_PROMPT_VERSION,
+      windowStrategy: options.strategy,
+      windowSize: options.windowSize,
+      silenceGapMs: options.silenceGapMs,
+    });
+    const batches = store.appendPendingBatches(run.runId, datasetId, options);
+
+    assert.deepEqual(batches.map(batch => [batch.startSeq, batch.endSeq, batch.startTs, batch.endTs]), [
+      [1, 5, 10_000, 140_000],
+      [6, 6, 200_000, 200_000],
+    ]);
+    assert.deepEqual(
+      batches.flatMap(batch => store.getBatchMessages(run.runId, batch.batchId).map(message => message.msg_id)),
+      ['1', '2', '3', '4', '5', '6'],
+    );
+    assert.deepEqual(store.appendPendingBatches(run.runId, datasetId, options), []);
+  } finally {
+    store.close();
+  }
+});
+
 test('recoverInterruptedRuns resets partial in-flight batch artifacts and resumes cleanly after restart', async () => {
   const store = new MemoryConsolidationStore(':memory:');
   try {
@@ -684,13 +729,28 @@ test('getPendingSummary and shouldAutoConsolidate detect window_full, silence_ga
     );
 
     // Pending batch already sliced triggers immediately
-    store.appendPendingBatches(run.run.runId, datasetId, { strategy: 'count', windowSize: 10 });
+    const [batch] = store.appendPendingBatches(run.run.runId, datasetId, { strategy: 'count', windowSize: 10 });
     const p2 = store.getPendingSummary(run.run.runId, datasetId);
     assert.equal(p2.unbatchedMessages, 0);
     assert.equal(p2.pendingBatchCount, 1);
     assert.deepEqual(
       shouldAutoConsolidate({
         pending: p2,
+        windowStrategy: 'count',
+        windowSize: 24,
+        silenceGapMs: 20 * 60_000,
+        now: baseTs + 41_000,
+      }),
+      { shouldRun: true, reason: 'pending_batch' },
+    );
+
+    store.updateBatchStatus(run.run.runId, batch!.batchId, 'failed', 'Temporary failure');
+    const failed = store.getPendingSummary(run.run.runId, datasetId);
+    assert.equal(failed.pendingBatchCount, 0);
+    assert.equal(failed.failedBatchCount, 1);
+    assert.deepEqual(
+      shouldAutoConsolidate({
+        pending: failed,
         windowStrategy: 'count',
         windowSize: 24,
         silenceGapMs: 20 * 60_000,

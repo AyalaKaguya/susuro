@@ -1,4 +1,4 @@
-export type ConsoleStreamEventType = 'connection' | 'inbound' | 'outbound' | 'config' | 'runtime' | 'memory';
+export type ConsoleStreamEventType = 'connection' | 'inbound' | 'outbound' | 'config' | 'runtime' | 'memory' | 'scheduled_task';
 
 export interface ConsoleStreamEvent {
   readonly id: string;

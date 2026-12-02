@@ -346,6 +346,7 @@ test('AcpBridge blocks injection before ACP and blocks secret leakage before One
       permission,
       sandbox,
       firewall,
+      async () => {},
     );
     bridge.start();
 
