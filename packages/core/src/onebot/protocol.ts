@@ -32,12 +32,12 @@ export interface QQInboundForward {
   readonly id?: string;
 }
 
-export interface QQInboundAudio {
+export type QQInboundAudio = {
   readonly segmentIndex: number;
-  readonly kind: 'record' | 'file';
-  readonly file?: string;
-  readonly attachment?: QQInboundFile;
-}
+} & (
+  | { readonly kind: 'record'; readonly file?: string; readonly url?: string }
+  | { readonly kind: 'file'; readonly attachment: QQInboundFile }
+);
 
 export type ForwardNode =
   | { type: 'node'; data: { id: string } }
@@ -81,7 +81,8 @@ export interface QQInbound {
   trust: 'HIGH' | 'NORMAL';
 }
 
-const maxSegments = 256;
+export const ONEBOT_MAX_MESSAGE_SEGMENTS = 256;
+const maxSegments = ONEBOT_MAX_MESSAGE_SEGMENTS;
 const maxText = 4000;
 
 export function asRecord(value: unknown): RecordData | undefined {
@@ -247,7 +248,12 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
         break;
       }
       case 'record': {
-        audios.push({ segmentIndex, kind: 'record', file: cleanOptionalString(data.file ?? data.file_id, 2048) });
+        audios.push({
+          segmentIndex,
+          kind: 'record',
+          file: cleanOptionalString(data.file ?? data.file_id, 2048),
+          url: cleanOptionalString(data.url, 2048),
+        });
         rendered.push(' [语音] ');
         break;
       }
@@ -310,8 +316,10 @@ export function normalizeOneBotEvent(event: RecordData, config: QQConfig): QQInb
   if (!userId) return undefined;
 
   const privateMessage = event.post_type === 'message' && event.message_type === 'private';
+  const privateRecall = event.post_type === 'notice' && event.notice_type === 'friend_recall';
+  const privateScope = privateMessage || privateRecall;
   const group = positiveId(event.group_id);
-  if (privateMessage ? !config.privateEnabled : !group || !config.groupIds.includes(group)) return undefined;
+  if (privateScope ? !config.privateEnabled : !group || !config.groupIds.includes(group)) return undefined;
 
   const senderRecord = asRecord(event.sender);
   const rawSubType = typeof event.sub_type === 'string' ? event.sub_type : '';
@@ -335,7 +343,8 @@ export function normalizeOneBotEvent(event: RecordData, config: QQConfig): QQInb
     (Array.isArray(event.message) || typeof event.message === 'string')
   ) {
     kind = 'message';
-  } else if (event.post_type === 'notice' && event.notice_type === 'group_recall' && id !== undefined && id !== 0) {
+  } else if ((privateRecall || (event.post_type === 'notice' && event.notice_type === 'group_recall'))
+    && id !== undefined && id !== 0) {
     kind = 'recall';
   } else if (
     event.post_type === 'notice' &&
@@ -356,7 +365,7 @@ export function normalizeOneBotEvent(event: RecordData, config: QQConfig): QQInb
   const time = numericId(event.time);
   return {
     kind,
-    groupId: privateMessage ? `private:${userId}` : String(group),
+    groupId: privateScope ? `private:${userId}` : String(group),
     userId,
     botId: config.botId,
     messageId: kind !== 'poke' ? String(id) : undefined,

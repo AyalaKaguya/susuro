@@ -256,3 +256,19 @@ test('gateway model config unifies bert/memory roles, rejects legacy llm/embeddi
   assert.equal(normalizeOpenAiUrl('https://api.example.com/v1/', 'chat/completions'), 'https://api.example.com/v1/chat/completions');
   assert.equal(normalizeOpenAiUrl('https://relay.example.com/custom/v2', 'embeddings'), 'https://relay.example.com/custom/v2/embeddings');
 });
+
+test('audio transcription accepts a local HTTP origin in the gateway model config', () => {
+  const asr = { base_url: 'http://127.0.0.1:18082' };
+  assert.deepEqual(TomlConfigSchema.parse({ gateway_models: { asr } }).gateway_models?.asr, asr);
+  assert.equal(GatewayModelTomlSchema.safeParse({ asr: { base_url: 'http://[::1]:18082/' } }).success, true);
+  for (const base_url of [
+    'http://192.0.2.1:18082',
+    'https://localhost:18082',
+    'http://user:password@localhost:18082',
+    'http://localhost:18082/transcribe',
+    'http://localhost:18082/?query=test',
+    'http://localhost:18082/#fragment',
+  ]) {
+    assert.equal(GatewayModelTomlSchema.safeParse({ asr: { base_url } }).success, false, base_url);
+  }
+});

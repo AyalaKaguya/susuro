@@ -8,6 +8,7 @@ import type { PermissionEngine } from '../infra/permission/engine.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
 import type { QQInbound } from '../onebot/protocol.js';
+import { projectChatAudio, type ChatAudioHooks } from './audio.js';
 import type { ChatContextStore } from './chat-context-store.js';
 import type { ChatMcpServer } from './chat-mcp-server.js';
 import { ContextBuffer } from './context-buffer.js';
@@ -47,6 +48,7 @@ export interface LoopInfraHooks {
   readonly mapper?: OpaqueIdMapper;
   readonly chatMcp?: ChatMcpServer;
   readonly contextStore?: ChatContextStore;
+  readonly getAudioHooks?: () => ChatAudioHooks | undefined;
   readonly recallMemory?: MemoryRecallProvider;
   readonly memoryRecallTimeoutMs?: number;
   readonly getEffectiveConfig?: (scopeId: string) => EffectiveGroupConfig;
@@ -62,6 +64,8 @@ export interface InboundTurnMeta {
   readonly riskNote?: string;
   readonly groupPrompt?: string;
   readonly assetRefs?: readonly string[];
+  readonly spokenTrigger?: boolean;
+  readonly alreadyRecorded?: boolean;
 }
 
 export interface LoopStatus {
@@ -178,7 +182,7 @@ export class ConversationLoop {
   enqueueInbound(inbound: QQInbound, meta: InboundTurnMeta = {}): void {
     if (this.stopped) return;
     const displayName = meta.actor?.displayName ?? this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId);
-    this.context.appendUser(inbound, displayName);
+    if (!meta.alreadyRecorded) this.context.appendUser(inbound, displayName);
     this.queue.push({ kind: 'inbound', inbound, meta });
     this.kickPump();
   }
@@ -517,7 +521,37 @@ export class ConversationLoop {
     const awarenessSnapshot = this.infra.awareness?.buildSnapshot(this.scopeId, inbound);
     const effectiveGroup = this.infra.getEffectiveConfig?.(this.scopeId);
     const roleName = this.infra.permission?.resolveRole(actor);
-    const recalledMemory = await this.resolveMemorySection(inbound, actor.displayName, effectiveGroup);
+    const audioHooks = this.infra.getAudioHooks?.();
+    const mapper = this.infra.mapper;
+    const audioSections = () => {
+      if (!audioHooks || !mapper) return [];
+      const sections = [];
+      const candidates = new Map(this.context.recentMessageIds().map(id => [id, 'recent']));
+      if (inbound.replyToMsgId) candidates.set(inbound.replyToMsgId, 'quoted');
+      if (inbound.messageId) candidates.set(inbound.messageId, 'current');
+      let remainingChars = 2400;
+      const ordered = [...candidates].sort(([, left], [, right]) =>
+        (left === 'recent' ? 2 : left === 'quoted' ? 1 : 0) - (right === 'recent' ? 2 : right === 'quoted' ? 1 : 0));
+      for (const [msgId, source] of ordered) {
+        if (this.infra.contextStore?.isMessageRecalled(this.scopeId, msgId)) continue;
+        const results = audioHooks.get(this.scopeId, msgId).slice(0, 8);
+        if (!results.length) continue;
+        const audio = results.map(item => {
+          const text = item.text?.slice(0, remainingChars);
+          remainingChars -= text?.length ?? 0;
+          return projectChatAudio(mapper, { ...item, text });
+        });
+        sections.push({ source, msg_ref: mapper.toMsgRef(msgId), audio });
+        if (sections.length === 4) break;
+      }
+      return sections;
+    };
+    const currentTranscript = audioSections().find(section => section.source === 'current')?.audio
+      .map(item => item.transcript).filter(Boolean).join('\n');
+    const recallInput = currentTranscript && !meta.spokenTrigger
+      ? { ...inbound, directText: [inbound.directText, currentTranscript].filter(Boolean).join('\n') }
+      : inbound;
+    const recalledMemory = await this.resolveMemorySection(recallInput, actor.displayName, effectiveGroup);
     const memorySection = isPrimary && !isNewSession && recalledMemory && this.primarySession?.lastMemorySection === recalledMemory
       ? undefined
       : recalledMemory;
@@ -549,6 +583,8 @@ export class ConversationLoop {
       riskNote: meta.riskNote,
       assetRefs: meta.assetRefs,
       attachedImageRefs: attachedImages.map(img => img.assetRef),
+      audioContext: audioSections(),
+      spokenTrigger: meta.spokenTrigger,
     });
 
     if (isPrimary && this.primarySession) {

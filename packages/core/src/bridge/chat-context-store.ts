@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import { sanitizeFilenameSegment } from '../infra/sandbox/filename.js';
@@ -406,6 +406,10 @@ export class ChatContextStore {
 
   getMapper(scopeId: string): OpaqueIdMapper {
     return this.getArchive(scopeId).mapper;
+  }
+
+  isMessageRecalled(scopeId: string, messageId: string): boolean {
+    return this.deps.awareness?.isMessageRecalled(scopeId, messageId) ?? false;
   }
 
   private getArchive(scopeId: string): ScopeArchive {
@@ -1026,6 +1030,36 @@ export class ChatContextStore {
     const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relPath);
     await mkdir(path.dirname(absPath), { recursive: true });
     return { absPath, relPath };
+  }
+
+  async stageChatAudio(
+    scopeId: string,
+    filename: string,
+    bytes: Buffer,
+  ): Promise<{ readonly workspace_path: string; readonly bytes: number }> {
+    const sandbox = this.deps.sandbox;
+    if (!sandbox) throw new Error('Sandbox workspace manager is unavailable');
+    if (!bytes.byteLength || bytes.byteLength > MAX_FILE_DOWNLOAD_BYTES) {
+      throw new Error('Audio is empty or exceeds the attachment limit');
+    }
+    const target = await this.ensureWorkspaceInboxPath(scopeId, filename);
+    const existing = await lstat(target.absPath).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    if (existing) {
+      if (!existing.isFile() || existing.size !== bytes.byteLength
+          || !(await readFile(target.absPath)).equals(bytes)) {
+        throw new Error('Audio inbox target already contains different data');
+      }
+    } else {
+      const quota = await sandbox.workspaces.checkQuota(scopeId);
+      if (quota.fileCount >= quota.maxFiles || quota.totalBytes + bytes.byteLength > quota.maxBytes) {
+        throw new Error('Audio exceeds the workspace quota');
+      }
+      await writeFile(target.absPath, bytes, { flag: 'wx', mode: 0o400 });
+    }
+    return { workspace_path: target.relPath, bytes: bytes.byteLength };
   }
 
   private async fetchMediaBytesFromAsset(scopeId: string, asset: StoredAsset, maxBytes: number): Promise<{ buffer: Buffer; contentType?: string }> {

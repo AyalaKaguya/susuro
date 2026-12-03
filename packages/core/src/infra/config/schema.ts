@@ -91,10 +91,19 @@ const GatewayModelSelectionSchema = z.object({
   model: z.string().trim().min(1).max(256).regex(/^[\w./:@-]+$/u),
 }).strict();
 
+const GatewayAsrSchema = z.object({
+  base_url: AcpBaseUrlSchema.refine(value => {
+    const url = URL.parse(value);
+    return url?.protocol === 'http:' && url.pathname === '/'
+      && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  }, 'Use a loopback HTTP origin for audio transcription'),
+}).strict();
+
 export const GatewayModelTomlSchema = z.object({
   decision: GatewayModelSelectionSchema.optional(),
   bert: GatewayModelSelectionSchema.optional(),
   memory: GatewayModelSelectionSchema.optional(),
+  asr: GatewayAsrSchema.optional(),
   providers: z.record(GatewayProviderIdSchema, GatewayProviderSchema).optional(),
 }).strict().superRefine((config, context) => {
   for (const role of ['decision', 'bert', 'memory'] as const) {

@@ -611,6 +611,11 @@ export class AwarenessEngine {
     return this.states.get(scopeId)?.timeline.length ?? 0;
   }
 
+  isMessageRecalled(scopeId: string, messageId: string): boolean {
+    const state = this.states.get(scopeId);
+    return state?.timeline.some(item => item.messageId === messageId && (item.recalled || item.kind === 'recall')) ?? false;
+  }
+
   getTimeline(scopeId: string, limit = 80): GroupTimelineEntry[] {
     const state = this.states.get(scopeId);
     if (!state || state.timeline.length === 0) return [];

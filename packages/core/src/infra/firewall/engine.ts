@@ -228,6 +228,34 @@ export class FirewallEngine {
     return filtered.slice(-safeLimit).reverse();
   }
 
+  filterDerivedText(scopeId: string, text: string): string | undefined {
+    const fw = this.configProvider.getEffectiveGroupConfig(scopeId).firewall;
+    if (!fw.enabled || !fw.inboundEnabled) return text;
+    if (text.length > fw.maxInboundChars && fw.inboundOversizeAction === 'block') return undefined;
+    let result = text.slice(0, fw.maxInboundChars);
+    const fulltextRules = [
+      ...(fw.builtinPromptInjectionGuard ? BUILTIN_PROMPT_INJECTION_RULES : []),
+      ...compilePatterns(fw.inboundDenyPatterns, 'inbound_custom'),
+    ];
+    if (matchPatterns([{ target: 'text', text: result }], fulltextRules).length) {
+      if (fw.promptInjectionAction === 'block') return undefined;
+      if (fw.promptInjectionAction === 'sanitize') {
+        result = replaceAllPatterns(result, fulltextRules, '[已过滤可疑指令]').text;
+      }
+    }
+    if (fw.semanticEnabled && fw.semanticTextEnabled) {
+      const semanticRules = [...BUILTIN_SEMANTIC_TEXT_RULES, ...compilePatterns(fw.semanticDenyTopics, 'semantic_topic')];
+      if (matchPatterns([{ target: 'text', text: result }], semanticRules).length) {
+        if (fw.semanticAction === 'block') return undefined;
+        if (fw.semanticAction === 'sanitize') {
+          result = replaceAllPatterns(result, semanticRules, '[已过滤语义风险]').text;
+        }
+      }
+    }
+    const rewritten = rewriteText(result, compileRewrites(fw.inboundRewriteRules, 'inbound_rewrite'), fw.maxInboundChars);
+    return rewritten.overflow ? undefined : rewritten.text;
+  }
+
   inspectInbound(
     inbound: QQInbound,
     now = Date.now(),
@@ -731,6 +759,7 @@ export class FirewallEngine {
     });
 
     const tMem = Date.now();
+    let memoryInput: QQInbound | undefined;
     if (!fw.memoryIngestEnabled) {
       traces.push({
         stageId: 'memory_ingest',
@@ -744,13 +773,7 @@ export class FirewallEngine {
         },
       });
     } else if (currentInbound.kind === 'message') {
-      if (!options.dryRun && this.memoryIngestHook) {
-        try {
-          this.memoryIngestHook(currentInbound);
-        } catch {
-          // Memory ingestion must never block or fail inbound firewall inspection
-        }
-      }
+      memoryInput = currentInbound;
       traces.push({
         stageId: 'memory_ingest',
         isFirewallStage: false,
@@ -860,6 +883,13 @@ export class FirewallEngine {
     const riskNote = riskNotes.length > 0 ? riskNotes.join(' ') : undefined;
 
     if (!options.dryRun) {
+      if (memoryInput) {
+        try {
+          this.memoryIngestHook?.(memoryInput);
+        } catch {
+          // Memory ingestion must never block or fail inbound firewall inspection.
+        }
+      }
       if (inboundDedupKey !== undefined) {
         this.rememberDedup(this.inboundDedup, inboundDedupKey, now);
       }

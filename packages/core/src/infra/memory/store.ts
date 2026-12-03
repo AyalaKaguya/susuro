@@ -143,6 +143,21 @@ export class MemoryConsolidationStore {
       );
       CREATE INDEX IF NOT EXISTS idx_raw_messages_seq ON memory_raw_messages(dataset_id, seq);
 
+      CREATE TABLE IF NOT EXISTS memory_audio_messages (
+        scope_id TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        sender_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        reply_to TEXT,
+        status TEXT NOT NULL CHECK(status IN ('pending', 'ready', 'failed')),
+        audio_text TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (scope_id, msg_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_audio_scope_time ON memory_audio_messages(scope_id, timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_memory_audio_pending ON memory_audio_messages(status) WHERE status = 'pending';
+
       CREATE TABLE IF NOT EXISTS memory_runs (
         run_id TEXT PRIMARY KEY,
         dataset_id TEXT NOT NULL REFERENCES memory_datasets(dataset_id) ON DELETE CASCADE,
@@ -854,6 +869,66 @@ export class MemoryConsolidationStore {
       'UPDATE memory_raw_messages SET content = ? WHERE dataset_id = ? AND msg_id = ?',
     ).run(cleaned, datasetId, msgId);
     return Number(res.changes) > 0;
+  }
+
+  registerAudioMessage(scopeId: string, message: MemoryRawMessage): void {
+    this.db.prepare(`
+      INSERT INTO memory_audio_messages (scope_id, msg_id, timestamp, sender_id, sender_name, content, reply_to, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+      ON CONFLICT(scope_id, msg_id) DO NOTHING
+    `).run(
+      scopeId, message.msg_id, message.timestamp, message.sender_id, message.sender_name,
+      message.content, message.reply_to ?? null,
+    );
+  }
+
+  private mapAudioMessage(row: Record<string, unknown>) {
+    return {
+      scopeId: String(row.scope_id),
+      message: {
+        msg_id: String(row.msg_id),
+        timestamp: Number(row.timestamp),
+        sender_id: String(row.sender_id),
+        sender_name: String(row.sender_name),
+        content: String(row.content),
+        reply_to: row.reply_to === null ? null : String(row.reply_to),
+      },
+      status: String(row.status) as 'pending' | 'ready' | 'failed',
+      audioText: String(row.audio_text),
+    };
+  }
+
+  getAudioMessage(scopeId: string, msgId: string) {
+    const row = this.db.prepare(
+      'SELECT * FROM memory_audio_messages WHERE scope_id = ? AND msg_id = ?',
+    ).get(scopeId, msgId);
+    return row ? this.mapAudioMessage(row) : undefined;
+  }
+
+  listPendingAudioMessages() {
+    return this.db.prepare(
+      "SELECT * FROM memory_audio_messages WHERE status = 'pending' ORDER BY timestamp ASC",
+    ).all().map(row => this.mapAudioMessage(row));
+  }
+
+  finishAudioMessage(scopeId: string, msgId: string, status: 'ready' | 'failed', audioText: string): void {
+    this.db.prepare(`
+      UPDATE memory_audio_messages SET status = ?, audio_text = ? WHERE scope_id = ? AND msg_id = ?
+    `).run(status, audioText, scopeId, msgId);
+  }
+
+  forgetAudioMessage(scopeId: string, msgId: string): void {
+    this.db.prepare('DELETE FROM memory_audio_messages WHERE scope_id = ? AND msg_id = ?').run(scopeId, msgId);
+  }
+
+  listAudioMessages(scopeId: string, query: string, limit: number) {
+    const normalized = query.trim().toLowerCase();
+    const terms = [...new Set(normalized.split(/\s+/u))].filter(Boolean).slice(0, 8);
+    const conditions = terms.map(() => 'instr(lower(audio_text), ?) > 0').join(' AND ');
+    return this.db.prepare(`
+      SELECT * FROM memory_audio_messages WHERE scope_id = ? ${conditions ? `AND (${conditions})` : ''}
+      ORDER BY timestamp DESC LIMIT ?
+    `).all(scopeId, ...terms, limit).map(row => this.mapAudioMessage(row));
   }
 
   createRunWithBatches(input: {

@@ -97,6 +97,24 @@ export interface MemoryScopeMessagesResponse {
   readonly messages: readonly (MemoryRawMessage & { readonly seq: number; readonly batchId?: string | null })[];
 }
 
+export interface MemoryAudioMessage {
+  readonly message: MemoryRawMessage;
+  readonly status: 'pending' | 'ready' | 'failed';
+  readonly audioText: string;
+  readonly audio: readonly {
+    readonly segmentIndex: number;
+    readonly status: 'pending' | 'ready' | 'failed';
+    readonly text?: string;
+    readonly tags?: readonly string[];
+    readonly durationMs?: number;
+  }[];
+}
+
+export interface MemoryScopeAudioResponse {
+  readonly scopeId: string;
+  readonly messages: readonly MemoryAudioMessage[];
+}
+
 export interface MemoryEpisodeRecord {
   readonly id: string;
   readonly runId: string;
@@ -296,6 +314,7 @@ export interface MemoryRecallTestResponse {
   readonly durationMs: number;
   readonly vectorBackend: 'sqlite-vec' | 'cosine-fallback';
   readonly embeddingMode: 'gateway' | 'local-fallback';
+  readonly audioMessages?: readonly MemoryAudioMessage[];
   readonly episodes: readonly MemoryVectorEpisodeHit[];
   readonly entities: readonly MemoryVectorEntityHit[];
   readonly relations: readonly MemoryRelationRecord[];

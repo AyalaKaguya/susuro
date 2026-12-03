@@ -1,5 +1,17 @@
 # Susuro 非敏感结构化配置（敏感凭据如 ONEBOT_ACCESS_TOKEN 请留在 .env 中）
 
+[qq]
+url = "ws://127.0.0.1:3001/"
+# bot_id = 123456789
+group_ids = []
+private_enabled = false
+# event_url = "ws://127.0.0.1:3002/"
+# read_only_group_ids = []
+# high_priv_qq_set = []
+# action_timeout_ms = 3000
+# reconnect_ms = 1500
+# poke_action = "send_poke"
+
 [acp]
 preset = "codex"
 # 全局 Skills 可在控制台「功用」配置。
@@ -24,9 +36,13 @@ request_timeout_ms = 120000
 # provider = "local"
 # model = "bert-model"
 #
-# [gateway_models.llm]
+# [gateway_models.memory]
 # provider = "local"
-# model = "llm-model"
+# model = "memory-model"
+#
+# 本机音频理解服务也可在控制台「模型」配置。
+# [gateway_models.asr]
+# base_url = "http://127.0.0.1:18082"
 
 [bridge]
 context_max_messages = 20

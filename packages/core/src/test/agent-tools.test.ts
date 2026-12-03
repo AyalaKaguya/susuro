@@ -74,6 +74,112 @@ class MockOneBot extends EventEmitter {
   }
 }
 
+test('AcpBridge reuses asynchronous audio for spoken wake, context and scoped MCP tools', async () => {
+  const baseDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-audio-'));
+  const configPath = path.join(baseDir, 'susuro.toml');
+  let bridge: AcpBridge | undefined;
+  let permission: PermissionEngine | undefined;
+  try {
+    await writeFile(configPath, '[awareness]\nwake_words = ["苏苏洛"]\n');
+    const config = new ConfigService({
+      baseDir,
+      configPath,
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const scopeId = '100000001';
+    const onebot = new MockOneBot();
+    permission = new PermissionEngine(config);
+    const sandbox = new SandboxManager(() => config.get().sandbox);
+    const awareness = new AwarenessEngine(config, onebot as unknown as OneBotClient);
+    const prompts: string[] = [];
+    const mcp: { url?: string; headers?: Record<string, string> } = {};
+    bridge = new AcpBridge(config, onebot as unknown as OneBotClient, {
+      async createSession(options) {
+        const server = options?.mcpServers?.[0];
+        mcp.url = server?.url;
+        mcp.headers = Object.fromEntries(server?.headers.map(header => [header.name, header.value]) ?? []);
+        return { sessionId: 'audio-turn' };
+      },
+      async promptSession(_id, text) {
+        prompts.push(text);
+        return { outputText: 'NO_REPLY', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    }, awareness, permission, sandbox);
+    const statuses = new Map<string, { status: 'pending' | 'ready'; text?: string }>();
+    let waited = false;
+    const wav = Buffer.from('test audio bytes');
+    bridge.setAudioHooks({
+      ingest: inbound => statuses.set(inbound.messageId!, { status: 'pending' }),
+      forget: inbound => statuses.delete(inbound.messageId!),
+      get: (scope, id) => {
+        const status = scope === scopeId ? statuses.get(id) : undefined;
+        return status ? [{ segmentIndex: 0, ...status }] : [];
+      },
+      wait: async (_scope, id) => {
+        waited = true;
+        statuses.set(id, { status: 'ready', text: '稍后完成的录音' });
+      },
+      download: async () => ({ bytes: wav, extension: '.wav' }),
+    });
+    bridge.start();
+    const makeInbound = (id: string, segments: unknown): QQInbound => ({
+      ...parseMessageContent(segments, 100000005),
+      kind: 'message',
+      groupId: scopeId,
+      userId: 20001,
+      botId: 100000005,
+      messageId: id,
+      ts: Date.now(),
+      trust: 'NORMAL',
+    });
+    const clip = makeInbound('43201987', [{ type: 'record', data: { file: 'voice.amr' } }]);
+    onebot.emit('inbound', clip);
+    assert.equal(statuses.get(clip.messageId!)?.status, 'pending');
+    assert.equal(prompts.length, 0);
+    const transcript = '苏苏洛，附近有早餐店吗';
+    statuses.set(clip.messageId!, { status: 'ready', text: transcript });
+    bridge.handleAudioTranscript(clip, transcript);
+    bridge.handleAudioTranscript(clip, transcript);
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => { clearInterval(check); reject(new Error('Audio turn did not run')); }, 3000);
+      const check = setInterval(() => {
+        if (!prompts.length) return;
+        clearInterval(check);
+        clearTimeout(timeout);
+        resolve();
+      }, 5);
+    });
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0]!, /语音转写: 苏苏洛，附近有早餐店吗/u);
+    assert.doesNotMatch(prompts[0]!, /43201987/u);
+    const clipRef = bridge.contextStore.getMapper(scopeId).toMsgRef(clip.messageId!);
+    assert.ok(mcp.url && mcp.headers);
+    const tool = (name: string, args: Record<string, unknown>) =>
+      callMcpHttp(mcp.url!, mcp.headers!, 'tools/call', { name, arguments: args }, bridge?.chatMcp);
+    statuses.set(clip.messageId!, { status: 'pending' });
+    const waitedResult = await tool('get_chat_audio', { msg_ref: clipRef, wait_ms: 100 });
+    assert.ok(waited);
+    assert.match(JSON.stringify(waitedResult.body), /稍后完成的录音/u);
+    const download = await tool('download_chat_audio', { msg_ref: clipRef, segment_index: 0 });
+    assert.match(JSON.stringify(download.body), /inbox\/m\d+-audio-0\.wav/u);
+    assert.deepEqual(await readFile(await sandbox.resolveSafePath(scopeId, `inbox/${clipRef}-audio-0.wav`)), wav);
+    onebot.emit('inbound', { ...clip, kind: 'recall' });
+    const denied = await tool('get_chat_audio', { msg_ref: clipRef });
+    assert.match(JSON.stringify(denied.body), /"isError":true/u);
+  } finally {
+    await bridge?.stop();
+    await permission?.audit.flush();
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
 async function callMcpHttp(
   url: string,
   headers: Record<string, string>,

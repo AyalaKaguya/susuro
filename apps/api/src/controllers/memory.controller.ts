@@ -63,6 +63,11 @@ export class MemoryController {
     return this.memoryLab.getScopeMessages(scopeId, batchId);
   }
 
+  @Get('scopes/:scopeId/audio')
+  getAudio(@Param('scopeId') scopeId: string, @Query('q') query = '') {
+    return this.memoryLab.listScopeAudio(scopeId, query);
+  }
+
   @Get('scopes/:scopeId/episodes')
   getEpisodes(@Param('scopeId') scopeId: string, @Query('batchId') batchId?: string) {
     return this.memoryLab.getScopeEpisodes(scopeId, batchId);

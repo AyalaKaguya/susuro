@@ -1,20 +1,24 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import type { AcpDriver } from '../acp/client.js';
 import type { ConfigService } from '../infra/config/service.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
+import { findWakeWord } from '../infra/awareness/wake-words.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
 import type { PermissionEngine } from '../infra/permission/engine.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
 import type { OneBotClient, QQAction, QQActionResult, QQObservedFileUpload } from '../onebot/client.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
-import { numericId, positiveId } from '../onebot/protocol.js';
+import { numericId, parseMessageContent, positiveId } from '../onebot/protocol.js';
+import type { ChatAudioHooks } from './audio.js';
 import { ChatContextStore } from './chat-context-store.js';
 import { ChatMcpServer } from './chat-mcp-server.js';
 import { countVisibleChars } from './reply-format.js';
 import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import {
   ConversationLoop,
+  type InboundTurnMeta,
   type LoopStatus,
   type MemoryRecallProvider,
 } from './conversation-loop.js';
@@ -23,6 +27,7 @@ import {
 const PENDING_REACTION_EMOJI_ID = '481';
 const TYPING_CHARS_PER_SECOND = 8;
 const TEXT_SEND_PAUSE_MS = 3000;
+const MAX_PENDING_AUDIO_WAKES = 500;
 
 function splitMessageChunks(text: string, maxChars: number): string[] {
   const normalized = text.trim();
@@ -62,6 +67,11 @@ export class AcpBridge {
   private sendLifetime = new AbortController();
   private memoryRecallProvider?: MemoryRecallProvider;
   private scheduledTaskHooks?: ScheduledTaskHooks;
+  private audioHooks?: ChatAudioHooks;
+  private readonly pendingAudioWakes = new Map<string, {
+    readonly inbound: QQInbound;
+    readonly meta: InboundTurnMeta;
+  }>();
   readonly contextStore: ChatContextStore;
   readonly chatMcp: ChatMcpServer;
 
@@ -83,6 +93,12 @@ export class AcpBridge {
       sandbox,
     });
     this.chatMcp = new ChatMcpServer(this.contextStore, {
+      getAudioHooks: () => this.audioHooks,
+      canAccessAudio: (scopeId, actor, download) => {
+        if (!actor || actor.scopeId !== scopeId || this.sendLifetime.signal.aborted) return false;
+        const access = this.permission.resolvePermissions(actor);
+        return access.role !== 'blocked' && (!download || access.sandboxLevel !== 'none');
+      },
       canRecallMemory: scopeId => Boolean(this.memoryRecallProvider)
         && this.configService.getEffectiveGroupConfig(scopeId).firewall.memoryRecallEnabled,
       recallMemory: req => this.memoryRecallProvider?.(req) ?? Promise.resolve(null),
@@ -120,6 +136,27 @@ export class AcpBridge {
     this.inboundHandler = inbound => this.handleInbound(inbound);
     this.fileUploadHandler = upload => {
       this.contextStore.recordGroupFileUpload(upload);
+      if (!this.audioHooks) return;
+      const cfg = this.configService.get();
+      const group = positiveId(upload.groupId);
+      if (!group || !cfg.qq.groupIds.includes(group) || upload.userId === cfg.qq.botId) return;
+      const content = parseMessageContent([{ type: 'file', data: {
+        name: upload.name, file_id: upload.fileId, busid: upload.busid, size: upload.size, url: upload.url,
+      } }], cfg.qq.botId);
+      if (!content.audios.length) return;
+      const uploadID = createHash('sha256')
+        .update(JSON.stringify([upload.groupId, upload.fileId ?? upload.url ?? [upload.userId, upload.name, upload.ts]]))
+        .digest('hex').slice(0, 24);
+      this.handleInbound({
+        ...content,
+        kind: 'message',
+        groupId: upload.groupId,
+        messageId: `upload-${uploadID}`,
+        userId: upload.userId,
+        botId: cfg.qq.botId,
+        ts: upload.ts,
+        trust: 'NORMAL',
+      }, true);
     };
   }
 
@@ -137,6 +174,7 @@ export class AcpBridge {
   async stop(): Promise<void> {
     this.sendLifetime.abort();
     this.textSendQueues.clear();
+    this.pendingAudioWakes.clear();
     this.onebot.off('inbound', this.inboundHandler);
     this.onebot.off('file_upload', this.fileUploadHandler);
     await Promise.all([...this.loops.values()].map(loop => loop.stop()));
@@ -148,6 +186,54 @@ export class AcpBridge {
 
   setMemoryRecallProvider(provider?: MemoryRecallProvider): void {
     this.memoryRecallProvider = provider;
+  }
+
+  setAudioHooks(hooks?: ChatAudioHooks): void {
+    this.audioHooks = hooks;
+    this.pendingAudioWakes.clear();
+  }
+
+  filterAudioText(scopeId: string, text: string): string | undefined {
+    return this.firewall.filterDerivedText(scopeId, text);
+  }
+
+  handleAudioTranscript(inbound: QQInbound, text: string, final = true): void {
+    if (!inbound.messageId) return;
+    const key = `${inbound.groupId}:${inbound.messageId}`;
+    const pending = this.pendingAudioWakes.get(key);
+    if (final) this.pendingAudioWakes.delete(key);
+    if (!pending || !text.trim() || this.sendLifetime.signal.aborted
+        || this.contextStore.isMessageRecalled(inbound.groupId, inbound.messageId)) return;
+
+    const cfg = this.configService.get();
+    const group = positiveId(pending.inbound.groupId);
+    if (!group || !cfg.qq.groupIds.includes(group)) return;
+    const effective = this.configService.getEffectiveGroupConfig(pending.inbound.groupId);
+    if (!findWakeWord(text, effective.awareness)) return;
+    this.pendingAudioWakes.delete(key);
+    const now = Date.now();
+    const verdict = this.awareness.evaluateIntervention(
+      { ...pending.inbound, directText: text },
+      { isReplyToBot: false, now },
+    );
+    if (verdict.mode !== 'name_mention' || !pending.meta.actor
+        || !this.permission.checkTrigger(pending.meta.actor, verdict.mode, now).allowed) return;
+    const limit = Math.min(4000, effective.firewall.maxInboundChars);
+    let excerpt = text;
+    if (text.length > limit) {
+      const wakeIndex = text.toLowerCase().indexOf(verdict.wakeWord?.word.toLowerCase() ?? '');
+      const start = Math.max(0, Math.min(wakeIndex - Math.floor(limit / 3), text.length - limit));
+      excerpt = `${start > 0 ? '…' : ''}${text.slice(start, start + limit)}${start + limit < text.length ? '…' : ''}`;
+    }
+    const trigger = { ...pending.inbound, directText: excerpt, text: excerpt };
+    this.getOrCreateLoop(trigger.groupId).enqueueInbound(trigger, {
+      ...pending.meta,
+      allowSilentSkip: verdict.allowSilentSkip,
+      nameMention: true,
+      wakeWord: verdict.wakeWord,
+      spokenTrigger: true,
+      alreadyRecorded: true,
+    });
   }
 
   setScheduledTaskHooks(hooks?: ScheduledTaskHooks): void {
@@ -204,6 +290,7 @@ export class AcpBridge {
           mapper: this.contextStore.getMapper(scopeId),
           chatMcp: this.chatMcp,
           contextStore: this.contextStore,
+          getAudioHooks: () => this.audioHooks,
           recallMemory: req => (this.memoryRecallProvider ? this.memoryRecallProvider(req) : Promise.resolve(null)),
           getEffectiveConfig: scope => this.configService.getEffectiveGroupConfig(scope),
           getSessionModelOverrides: scope => this.configService.get().groups[scope]?.acp,
@@ -215,7 +302,11 @@ export class AcpBridge {
     return loop;
   }
 
-  private handleInbound(rawInbound: QQInbound): void {
+  private handleInbound(rawInbound: QQInbound, uploadedAudio = false): void {
+    if (rawInbound.kind === 'recall' && rawInbound.messageId) {
+      this.pendingAudioWakes.delete(`${rawInbound.groupId}:${rawInbound.messageId}`);
+      this.audioHooks?.forget?.(rawInbound);
+    }
     const replyText = rawInbound.replyToMsgId
       ? this.awareness.extractReplyChain(rawInbound.groupId, rawInbound.replyToMsgId, 1)[0]?.text
       : undefined;
@@ -246,12 +337,9 @@ export class AcpBridge {
     const isReplyToBot = Boolean(
       inbound.replyToMsgId && this.onebot.isOwnMessage(inbound.groupId, inbound.replyToMsgId),
     );
-    const intervention = this.awareness.evaluateIntervention(inbound, { isReplyToBot });
-
-    if (!intervention.trigger || intervention.mode === 'none') {
-      loop.recordPassiveMessage(inbound, displayName);
-      return;
-    }
+    const intervention = uploadedAudio
+      ? { trigger: false, mode: 'none' as const, reason: 'audio_upload', allowSilentSkip: false, wakeWord: undefined }
+      : this.awareness.evaluateIntervention(inbound, { isReplyToBot });
 
     const memberProfile = this.awareness.roster.getMember(inbound.groupId, inbound.userId);
     const actor: ActorIdentity = {
@@ -260,6 +348,26 @@ export class AcpBridge {
       qqRole: inbound.sender?.role ?? memberProfile?.role,
       displayName,
     };
+
+    if (this.audioHooks && actorRole !== 'blocked' && inbound.messageId && inbound.audios?.length) {
+      if (!uploadedAudio && !intervention.trigger && !inbound.groupId.startsWith('private:')) {
+        const key = `${inbound.groupId}:${inbound.messageId}`;
+        this.pendingAudioWakes.set(key, {
+          inbound,
+          meta: { actor, assetRefs: recorded.assetRefs, riskNote: fwVerdict.riskNote, groupPrompt: fwVerdict.groupPrompt },
+        });
+        if (this.pendingAudioWakes.size > MAX_PENDING_AUDIO_WAKES) {
+          const oldest = this.pendingAudioWakes.keys().next().value;
+          if (oldest !== undefined) this.pendingAudioWakes.delete(oldest);
+        }
+      }
+      this.audioHooks.ingest?.(inbound);
+    }
+
+    if (!intervention.trigger || intervention.mode === 'none') {
+      loop.recordPassiveMessage(inbound, displayName);
+      return;
+    }
 
     const permCheck = this.permission.checkTrigger(actor, intervention.mode, inbound.ts);
     if (!permCheck.allowed) {

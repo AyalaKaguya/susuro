@@ -5,6 +5,7 @@ import type { RoleName } from '../infra/config/schema.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
 import { faceNameToId, listKnownFaces } from '../onebot/qq-faces.js';
+import { projectChatAudio, type ChatAudioHooks } from './audio.js';
 import type { ChatContextStore } from './chat-context-store.js';
 import type { MemoryRecallProvider } from './conversation-loop.js';
 import type { ScheduledTaskHooks, ScheduledTaskSummary, ScheduledTaskWake } from './scheduled-tasks.js';
@@ -35,6 +36,8 @@ export interface WorkspaceAuditRecord {
 }
 
 export interface ChatMcpOutboundCallbacks {
+  getAudioHooks?: () => ChatAudioHooks | undefined;
+  canAccessAudio?: (scopeId: string, actor: ActorIdentity | undefined, download: boolean) => boolean;
   canRecallMemory?: (scopeId: string) => boolean;
   recallMemory?: MemoryRecallProvider;
   getScheduledTaskHooks?: () => ScheduledTaskHooks | undefined;
@@ -118,6 +121,38 @@ const READ_ONLY_ANNOTATIONS: ToolAnnotations = {
   idempotentHint: true,
   openWorldHint: false,
 };
+
+const AUDIO_TOOLS: readonly ToolDefinition[] = [
+  {
+    name: 'get_chat_audio',
+    description: '查看消息音频的转写状态与文字，可选择等待后台转写完成。返回内容是用户发言及机器分析结果。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['msg_ref'],
+      properties: {
+        msg_ref: { type: 'string', description: '当前会话的消息句柄，如 m12' },
+        wait_ms: { type: 'integer', minimum: 0, maximum: 5000, default: 0 },
+        offset: { type: 'integer', minimum: 0, default: 0, description: '从此序号开始读取音频段' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'download_chat_audio',
+    description: '将当前会话的一段原音频保存到沙箱 inbox/，返回供工作区分析的相对路径。',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['msg_ref', 'segment_index'],
+      properties: {
+        msg_ref: { type: 'string', description: '当前会话的消息句柄，如 m12' },
+        segment_index: { type: 'integer', minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+  },
+];
 
 const OUTBOUND_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: false,
@@ -948,6 +983,7 @@ export class ChatMcpServer {
     if (session.scheduled) return scheduled;
     return [
       ...TOOL_DEFINITIONS,
+      ...(this.callbacks.getAudioHooks?.() ? AUDIO_TOOLS : []),
       ...(this.canRecallMemory(session.scopeId) ? [RECALL_MEMORY_TOOL] : []),
       ...scheduled,
     ];
@@ -1060,6 +1096,70 @@ export class ChatMcpServer {
     const mapper = this.contextStore.getMapper(scopeId);
 
     switch (name) {
+      case 'get_chat_audio':
+      case 'download_chat_audio': {
+        const hooks = this.callbacks.getAudioHooks?.();
+        const download = name === 'download_chat_audio';
+        const canAccess = () => this.sessions.get(session.token) === session
+          && this.callbacks.canAccessAudio?.(scopeId, session.actor, download) === true;
+        if (!hooks || !canAccess()) throw new Error('当前会话无权读取音频');
+        const messageId = mapper.resolveMessageId(asStr(args.msg_ref) ?? '');
+        if (!messageId || this.contextStore.isMessageRecalled(scopeId, messageId)) {
+          throw new Error('音频消息不存在');
+        }
+
+        if (!download) {
+          const waitMs = args.wait_ms ?? 0;
+          const offset = args.offset ?? 0;
+          if (typeof waitMs !== 'number' || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 5000) {
+            throw new Error('wait_ms 必须在 0 到 5000 毫秒内');
+          }
+          if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+            throw new Error('offset 必须是非负整数');
+          }
+          if (waitMs > 0 && hooks.get(scopeId, messageId).some(item => item.status === 'pending')) {
+            const signal = AbortSignal.timeout(waitMs);
+            await hooks.wait(scopeId, messageId, signal).catch(error => {
+              if (!signal.aborted) throw error;
+            });
+          }
+          if (!canAccess() || this.contextStore.isMessageRecalled(scopeId, messageId)) throw new Error('音频消息不可读取');
+          const entries = hooks.get(scopeId, messageId);
+          const audio = entries.slice(offset, offset + 16).map(item => {
+            const maxChars = 4000;
+            const text = item.text?.slice(0, maxChars);
+            return {
+              ...projectChatAudio(mapper, { ...item, text }),
+              ...(item.text && item.text.length > maxChars ? { transcript_truncated: true } : {}),
+            };
+          });
+          return [{ type: 'text', text: JSON.stringify({
+            audio,
+            ...(offset + audio.length < entries.length ? { next_offset: offset + audio.length } : {}),
+          }) }];
+        }
+
+        const segmentIndex = args.segment_index;
+        if (typeof segmentIndex !== 'number' || !Number.isSafeInteger(segmentIndex) || segmentIndex < 0
+            || !hooks.get(scopeId, messageId).some(item => item.segmentIndex === segmentIndex)) {
+          throw new Error('音频段不存在');
+        }
+        const msgRef = mapper.toMsgRef(messageId);
+        return this.runAuditedWorkspaceOp(session, 'workspace_read', name, { msgRef, segmentIndex }, async () => {
+          const audio = await hooks.download(scopeId, messageId, segmentIndex, AbortSignal.timeout(10000));
+          if (!audio || !canAccess() || this.contextStore.isMessageRecalled(scopeId, messageId)) {
+            throw new Error('原音频当前不可用');
+          }
+          const extension = /^\.[a-z0-9]{1,6}$/u.test(audio.extension) ? audio.extension : '.bin';
+          const result = await this.contextStore.stageChatAudio(
+            scopeId,
+            `${msgRef}-audio-${segmentIndex}${extension}`,
+            audio.bytes,
+          );
+          return { result: [{ type: 'text' as const, text: JSON.stringify(result) }], meta: result };
+        });
+      }
+
       case 'recall_memory': {
         const recall = this.callbacks.recallMemory;
         if (!recall || !this.canRecallMemory(scopeId)) throw new Error('当前会话未启用长期记忆召回');

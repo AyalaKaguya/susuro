@@ -25,6 +25,7 @@ import {
   GatewayModelTomlSchema,
   OUTBOUND_STAGE_IDS,
   OneBotClient,
+  ONEBOT_MAX_MESSAGE_SEGMENTS,
   PermissionEngine,
   SandboxManager,
   StdioAcpClient,
@@ -72,6 +73,7 @@ import type {
   MessageTrafficResponse,
 } from '@susuro/contracts';
 import { readTrafficBackfill } from './traffic-backfill.js';
+import { AudioPipeline, audioMessageId } from './audio-pipeline.js';
 import { MessageTrafficStore, TRAFFIC_RETENTION_MS, trafficMessageKey, type TrafficSample } from './traffic-store.js';
 
 export type { ConsoleStreamEvent };
@@ -212,6 +214,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   readonly sandbox: SandboxManager;
   readonly acp: StdioAcpClient;
   readonly bridge: AcpBridge;
+  readonly audio: AudioPipeline;
+  private unsubscribeAudio?: () => void;
 
   private static readonly INBOUND_SSE_COALESCE_MS = 350;
 
@@ -249,6 +253,12 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     const initial = this.configService.get();
 
     this.onebot = new OneBotClient(initial.qq);
+    this.audio = new AudioPipeline(
+      path.join(this.rootDir, '.run', 'audio', 'jobs.sqlite'),
+      this.onebot,
+      () => this.configService.get().gatewayModels.asr?.base_url,
+      (scope, text) => this.bridge.filterAudioText(scope, text),
+    );
     this.permission = new PermissionEngine(this.configService);
     this.firewall = new FirewallEngine(this.configService, this.permission.audit, undefined, event => {
       if (event.direction === 'inbound') {
@@ -295,6 +305,23 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleInit(): Promise<void> {
+    this.audio.start();
+    this.bridge.setAudioHooks({
+      ingest: inbound => { this.audio.register(inbound); },
+      get: (scope, message) => this.audio.get(scope, message),
+      forget: inbound => this.audio.forget(inbound),
+      wait: (scope, message, signal) => this.audio.wait(scope, message, signal),
+      download: (scope, message, segment, signal) => this.audio.download(scope, message, segment, signal),
+    });
+    this.unsubscribeAudio = this.audio.subscribe(inbound => {
+      if (inbound.kind !== 'message') return;
+      const clips = this.audio.get(inbound.groupId, audioMessageId(inbound))
+        .filter(entry => entry.segmentIndex < ONEBOT_MAX_MESSAGE_SEGMENTS);
+      const transcript = clips.filter(entry => entry.status === 'ready' && entry.text)
+        .map(entry => entry.text)
+        .join('\n');
+      this.bridge.handleAudioTranscript(inbound, transcript, !clips.some(entry => entry.status === 'pending'));
+    });
     await this.initializeTraffic();
     this.configService.startWatch();
     this.bridge.start();
@@ -314,6 +341,9 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       this.inboundCoalesceTimer = undefined;
     }
     this.configService.stopWatch();
+    this.unsubscribeAudio?.();
+    await this.audio.stop();
+    this.bridge.setAudioHooks(undefined);
     if (this.bridgeStarted) {
       await this.bridge.stop();
       this.bridgeStarted = false;
@@ -751,7 +781,12 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
 
   private parseGatewayModelSettings(body: unknown): GatewayModelConfig {
     const result = GatewayModelTomlSchema.safeParse(body);
-    if (!result.success) throw new UnprocessableEntityException('网关模型配置无效，请检查模型和 Provider');
+    if (!result.success) {
+      if (result.error.issues.some(issue => issue.path[0] === 'asr')) {
+        throw new UnprocessableEntityException('音频转写需要本机 HTTP 服务地址，例如 http://127.0.0.1:18082');
+      }
+      throw new UnprocessableEntityException('网关模型配置无效，请检查模型和 Provider');
+    }
     return result.data;
   }
 

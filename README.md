@@ -54,7 +54,7 @@ pnpm test
 
 ## 运行
 
-首次配置时，将 `.env.example` 和 `susuro.example.toml` 分别复制为 `.env` 和 `susuro.toml`，再填写 OneBot 凭据、QQ 群白名单及其他部署设置。Git 会忽略这两个本地配置文件和 `.run/` 运行数据目录。
+首次配置时，将 `.env.example` 和 `susuro.example.toml` 分别复制为 `.env` 和 `susuro.toml`。在 `.env` 填写 OneBot 凭据，在 `susuro.toml` 的 `[qq]` 设置 OneBot 地址、机器人 QQ 号和群白名单。Git 会忽略这两个本地配置文件和 `.run/` 运行数据目录。
 
 ### 1. 独立 Bot（`@susuro/bot`）
 
@@ -86,6 +86,16 @@ pnpm start:api
 # 2. 另开终端启动 Next.js 控制台（127.0.0.1:3000，开发可用 pnpm dev:web）
 pnpm start:web
 ```
+
+## 本机语音转写
+
+本机部署由 `project/infra/asr` 管理。在控制台「模型 → 音频理解（ASR）」填写 `http://127.0.0.1:18082` 并保存，同时确保 `ffmpeg` 可用。地址保存到 `susuro.toml` 的 `[gateway_models.asr]`，保存后直接生效。留空会暂停转写，已有结果仍可查询。
+
+该服务的 `POST /transcribe` 接收 16 kHz 单声道 PCM16 WAV，并返回包含 `text` 和可选 `tags` 的 JSON。来自 OneBot 的语音和音频文件进入异步队列，同一条音频的转写与声音标签供对话和记忆共用。
+
+对话开始时可使用已就绪的转写。音频仍在排队时，Agent 可调用 `get_chat_audio` 查看状态或限时等待。需要代码分析时，`download_chat_audio` 按消息句柄把 OneBot 仍能取回的音频暂存到会话工作区。群语音转写命中现有唤醒词时，可以触发对话。
+
+开启记忆摄取的会话可以通过记忆召回测试检索转写和声音标签。控制台 API 的 `GET /api/memory/scopes/:scopeId/audio?q=...` 也提供按会话查询，包括处理状态。队列保存结果及音频来源。当前模型推理在本机完成，转写文本会随对话或记忆梳理送往相应的已配置模型。
 
 ## 许可证
 

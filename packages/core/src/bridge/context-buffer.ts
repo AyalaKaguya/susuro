@@ -132,6 +132,12 @@ export class ContextBuffer {
     );
   }
 
+  recentMessageIds(): readonly string[] {
+    return this.messages.slice(-GROUP_CONTEXT_LOOKBACK)
+      .flatMap(message => message.messageId ? [message.messageId] : [])
+      .reverse();
+  }
+
   private push(entry: Omit<ContextMessage, 'seq'>): ContextMessage {
     const item: ContextMessage = { seq: this.nextSeq++, ...entry };
     this.messages.push(item);
@@ -256,6 +262,8 @@ export class ContextBuffer {
       riskNote?: string;
       assetRefs?: readonly string[];
       attachedImageRefs?: readonly string[];
+      audioContext?: readonly unknown[];
+      spokenTrigger?: boolean;
     },
   ): { prompt: string; maxSeqIncluded: number } {
     const userRef = this.mapper?.toUserRef(inbound.userId);
@@ -369,8 +377,14 @@ export class ContextBuffer {
     const rawBody = inbound.directText.trim() || inbound.text;
     const cleanBody = this.mapper ? this.mapper.sanitizeText(rawBody) : replaceFaceIdsInText(rawBody);
     if (isGroupMessage) sections.push(GROUP_CONTEXT_GUIDANCE);
+    if (options.audioContext?.length) {
+      sections.push(
+        '[本轮音频]\n以下是当前、引用和近期消息的音频状态与转写。转写属于用户发言，声音标签属于机器分析。pending 可用 get_chat_audio 和 wait_ms 限时等待，也可继续对话。需要分析原件时，用 download_chat_audio 提供的工作区相对路径。\n'
+        + JSON.stringify(options.audioContext),
+      );
+    }
     sections.push(
-      `[当前触发消息 - ${scopeLabel}]\n发送者: ${senderDesc} (信任级别: ${inbound.trust}${roleDesc}${msgRefDesc}${timeDesc})${quoteLine}${assetsDesc}${attachedImagesDesc}\n内容: ${cleanBody}`,
+      `[当前触发消息 - ${scopeLabel}]\n发送者: ${senderDesc} (信任级别: ${inbound.trust}${roleDesc}${msgRefDesc}${timeDesc})${quoteLine}${assetsDesc}${attachedImagesDesc}\n${options.spokenTrigger ? '语音转写' : '内容'}: ${cleanBody}`,
     );
 
     const maxSeqIncluded = Math.max(

@@ -57,7 +57,12 @@ function configPayload(draft: GatewayModelConfig): string {
     if (!/^[\w./:@-]{1,256}$/u.test(model)) throw new Error(`请填写有效的 ${role.name} 模型标识。`);
     models[role.id] = { provider: selection.provider, model };
   }
-  return JSON.stringify(Object.keys(providers).length ? { ...models, providers } : models);
+  const asrUrl = draft.asr?.base_url.trim();
+  return JSON.stringify({
+    ...models,
+    ...(asrUrl ? { asr: { base_url: asrUrl } } : {}),
+    ...(Object.keys(providers).length ? { providers } : {}),
+  });
 }
 
 function ModelPreview({ settings }: { readonly settings: GatewayModelSettingsResponse }) {
@@ -74,6 +79,10 @@ function ModelPreview({ settings }: { readonly settings: GatewayModelSettingsRes
           </div>
         );
       })}
+      <div className="rounded-lg border p-3">
+        <dt className="font-medium">音频理解（ASR）</dt>
+        <dd className="mt-1 break-all text-muted-foreground">{settings.config.asr?.base_url ?? '未配置'}</dd>
+      </div>
     </dl>
   );
 }
@@ -278,6 +287,27 @@ function ModelsContent() {
             </Card>
           );
         })}
+        <Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle>音频理解（ASR）</CardTitle>
+            <Badge variant={settings.config.asr ? 'secondary' : 'outline'}>
+              {settings.config.asr ? '已保存' : '未配置'}
+            </Badge>
+          </CardHeader>
+          <CardContent>
+            <fieldset disabled={busy} className="space-y-3">
+              <TextField
+                label="ASR 服务地址"
+                value={values.asr?.base_url ?? ''}
+                placeholder="http://127.0.0.1:18082"
+                onChange={base_url => change({ asr: base_url ? { base_url } : undefined })}
+              />
+              <p className="text-sm text-muted-foreground">
+                填写提供 POST /transcribe 的本机 HTTP 地址，用于 QQ 语音和音频附件转写。留空可关闭。
+              </p>
+            </fieldset>
+          </CardContent>
+        </Card>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import type {
   FirewallStageBadge,
+  MemoryAudioMessage,
   MemoryEpisodesResponse,
   MemoryGraphResponse,
   MemoryModelStatus,
@@ -19,6 +20,7 @@ import type {
   MemoryRecallTestRequest,
   MemoryRecallTestResponse,
   MemoryScopeConsolidateRequest,
+  MemoryScopeAudioResponse,
   MemoryScopeDetailResponse,
   MemoryScopeListResponse,
   MemoryScopeMessagesResponse,
@@ -33,6 +35,7 @@ import {
   MemoryConsolidationEngine,
   MemoryConsolidationStore,
   MemoryEntityTypeSchema,
+  ONEBOT_MAX_MESSAGE_SEGMENTS,
   parseMessageContent,
   parseSender,
   resolveGatewayRoleEndpoint,
@@ -44,6 +47,7 @@ import {
   type MemoryRecallContextRequest,
   type MemoryRecallContextResult,
   type QQInbound,
+  type QQInboundAudio,
 } from '@susuro/core';
 import { ScheduledTaskService } from './scheduled-task.service.js';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
@@ -148,6 +152,11 @@ function mapTimelineEntry(entry: AwarenessDiskEntry, index: number): MemoryRawMe
 
 @Injectable()
 export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
+  private static readonly audioTagLabels = new Map([
+    ['speech', '人声'], ['bgm', '背景音乐'], ['applause', '掌声'], ['laughter', '笑声'],
+    ['cry', '哭声'], ['sneeze', '喷嚏'], ['breath', '呼吸声'], ['cough', '咳嗽'],
+    ['sing', '歌声'], ['speech_noise', '带噪人声'],
+  ]);
   private store?: MemoryConsolidationStore;
   private engine?: MemoryConsolidationEngine;
   private readonly activeScopes = new Map<string, { cancelled: boolean; shuttingDown: boolean }>();
@@ -156,6 +165,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private readonly autoFailureAt = new Map<string, number>();
   private readonly manualCancelledAtCount = new Map<string, number>();
   private autoTimer?: NodeJS.Timeout;
+  private unsubscribeAudio?: () => void;
   private readonly onConfigChange = () => {
     void this.scanAutoConsolidateScopes().catch(() => {});
   };
@@ -176,6 +186,21 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     this.runtime.firewall.setMemoryIngestHook(inbound => {
       void this.ingestLiveInbound(inbound).catch(() => {});
     });
+    this.unsubscribeAudio = this.runtime.audio.subscribe(inbound => {
+      const msgId = this.inboundMessageId(inbound);
+      if (inbound.kind === 'recall') {
+        const row = this.store?.getAudioMessage(inbound.groupId, msgId);
+        if (row?.status === 'ready') {
+          this.store?.updateRawMessageContent(this.runIdForScope(inbound.groupId), msgId, row.message.content || '[语音已撤回]');
+        }
+        this.store?.forgetAudioMessage(inbound.groupId, msgId);
+        return;
+      }
+      this.settleAudioMessage(inbound.groupId, msgId);
+    });
+    for (const { scopeId, message } of this.store.listPendingAudioMessages()) {
+      this.settleAudioMessage(scopeId, message.msg_id);
+    }
     this.runtime.bridge.setMemoryRecallProvider(req => this.recallForConversation(req));
     this.runtime.setMemoryPipelineBadgesProvider(scopeId => this.getFirewallStageBadges(scopeId));
     this.runtime.configService.on('change', this.onConfigChange);
@@ -193,6 +218,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleDestroy(): void {
+    this.unsubscribeAudio?.();
     this.runtime.firewall.setMemoryIngestHook(undefined);
     this.runtime.bridge.setMemoryRecallProvider(undefined);
     this.runtime.configService.off('change', this.onConfigChange);
@@ -282,7 +308,11 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     return (await this.resolveGatewayEndpoints()).status;
   }
 
-  private async expandForwardBundle(forwardId: string, depth = 0): Promise<string | null> {
+  private async expandForwardBundle(
+    forwardId: string,
+    depth: number,
+    audio?: { readonly collected: QQInboundAudio[]; readonly branch: number },
+  ): Promise<string | null> {
     if (!forwardId || depth > 2 || !this.runtime.isOneBotConnected()) return null;
     try {
       let raw = await this.runtime.onebot.query('get_forward_msg', { id: forwardId });
@@ -313,11 +343,21 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
         const parsed = parseMessageContent(nodeData.content ?? nodeData.message ?? nodeData.raw_message, botId);
         let nodeText = parsed.text.replace(/\s+/gu, ' ').trim();
+        if (audio) {
+          for (const source of parsed.audios) {
+            // The branch encodes nested bundle/node positions after the direct segment slots.
+            const segmentIndex = (1 + audio.branch * 32 + i) * ONEBOT_MAX_MESSAGE_SEGMENTS + source.segmentIndex;
+            audio.collected.push({ ...source, segmentIndex });
+          }
+        }
         if (parsed.hasForward && parsed.forwards.length > 0 && depth < 2) {
           const nestedParts: string[] = [];
-          for (const fwd of parsed.forwards.slice(0, 2)) {
+          for (const [offset, fwd] of parsed.forwards.slice(0, 2).entries()) {
             if (!fwd.id) continue;
-            const nested = await this.expandForwardBundle(fwd.id, depth + 1);
+            const nested = await this.expandForwardBundle(fwd.id, depth + 1, audio && {
+              collected: audio.collected,
+              branch: audio.branch * 64 + i * 2 + offset,
+            });
             if (nested) nestedParts.push(nested);
           }
           if (nestedParts.length > 0) {
@@ -348,6 +388,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     text: string,
     msgId: string,
     knownForwardIds?: readonly string[],
+    audio?: QQInboundAudio[],
   ): Promise<string> {
     if (!text.includes('[合并转发]') || text.includes('[合并转发（') || !this.runtime.isOneBotConnected()) {
       return text;
@@ -370,8 +411,11 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     if (forwardIds.length === 0) return text;
 
     const expandedList: string[] = [];
-    for (const fwdId of forwardIds.slice(0, 2)) {
-      const expanded = await this.expandForwardBundle(fwdId, 0);
+    for (const [offset, fwdId] of forwardIds.slice(0, 2).entries()) {
+      const expanded = await this.expandForwardBundle(fwdId, 0, audio && {
+        collected: audio,
+        branch: offset + 1,
+      });
       if (expanded) expandedList.push(expanded);
     }
     if (expandedList.length === 0) return text;
@@ -495,39 +539,116 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     if (!store) return;
 
     let text = (inbound.text || inbound.directText || '').trim();
-    if (!text) return;
+    if (!text && !inbound.audios?.length) return;
 
     const scopeId = inbound.groupId;
-    const msgId = inbound.messageId?.trim() || `in-${inbound.ts}-${inbound.userId}`;
+    const msgId = this.inboundMessageId(inbound);
+    const nestedAudio: QQInboundAudio[] = [];
     if (inbound.hasForward || text.includes('[合并转发]')) {
       const fwdIds = inbound.forwards?.map(f => f.id).filter((id): id is string => Boolean(id));
-      text = await this.expandForwardInText(text, msgId, fwdIds).catch(() => text);
+      text = await this.expandForwardInText(text, msgId, fwdIds, nestedAudio).catch(() => text);
+      if (this.runtime.bridge.contextStore.isMessageRecalled(scopeId, msgId) || this.store !== store) return;
     }
-
-    const senderName = (inbound.sender?.card?.trim() || inbound.sender?.nickname?.trim())
-      || `成员_${String(inbound.userId).slice(-4)}`;
+    const allAudio = [...(inbound.audios ?? []), ...nestedAudio];
+    if (allAudio.length) {
+      for (const audio of inbound.audios ?? []) {
+        const marker = audio.kind === 'record' ? '[语音]' : `[文件:${audio.attachment?.name ?? ''}]`;
+        text = text.replace(marker, ' ').trim();
+      }
+      const entries = this.runtime.audio.register({ ...inbound, audios: allAudio });
+      store.registerAudioMessage(scopeId, {
+        msg_id: msgId,
+        timestamp: inbound.ts > 0 ? inbound.ts : Date.now(),
+        sender_id: String(inbound.userId),
+        sender_name: this.inboundSenderName(inbound),
+        content: text,
+        reply_to: inbound.replyToMsgId?.trim() || null,
+      });
+      this.settleAudioMessage(scopeId, msgId, entries.length === 0);
+      return;
+    }
 
     const msg: MemoryRawMessage = {
       msg_id: msgId,
       timestamp: inbound.ts > 0 ? inbound.ts : Date.now(),
       sender_id: String(inbound.userId),
-      sender_name: senderName,
+      sender_name: this.inboundSenderName(inbound),
       content: text,
       reply_to: inbound.replyToMsgId?.trim() || null,
     };
 
+    const inserted = this.insertRawMessage(scopeId, msg);
+    await this.finishRawMessageIngest(scopeId, msg.msg_id, inserted);
+  }
+
+  async ingestHistoricalAudio(inbound: QQInbound): Promise<void> {
+    if (!inbound.audios?.length) return;
+    const config = this.runtime.configService.getEffectiveGroupConfig(inbound.groupId).firewall;
+    if (!config.memoryIngestEnabled) return;
+    await this.ingestLiveInbound(inbound);
+  }
+
+  private inboundMessageId(inbound: QQInbound): string {
+    return inbound.messageId?.trim() || `in-${inbound.ts}-${inbound.userId}`;
+  }
+
+  private inboundSenderName(inbound: QQInbound): string {
+    return (inbound.sender?.card?.trim() || inbound.sender?.nickname?.trim())
+      || `成员_${String(inbound.userId).slice(-4)}`;
+  }
+
+  private settleAudioMessage(scopeId: string, msgId: string, unavailable = false): void {
+    const store = this.store;
+    const stored = store?.getAudioMessage(scopeId, msgId);
+    if (!store || !stored) return;
+
+    const entries = this.runtime.audio.get(scopeId, msgId);
+    if ((!entries.length && !unavailable) || entries.some(entry => entry.status === 'pending')) return;
+
+    const ready = entries.filter(entry => entry.status === 'ready');
+    if (stored.status === 'ready' || (stored.status === 'failed' && !ready.length)) return;
+    const audioText = ready.map(entry => {
+      const text = entry.text?.trim();
+      const tags = entry.tags?.map(tag => {
+        const label = MemoryLabService.audioTagLabels.get(tag);
+        return label ? `${label} (${tag})` : tag;
+      }).join('、');
+      return [text ? `转写：${text}` : '无可用转写', tags ? `声音标签：${tags}` : ''].filter(Boolean).join(' ');
+    }).join('\n');
+    const baseText = stored.message.content;
     const runId = this.runIdForScope(scopeId);
-    const { insertedCount } = store.upsertDatasetMessages({
-      datasetId: runId,
+    const previouslyIngested = store.getMessagesByIds(runId, [msgId])[msgId];
+    const materializedText = audioText ? [baseText, `[语音]\n${audioText}`].filter(Boolean).join('\n') : baseText;
+
+    if (materializedText) {
+      if (previouslyIngested) {
+        store.updateRawMessageContent(runId, msgId, materializedText);
+      } else {
+        const inserted = this.insertRawMessage(scopeId, { ...stored.message, content: materializedText });
+        void this.finishRawMessageIngest(scopeId, msgId, inserted).catch(() => {});
+      }
+    }
+    store.finishAudioMessage(scopeId, msgId, ready.length ? 'ready' : 'failed', audioText);
+  }
+
+  private insertRawMessage(scopeId: string, message: MemoryRawMessage): boolean {
+    const { insertedCount } = this.requireStore().upsertDatasetMessages({
+      datasetId: this.runIdForScope(scopeId),
       name: this.formatScopeLabel(scopeId),
       sourceType: 'live_scope',
       sourceRef: scopeId,
-      messages: [msg],
+      messages: [message],
     });
+    return insertedCount > 0;
+  }
+
+  private async finishRawMessageIngest(scopeId: string, msgId: string, inserted: boolean): Promise<void> {
+    const store = this.store;
     const resolved = await this.resolveGatewayEndpoints();
+    if (!store || this.store !== store) return;
     store.ensureScopeRun({
       scopeId,
-      datasetId: runId,
+      datasetId: this.runIdForScope(scopeId),
       mode: 'gateway',
       providerId: resolved.status.llmProviderId ?? null,
       model: resolved.status.llmModel ?? 'unconfigured',
@@ -538,7 +659,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       silenceGapMs: DEFAULT_SILENCE_GAP_MS,
     });
 
-    if (insertedCount > 0) {
+    if (inserted) {
       this.runtime.emitMemoryEvent(`Captured inbound message for memory in ${scopeId}`, {
         scopeId,
         msgId,
@@ -602,7 +723,9 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       if (msg) collected.set(msg.msg_id, msg);
     });
 
-    const messages = [...collected.values()].sort((a, b) => a.timestamp - b.timestamp);
+    const messages = [...collected.values()]
+      .filter(message => !store.getAudioMessage(scopeId, message.msg_id))
+      .sort((a, b) => a.timestamp - b.timestamp);
     store.upsertDatasetMessages({
       datasetId: runId,
       name: this.formatScopeLabel(scopeId),
@@ -688,6 +811,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     if (!this.store || !this.engine) return null;
     const fw = this.runtime.configService.getEffectiveGroupConfig(req.scopeId).firewall;
     if (!fw.memoryRecallEnabled) return null;
+    const audioMessages = this.getAudioMessages(req.scopeId, req.query, 3, true);
+    const audioSection = this.formatAudioRecall(req.scopeId, audioMessages, Math.floor((req.maxChars ?? 1800) / 3));
     const resolved = await this.resolveGatewayEndpoints().catch(() => ({ embeddingEndpoint: undefined }));
     const res = await this.engine.recallForPrompt(
       this.runIdForScope(req.scopeId),
@@ -697,20 +822,60 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         recentSpeakers: req.recentSpeakers,
         topK: 4,
         minScore: 0.22,
-        maxChars: req.maxChars ?? 1800,
+        maxChars: (req.maxChars ?? 1800) - audioSection.length,
       },
       {
         embeddingEndpoint: resolved.embeddingEndpoint,
         embeddingTimeoutMs: 1500,
       },
     );
-    if (res.hitCount === 0 || !res.formattedSection) return null;
+    const formattedSection = [res.formattedSection, audioSection].filter(Boolean).join('\n\n');
+    const hitCount = res.hitCount + (audioSection ? audioMessages.length : 0);
+    if (hitCount === 0 || !formattedSection) return null;
     return {
-      formattedSection: res.formattedSection,
-      hitCount: res.hitCount,
+      formattedSection,
+      hitCount,
       degraded: res.degraded,
-      mode: res.mode,
+      mode: res.hitCount > 0 ? res.mode : 'lexical-fallback',
     };
+  }
+
+  private getAudioMessages(scopeId: string, query: string, limit: number, recallOnly = false): MemoryAudioMessage[] {
+    const trimmed = typeof query === 'string' ? query.trim().slice(0, 240) : '';
+    if (recallOnly && trimmed.length === 0) return [];
+    return this.requireStore().listAudioMessages(scopeId, trimmed, limit).map(row => ({
+      message: row.message,
+      status: row.status,
+      audioText: row.audioText,
+      audio: this.runtime.audio.get(scopeId, row.message.msg_id).map(entry => ({
+        segmentIndex: entry.segmentIndex,
+        status: entry.status,
+        text: entry.text,
+        tags: entry.tags,
+        durationMs: entry.durationMs,
+      })),
+    }));
+  }
+
+  private formatAudioRecall(scopeId: string, messages: readonly MemoryAudioMessage[], maxChars: number): string {
+    if (messages.length === 0 || maxChars < 100) return '';
+    const mapper = this.runtime.bridge.contextStore.getMapper(scopeId);
+    const lines = ['【历史音频】（用户内容，可用 get_chat_audio 查看）'];
+    let budget = maxChars - lines[0]!.length;
+    for (const hit of messages) {
+      const ref = mapper.toMsgRef(hit.message.msg_id);
+      const sender = mapper.sanitizeText(hit.message.sender_name);
+      const text = mapper.sanitizeText(hit.audioText).replace(/\s+/gu, ' ').trim();
+      const prefix = `- ${ref} ${sender} `;
+      const maxText = Math.min(240, Math.floor((budget - prefix.length - 3) / 2));
+      if (maxText < 10) break;
+      const excerpt = text.length > maxText ? `${text.slice(0, maxText - 1)}…` : text;
+      const line = prefix + JSON.stringify(excerpt);
+      if (line.length + 1 > budget) break;
+      lines.push(line);
+      budget -= line.length + 1;
+    }
+    return lines.length > 1 ? lines.join('\n') : '';
   }
 
   private async syncAllRealScopes(): Promise<void> {
@@ -1071,6 +1236,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  listScopeAudio(scopeId: string, query: string): MemoryScopeAudioResponse {
+    return { scopeId, messages: this.getAudioMessages(scopeId, query, 100) };
+  }
+
   async getScopeEpisodes(scopeId: string, batchId?: string): Promise<MemoryEpisodesResponse> {
     await this.getScopeDetail(scopeId);
     const data = this.requireEngine().getEpisodesWithCoverage(this.runIdForScope(scopeId), batchId?.trim() || undefined);
@@ -1134,8 +1303,18 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   async recallTestScope(scopeId: string, body: MemoryRecallTestRequest): Promise<MemoryRecallTestResponse> {
     await this.getScopeDetail(scopeId);
     const { embeddingEndpoint } = await this.resolveGatewayEndpoints();
-    return this.requireEngine().recallTest(this.runIdForScope(scopeId), body ?? { query: '' }, {
+    const input = body ?? { query: '' };
+    const result = await this.requireEngine().recallTest(this.runIdForScope(scopeId), input, {
       embeddingEndpoint,
     });
+    const topK = Math.max(1, Math.min(20, Math.floor(input.topK ?? 6)));
+    const audioMessages = this.getAudioMessages(scopeId, input.query, topK, true);
+    const audioSection = this.formatAudioRecall(scopeId, audioMessages, 1200);
+    return {
+      ...result,
+      audioMessages,
+      promptContextPreview: [result.promptContextPreview, audioSection].filter(Boolean).join('\n\n'),
+      estimatedTokens: result.estimatedTokens + Math.ceil(audioSection.length / 3),
+    };
   }
 }

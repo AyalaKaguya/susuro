@@ -107,6 +107,7 @@ export interface GatewayModelConfig {
   readonly decision?: GatewayModelSelection;
   readonly bert?: GatewayModelSelection;
   readonly memory?: GatewayModelSelection;
+  readonly asr?: { readonly base_url: string };
   readonly providers?: Readonly<Record<string, GatewayModelProvider>>;
 }
 

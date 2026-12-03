@@ -42,7 +42,7 @@ export type {
   QQObservedContact,
   QQObservedFileUpload,
 } from './onebot/client.js';
-export { normalizeOneBotEvent, parseMessageContent, parseSender } from './onebot/protocol.js';
+export { ONEBOT_MAX_MESSAGE_SEGMENTS, normalizeOneBotEvent, parseMessageContent, parseSender } from './onebot/protocol.js';
 export type {
   ForwardNode,
   ParsedMessageContent,

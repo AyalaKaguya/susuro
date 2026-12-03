@@ -234,6 +234,22 @@ export function MemoryRecallTestPanel({
           <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 divide-y overflow-clip rounded-lg border @4xl/memory:grid-cols-12 @4xl/memory:divide-x @4xl/memory:divide-y-0">
             {/* Left: Multi-path recall hits */}
             <div className="min-h-0 min-w-0 divide-y overflow-y-auto memory-scroll max-h-[55dvh] @4xl/memory:col-span-7 @4xl/memory:max-h-none @4xl/memory:overscroll-contain">
+              {result.audioMessages?.length ? (
+                <section className="space-y-2.5 p-3.5 text-xs">
+                  <div className="font-semibold text-foreground">命中音频 ({result.audioMessages.length})</div>
+                  {result.audioMessages.map(hit => (
+                    <div key={hit.message.msg_id} className="space-y-1.5 rounded-md border bg-muted/15 p-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-foreground">{hit.message.sender_name}</span>
+                        <span className="text-muted-foreground">{new Date(hit.message.timestamp).toLocaleString()}</span>
+                      </div>
+                      <p className="whitespace-pre-wrap break-words">{hit.audioText}</p>
+                      <div className="break-all text-muted-foreground">原消息 {hit.message.msg_id}</div>
+                    </div>
+                  ))}
+                </section>
+              ) : null}
+
               <section className="space-y-2.5 p-3.5">
                 <div className="flex items-center justify-between text-xs font-semibold text-foreground">
                   <span>命中情景 Episodes ({result.episodes.length})</span>
