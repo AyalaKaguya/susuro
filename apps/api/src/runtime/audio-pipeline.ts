@@ -50,7 +50,7 @@ async function downloadQqMedia(value: unknown, signal: AbortSignal): Promise<Buf
   if (typeof value !== 'string') return undefined;
   const url = new URL(value);
   if (url.protocol !== 'https:' || url.username || url.password || url.port
-    || !/(^|\.)(qq\.com|qpic\.cn|gtimg\.cn)$/iu.test(url.hostname)) {
+    || !/(^|\.)(qq\.com|qq\.com\.cn|qpic\.cn|gtimg\.cn)$/iu.test(url.hostname)) {
     throw new Error('Unsupported QQ audio download host');
   }
   const response = await fetch(url, { redirect: 'error', signal });
@@ -223,8 +223,14 @@ export class AudioPipeline {
     const row = this.db?.prepare('SELECT source FROM audio_jobs WHERE scope = ? AND message = ? AND segment = ?')
       .get(scope, message, segment);
     if (!row) return undefined;
-    const bounded = AbortSignal.any([AbortSignal.timeout(20000), this.stopped.signal, ...(signal ? [signal] : [])]);
     const source = JSON.parse(String(row.source)) as QQInboundAudio;
+    return this.downloadSource(scope, source, signal);
+  }
+
+  async downloadSource(scope: string, source: QQInboundAudio, signal?: AbortSignal): Promise<{
+    bytes: Buffer; extension: string;
+  }> {
+    const bounded = AbortSignal.any([AbortSignal.timeout(20000), this.stopped.signal, ...(signal ? [signal] : [])]);
     const bytes = await this.fetchAudio(scope, source, bounded);
     const extension = source.kind === 'file' ? extname(source.attachment.name ?? '').toLowerCase() : '';
     return {
@@ -237,7 +243,7 @@ export class AudioPipeline {
   private async fetchAudio(scope: string, source: QQInboundAudio, signal: AbortSignal): Promise<Buffer> {
     if (source.kind === 'record') {
       const result = source.file
-        ? object(await this.onebot.query('get_record', { file: source.file, out_format: 'wav' }, signal))
+        ? object(await this.onebot.query('get_record', { file: source.file, out_format: 'wav' }, signal).catch(() => undefined))
         : {};
       const encodedFile = typeof result.file === 'string' && result.file.startsWith('base64://')
         ? result.file.slice(9) : undefined;

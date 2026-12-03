@@ -115,6 +115,18 @@ export interface MemoryScopeAudioResponse {
   readonly messages: readonly MemoryAudioMessage[];
 }
 
+export interface MemoryImageMessage {
+  readonly message: MemoryRawMessage;
+  readonly status: 'pending' | 'ready' | 'failed';
+  readonly imageText: string;
+  readonly imageCount: number;
+}
+
+export interface MemoryScopeImagesResponse {
+  readonly scopeId: string;
+  readonly messages: readonly MemoryImageMessage[];
+}
+
 export interface MemoryEpisodeRecord {
   readonly id: string;
   readonly runId: string;
@@ -315,6 +327,7 @@ export interface MemoryRecallTestResponse {
   readonly vectorBackend: 'sqlite-vec' | 'cosine-fallback';
   readonly embeddingMode: 'gateway' | 'local-fallback';
   readonly audioMessages?: readonly MemoryAudioMessage[];
+  readonly imageMessages?: readonly MemoryImageMessage[];
   readonly episodes: readonly MemoryVectorEpisodeHit[];
   readonly entities: readonly MemoryVectorEntityHit[];
   readonly relations: readonly MemoryRelationRecord[];

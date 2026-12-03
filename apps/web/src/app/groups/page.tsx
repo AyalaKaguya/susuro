@@ -54,7 +54,7 @@ function GroupsContent() {
   const [listError, setListError] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<{ scopeId: string; message: string } | null>(null);
   const selectedId = (groups?.some(group => group.scopeId === requestedGroup) ? requestedGroup : groups?.[0]?.scopeId) ?? '';
-  const detailPath = selectedId ? `/api/groups/${encodeURIComponent(selectedId)}?limit=80` : null;
+  const detailPath = selectedId ? `/api/groups/${encodeURIComponent(selectedId)}?limit=200` : null;
   const [detail] = useCachedApiState<GroupDetail>(detailPath);
   const editingConfig = pageTab === 'config' || activeTab === 'policy';
   const selectedRef = useRef(selectedId);

@@ -1,0 +1,142 @@
+'use client';
+
+import { useEffect, useRef, useState } from 'react';
+import type { GroupMessageMedia as MediaList, GroupTimelineItem } from '@susuro/contracts';
+import { Button } from '@/components/ui/button';
+import { apiFetch, getStoredToken } from '@/lib/api';
+import { resolveApiUrl, useConnectionState } from '@/lib/connection';
+
+type MediaItem = MediaList['items'][number];
+
+function mediaPath(scopeId: string, messageId: string): string {
+  return `/api/groups/${encodeURIComponent(scopeId)}/messages/${encodeURIComponent(messageId)}/media`;
+}
+
+function MediaContent({ path, item }: { readonly path: string; readonly item: MediaItem }) {
+  const [requested, setRequested] = useState(item.kind === 'image');
+  const [url, setUrl] = useState('');
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+  const connection = useConnectionState();
+
+  useEffect(() => {
+    if (!requested) return;
+    const controller = new AbortController();
+    let objectUrl = '';
+    setError('');
+    setUrl('');
+    void (async () => {
+      try {
+        const token = getStoredToken();
+        const headers = new Headers();
+        if (token) headers.set('Authorization', `Bearer ${token}`);
+        const response = await fetch(resolveApiUrl(`${path}/${item.kind}/${item.index}`), {
+          headers, cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)]),
+        });
+        if (!response.ok) throw new Error('媒体暂时无法获取，可能已失效或超过大小限制');
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setUrl(objectUrl);
+      } catch {
+        if (!controller.signal.aborted) setError('媒体暂时无法获取，可能已失效或超过大小限制');
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [connection.version, item.index, item.kind, path, requested, retry]);
+
+  const label = item.kind === 'image' ? '图片' : item.kind === 'audio' ? '音频' : '视频';
+  if (!requested) {
+    return <Button type="button" variant="outline" size="sm" onClick={() => setRequested(true)}>加载{label}</Button>;
+  }
+  if (error) {
+    return <div className="text-xs text-muted-foreground">{label}：{error} <button type="button" className="underline" onClick={() => setRetry(value => value + 1)}>重试</button></div>;
+  }
+  if (!url) return <div className="text-xs text-muted-foreground" role="status">正在加载{label}…</div>;
+  if (item.kind === 'image') {
+    return <a href={url} target="_blank" rel="noreferrer" aria-label="打开原图">
+      {/* The source is an authenticated object URL, fetched on demand. */}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src={url} alt="群聊图片，点击查看原图" className="max-h-72 max-w-full rounded-md border object-contain" />
+    </a>;
+  }
+  if (item.kind === 'audio') return <audio controls preload="none" src={url} className="max-w-full" aria-label="群聊音频" />;
+  return <video controls preload="none" src={url} className="max-h-96 max-w-full rounded-md" aria-label="群聊视频" />;
+}
+
+function Result({ label, result }: {
+  readonly label: string;
+  readonly result?: { readonly status: 'pending' | 'ready' | 'failed'; readonly text?: string };
+}) {
+  const text = !result ? '暂无结果' : result.status === 'pending' ? '处理中…'
+    : result.status === 'failed' ? '处理失败' : result.text?.trim() || '未识别到文字';
+  return <div className="rounded-md bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+    <span className="font-medium text-foreground">{label}：</span>
+    <span className="whitespace-pre-wrap break-words">{text}</span>
+  </div>;
+}
+
+export function GroupMessageMedia({ scopeId, item }: { readonly scopeId: string; readonly item: GroupTimelineItem }) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  const [media, setMedia] = useState<MediaList | null>(null);
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+  const connection = useConnectionState();
+  const messageId = item.messageId ?? '';
+  const path = mediaPath(scopeId, messageId);
+  const recognition = item.mediaRecognition;
+  const hasImage = item.imageCount > 0 || Boolean(recognition?.image) || /\[(?:图片|商城表情)\]/u.test(item.text);
+  const hasAudio = Boolean(recognition?.audio.length) || /\[(?:语音|音频)\]|\[文件:[^\]]+\.(?:wav|mp3|ogg|opus|m4a|aac|amr|flac|silk|wma|aiff?|caf)\]/iu.test(item.text);
+  const hasVideo = /\[视频\]/u.test(item.text);
+  const eligible = Boolean(messageId && !item.recalled && (item.kind === 'message' || item.kind === 'bot_reply')
+    && (hasImage || hasAudio || hasVideo || !item.text.trim()));
+
+  useEffect(() => {
+    if (!eligible || !hostRef.current || visible) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        setVisible(true);
+        observer.disconnect();
+      }
+    }, { rootMargin: '150px' });
+    observer.observe(hostRef.current);
+    return () => observer.disconnect();
+  }, [eligible, visible]);
+
+  useEffect(() => {
+    if (!eligible || !visible) return;
+    const controller = new AbortController();
+    setError('');
+    setMedia(null);
+    void apiFetch<MediaList>(path, { signal: controller.signal, timeoutMs: 12_000 })
+      .then(value => { if (!controller.signal.aborted) setMedia(value); })
+      .catch(() => { if (!controller.signal.aborted) setError('无法获取媒体信息'); });
+    return () => controller.abort();
+  }, [connection.version, eligible, path, retry, visible]);
+
+  if (!eligible) return null;
+  const mediaItems = media?.items ?? [];
+  const audioEntries = recognition?.audio ?? [];
+  return <div ref={hostRef} className="space-y-2">
+    {!visible ? <div className="text-xs text-muted-foreground">媒体内容</div> : null}
+    {visible && !media && !error ? <div className="text-xs text-muted-foreground" role="status">正在获取媒体信息…</div> : null}
+    {error ? <div className="text-xs text-muted-foreground">{error} <button type="button" className="underline" onClick={() => setRetry(value => value + 1)}>重试</button></div> : null}
+    {media && !mediaItems.length ? <div className="text-xs text-muted-foreground">原媒体暂时无法获取，可能已失效。</div> : null}
+    {mediaItems.map(source => <div key={`${source.kind}:${source.index}`} className="space-y-2">
+      <MediaContent path={path} item={source} />
+      {source.kind === 'audio' ? <Result label={source.index >= 256 ? '合并转发语音转写' : '语音转写'} result={audioEntries.find(entry => entry.segmentIndex === source.index)} /> : null}
+      {source.kind === 'video' ? <div className="text-xs text-muted-foreground">视频转写尚未启用</div> : null}
+    </div>)}
+    {hasImage ? <Result label="图片识别" result={recognition?.image} /> : null}
+    {audioEntries.filter(entry => !mediaItems.some(source => source.kind === 'audio' && source.index === entry.segmentIndex))
+      .map(entry => <Result key={entry.segmentIndex} label={entry.segmentIndex >= 256 ? '合并转发语音转写' : '语音转写'} result={entry} />)}
+  </div>;
+}

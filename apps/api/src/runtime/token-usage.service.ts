@@ -52,6 +52,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
   private memoryLastRowId = 0;
   private lastSyncAt = 0;
   private syncPromise?: Promise<void>;
+  private unsubscribeVisionUsage?: () => void;
 
   constructor(
     @Inject(SusuroRuntimeService)
@@ -61,6 +62,13 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
   onModuleInit(): void {
     const dbPath = path.join(this.runtime.rootDir, '.run', 'traffic', 'token-usage.sqlite');
     this.store = new TokenUsageStore(dbPath);
+    this.unsubscribeVisionUsage = this.runtime.images.subscribeUsage(() => {
+      try {
+        this.syncVisionUsage();
+      } catch {
+        process.stderr.write('[susuro:tokens] vision usage sync failed\n');
+      }
+    });
 
     setGatewayEmbeddingUsageListener(event => {
       if (!this.store) return;
@@ -90,6 +98,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy(): void {
     setGatewayEmbeddingUsageListener(undefined);
+    this.unsubscribeVisionUsage?.();
     this.store?.close();
     this.store = undefined;
   }
@@ -125,6 +134,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
   private async runSync(): Promise<void> {
     const store = this.store;
     if (!store) return;
+    this.syncVisionUsage();
 
     const batch: TokenUsageSample[] = [];
     const sessionsDir = this.resolveCodexSessionsDir();
@@ -167,6 +177,27 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
       this.memoryLastRowId = memoryResult.maxRowId;
     }
     store.prune();
+  }
+
+  private syncVisionUsage(): void {
+    const store = this.store;
+    if (!store) return;
+    const events = this.runtime.images.getUsage();
+    if (!events.length) return;
+    store.recordBatch(events.map(event => ({
+      eventKey: `vision:${event.id}`,
+      ts: event.ts,
+      source: 'vision',
+      model: event.model,
+      stage: 'vision',
+      inputTokens: event.promptTokens,
+      cachedInputTokens: event.cachedTokens,
+      outputTokens: event.completionTokens,
+      reasoningTokens: event.reasoningTokens,
+      totalTokens: event.totalTokens,
+      durationMs: event.durationMs,
+    })));
+    this.runtime.images.acknowledgeUsage(events.map(event => event.id));
   }
 
   async getUsage(options: TokenUsageQueryOptions = {}): Promise<TokenUsageResponse> {

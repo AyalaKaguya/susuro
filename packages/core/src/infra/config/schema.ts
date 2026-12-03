@@ -103,10 +103,11 @@ export const GatewayModelTomlSchema = z.object({
   decision: GatewayModelSelectionSchema.optional(),
   bert: GatewayModelSelectionSchema.optional(),
   memory: GatewayModelSelectionSchema.optional(),
+  vision: GatewayModelSelectionSchema.optional(),
   asr: GatewayAsrSchema.optional(),
   providers: z.record(GatewayProviderIdSchema, GatewayProviderSchema).optional(),
 }).strict().superRefine((config, context) => {
-  for (const role of ['decision', 'bert', 'memory'] as const) {
+  for (const role of ['decision', 'bert', 'memory', 'vision'] as const) {
     const model = config[role];
     if (model && !Object.hasOwn(config.providers ?? {}, model.provider)) {
       context.addIssue({ code: 'custom', path: [role, 'provider'], message: 'Provider is not configured' });

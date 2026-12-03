@@ -22,7 +22,7 @@ function parseGranularity(value?: string): TokenUsageGranularity | 'auto' {
 }
 
 function parseSource(value?: string): TokenUsageSource | 'all' {
-  if (value === 'acp' || value === 'memory' || value === 'embedding' || value === 'all') {
+  if (value === 'acp' || value === 'memory' || value === 'embedding' || value === 'vision' || value === 'all') {
     return value;
   }
   return 'all';

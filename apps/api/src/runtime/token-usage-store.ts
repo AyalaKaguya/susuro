@@ -86,7 +86,7 @@ export class TokenUsageStore {
         CREATE TABLE IF NOT EXISTS token_usage (
           event_key TEXT PRIMARY KEY,
           ts INTEGER NOT NULL,
-          source TEXT NOT NULL CHECK(source IN ('acp', 'memory', 'embedding')),
+          source TEXT NOT NULL CHECK(source IN ('acp', 'memory', 'embedding', 'vision')),
           model TEXT NOT NULL,
           stage TEXT,
           input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -100,6 +100,27 @@ export class TokenUsageStore {
         CREATE INDEX IF NOT EXISTS token_usage_model_ts ON token_usage(model, ts);
         CREATE INDEX IF NOT EXISTS token_usage_source_ts ON token_usage(source, ts);
       `);
+      const schema = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'token_usage'").get() as { sql: string };
+      if (!schema.sql.includes("'vision'")) {
+        this.db.exec(`
+          BEGIN IMMEDIATE;
+          ALTER TABLE token_usage RENAME TO token_usage_legacy;
+          CREATE TABLE token_usage (
+            event_key TEXT PRIMARY KEY, ts INTEGER NOT NULL,
+            source TEXT NOT NULL CHECK(source IN ('acp', 'memory', 'embedding', 'vision')),
+            model TEXT NOT NULL, stage TEXT,
+            input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER
+          );
+          INSERT INTO token_usage SELECT * FROM token_usage_legacy;
+          DROP TABLE token_usage_legacy;
+          CREATE INDEX token_usage_ts ON token_usage(ts);
+          CREATE INDEX token_usage_model_ts ON token_usage(model, ts);
+          CREATE INDEX token_usage_source_ts ON token_usage(source, ts);
+          COMMIT;
+        `);
+      }
       this.insertStmt = this.db.prepare(`
         INSERT OR IGNORE INTO token_usage (
           event_key, ts, source, model, stage,

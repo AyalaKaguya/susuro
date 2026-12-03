@@ -419,7 +419,28 @@ export class AwarenessEngine {
             }
             const messageId = String(msgId);
             const kind: TimelineEntryKind = isBot ? 'bot_reply' : 'message';
-            if (state.timeline.some(item => item.messageId === messageId && item.kind === kind)) continue;
+            const existingIndex = state.timeline.findIndex(item => item.messageId === messageId && item.kind === kind);
+            if (existingIndex >= 0) {
+              const existing = state.timeline[existingIndex]!;
+              if (!existing.recalled) {
+                // Older timeline records can have lost media markers while retaining their text.
+                const markers = ['[图片]', '[商城表情]', '[语音]', '[视频]', '[合并转发]']
+                  .filter(marker => text.includes(marker) && !existing.text.includes(marker));
+                if (parsedContent.audios.length && !text.includes('[语音]')
+                  && !/\[(?:语音|音频|文件:)/u.test(existing.text)) markers.push('[音频]');
+                const imageCount = Math.max(existing.imageCount, parsedContent.imageCount);
+                if (markers.length || imageCount !== existing.imageCount || (parsedContent.hasForward && !existing.hasForward)) {
+                  const updatedText = [existing.text, ...markers].filter(Boolean).join(' ');
+                  state.timeline[existingIndex] = { ...existing, text: updatedText, imageCount, hasForward: existing.hasForward || parsedContent.hasForward };
+                  this.indexMessage(state, {
+                    messageId, userId: existing.userId, text: updatedText, ts: existing.ts,
+                    replyToMsgId: existing.replyToMsgId,
+                  });
+                  added = true;
+                }
+              }
+              continue;
+            }
             this.appendTimelineRecord(state, {
               id: `hist-${messageId}`,
               messageId,

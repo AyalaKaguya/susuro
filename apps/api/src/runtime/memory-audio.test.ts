@@ -13,6 +13,9 @@ test('late audio enters memory under its original message and failed audio stays
   const rootDir = await mkdtemp(path.join(tmpdir(), 'susuro-memory-audio-test-'));
   const entries = new Map<string, readonly AudioEntry[]>();
   let onResult: ((inbound: QQInbound) => void) | undefined;
+  let onImageResult: ((inbound: QQInbound, memoryAllowed: boolean) => void) | undefined;
+  const imageResults = new Map<string, { status: 'ready'; text: string }>();
+  let imageMemoryRegistrations = 0;
   const scopeId = '123';
   const runtime = {
     rootDir,
@@ -32,6 +35,18 @@ test('late audio enters memory under its original message and failed audio stays
         onResult = listener;
         return () => { onResult = undefined; };
       },
+    },
+    images: {
+      register: (_inbound: QQInbound, memoryAllowed: boolean) => { if (memoryAllowed) imageMemoryRegistrations++; },
+      get: (_scope: string, id: string) => imageResults.get(id),
+      listMemoryImages: (scope: string, query: string) => scope === scopeId && query.includes('咖啡')
+        ? [{ message: { msg_id: '4', timestamp: 123000, sender_id: '42', sender_name: '测试成员', content: '[图片]', reply_to: null },
+          status: 'ready' as const, imageText: '一张咖啡杯的图片', imageCount: 1 }] : [],
+      subscribe: (listener: (inbound: QQInbound, memoryAllowed: boolean) => void) => {
+        onImageResult = listener;
+        return () => { onImageResult = undefined; };
+      },
+      replayMemoryResults: () => {},
     },
     bridge: {
       setMemoryRecallProvider: () => {},
@@ -124,6 +139,20 @@ test('late audio enters memory under its original message and failed audio stays
     assert.equal(segments.length, 2);
     assert.equal(segments[0]?.segmentIndex, 0);
     assert.ok((segments[1]?.segmentIndex ?? 0) >= ONEBOT_MAX_MESSAGE_SEGMENTS);
+
+    const multimodal = { ...inbound, messageId: '4', images: [{ file: 'image.png' }], imageCount: 1 };
+    await memory.ingestHistoricalAudio(multimodal);
+    assert.equal(imageMemoryRegistrations, 1);
+    imageResults.set('4', { status: 'ready', text: '一张咖啡杯的图片' });
+    onImageResult?.(multimodal, true);
+    onImageResult?.(multimodal, true);
+    let imageRows = (await memory.getScopeMessages(scopeId)).messages.filter(msg => msg.msg_id === 'vision:4');
+    assert.equal(imageRows.length, 1);
+    assert.match(imageRows[0]?.content ?? '', /一张咖啡杯/);
+    assert.match((await memory.recallForConversation({ scopeId, query: '咖啡' }))?.formattedSection ?? '', /一张咖啡杯/);
+    onImageResult?.({ ...multimodal, kind: 'recall' }, false);
+    imageRows = (await memory.getScopeMessages(scopeId)).messages.filter(msg => msg.msg_id === 'vision:4');
+    assert.equal(imageRows[0]?.content, '[图片已撤回]');
   } finally {
     memory.onModuleDestroy();
     await rm(rootDir, { recursive: true, force: true });

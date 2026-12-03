@@ -272,3 +272,14 @@ test('audio transcription accepts a local HTTP origin in the gateway model confi
     assert.equal(GatewayModelTomlSchema.safeParse({ asr: { base_url } }).success, false, base_url);
   }
 });
+
+test('vision model settings use the configured provider and persist through TOML', async () => {
+  const vision = { provider: 'fixture', model: 'vision-model' };
+  const parsed = GatewayModelTomlSchema.parse({
+    vision,
+    providers: { fixture: { name: 'Vision', base_url: 'https://example.invalid/v1' } },
+  });
+  assert.deepEqual(TomlConfigSchema.parse(parse(stringify({ gateway_models: parsed }))).gateway_models?.vision, vision);
+  assert.equal((await resolveGatewayRoleEndpoint(parsed, 'vision'))?.model, vision.model);
+  assert.equal(GatewayModelTomlSchema.safeParse({ vision }).success, false);
+});

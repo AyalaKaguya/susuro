@@ -35,7 +35,7 @@ export async function inspectGatewayModelSettings(config: GatewayModelConfig) {
   return { config, credentials: Object.fromEntries(entries) };
 }
 
-export type GatewayModelRole = 'decision' | 'bert' | 'memory';
+export type GatewayModelRole = 'decision' | 'bert' | 'memory' | 'vision';
 
 export interface ResolvedGatewayProviderEndpoint {
   readonly providerId: string;

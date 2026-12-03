@@ -345,12 +345,20 @@ async function downloadBoundedBytes(
   url: string,
   maxBytes: number,
   timeoutMs: number,
+  qqOnly = false,
 ): Promise<{ buffer: Buffer; contentType?: string }> {
   if (!isHttpUrl(url)) {
     throw new Error('Only http/https media URLs are permitted');
   }
+  if (qqOnly) {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port
+      || !/(^|\.)(qq\.com|qq\.com\.cn|qpic\.cn|gtimg\.cn)$/iu.test(parsed.hostname)) {
+      throw new Error('Unsupported QQ image download host');
+    }
+  }
   const res = await fetch(url, {
-    redirect: 'follow',
+    redirect: qqOnly ? 'error' : 'follow',
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) {
@@ -1062,13 +1070,13 @@ export class ChatContextStore {
     return { workspace_path: target.relPath, bytes: bytes.byteLength };
   }
 
-  private async fetchMediaBytesFromAsset(scopeId: string, asset: StoredAsset, maxBytes: number): Promise<{ buffer: Buffer; contentType?: string }> {
+  private async fetchMediaBytesFromAsset(scopeId: string, asset: StoredAsset, maxBytes: number, qqOnly = false): Promise<{ buffer: Buffer; contentType?: string }> {
     let failedUrl: string | undefined;
     let lastError: unknown;
 
     if (asset.url) {
       try {
-        return await downloadBoundedBytes(asset.url, maxBytes, 15_000);
+        return await downloadBoundedBytes(asset.url, maxBytes, 15_000, qqOnly);
       } catch (err) {
         failedUrl = asset.url;
         lastError = err;
@@ -1081,6 +1089,7 @@ export class ChatContextStore {
         if (asset.file) {
           const res = asRecord(await this.deps.onebot.query('get_image', { file: asset.file }).catch(() => undefined));
           if (typeof res?.base64 === 'string' && res.base64) {
+            if (qqOnly && res.base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error('Image exceeds size limit');
             const buf = Buffer.from(res.base64, 'base64');
             if (buf.byteLength > maxBytes) throw new Error('Image exceeds size limit');
             return { buffer: buf, contentType: 'image/png' };
@@ -1133,7 +1142,7 @@ export class ChatContextStore {
 
       if (freshUrl) {
         try {
-          return await downloadBoundedBytes(freshUrl, maxBytes, 15_000);
+          return await downloadBoundedBytes(freshUrl, maxBytes, 15_000, qqOnly);
         } catch (err) {
           lastError = err;
         }
@@ -1833,6 +1842,28 @@ export class ChatContextStore {
     }
 
     return out;
+  }
+
+  /** Read one image for the asynchronous vision service without writing a workspace file. */
+  async readImageForVision(scopeId: string, assetRef: string): Promise<{ readonly mimeType: string; readonly data: string }> {
+    const asset = this.getArchive(scopeId).assetByRef.get(assetRef);
+    if (!asset || asset.kind !== 'image') throw new Error('Image asset is unavailable');
+    if (asset.workspacePath && this.deps.sandbox) {
+      const abs = await this.deps.sandbox.resolveSafePath(scopeId, asset.workspacePath);
+      const buffer = await readFile(abs);
+      if (!buffer.length || buffer.length > MAX_IMAGE_DOWNLOAD_BYTES) throw new Error('Image exceeds size limit');
+      return { mimeType: asset.mimeType ?? guessMimeFromExt(asset.workspacePath), data: buffer.toString('base64') };
+    }
+    const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES, true);
+    if (!downloaded.buffer.length) throw new Error('Image is empty');
+    const bytes = downloaded.buffer;
+    const mimeType = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png'
+      : bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? 'image/jpeg'
+      : ['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii')) ? 'image/gif'
+      : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp'
+      : '';
+    if (!mimeType) throw new Error('Unsupported image format');
+    return { mimeType, data: downloaded.buffer.toString('base64') };
   }
 
   async resolveOutboundImage(

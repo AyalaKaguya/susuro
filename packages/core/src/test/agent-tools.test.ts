@@ -215,6 +215,107 @@ async function callMcpHttp(
   }
 }
 
+
+test('image description lookup stays in the current session and supports waiting', async () => {
+  const store = new ChatContextStore({ botId: 1 });
+  const message: QQInbound = {
+    kind: 'message', groupId: '123', userId: 2, botId: 1, messageId: '42',
+    segments: [], images: [{ file: 'image' }], text: '[图片]', directText: '',
+    mentionedUserIds: [], isAtBot: false, hasForward: false, imageCount: 1,
+    faceIds: [], ts: Date.now(), trust: 'NORMAL',
+  };
+  const ref = store.recordInbound(message).msgRef;
+  let waited = false;
+  const server = new ChatMcpServer(store, {
+    getImageHooks: () => ({
+      ingest: () => {}, forget: () => {},
+      get: (scope, id) => scope === '123' && id === '42' ? { status: 'ready', text: '图片里是一只猫' } : undefined,
+      wait: async () => { waited = true; },
+    }),
+    canAccessAudio: (_scope, actor) => Boolean(actor),
+    async sendSegments() { return { sent: false }; },
+    async sendForwardBundle() { return { sent: false }; },
+    async sendFile() { return { sent: false }; },
+  });
+  await server.start();
+  try {
+    const token = server.registerSession('123');
+    server.beginTurn(token, { actor: { scopeId: '123', userId: 2 } });
+    const declaration = server.getMcpDeclaration(token);
+    const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
+    const listed = await callMcpHttp(declaration.url, headers, 'tools/list', {}, server);
+    assert.match(JSON.stringify(listed.body), /get_chat_image_description/);
+    const result = await callMcpHttp(declaration.url, headers, 'tools/call', {
+      name: 'get_chat_image_description', arguments: { msg_ref: ref, wait_ms: 100 },
+    }, server);
+    assert.equal(waited, true);
+    assert.match(JSON.stringify(result.body), /图片里是一只猫/);
+    const other = server.registerSession('456');
+    server.beginTurn(other, { actor: { scopeId: '456', userId: 2 } });
+    const otherDecl = server.getMcpDeclaration(other);
+    const otherHeaders = Object.fromEntries(otherDecl.headers.map(header => [header.name, header.value]));
+    const denied = await callMcpHttp(otherDecl.url, otherHeaders, 'tools/call', {
+      name: 'get_chat_image_description', arguments: { msg_ref: ref },
+    }, server);
+    assert.match(JSON.stringify(denied.body), /"isError":true/);
+  } finally {
+    await server.stop();
+  }
+});
+
+test('vision image reads use QQ media sources and identify the actual image format', async () => {
+  const jpeg = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
+  let imageQueries = 0;
+  const onebot = {
+    async query(action: string) {
+      if (action === 'get_image') {
+        imageQueries++;
+        return { base64: jpeg.toString('base64') };
+      }
+      return undefined;
+    },
+  } as unknown as OneBotClient;
+  const store = new ChatContextStore({ botId: 1, onebot });
+  const inbound: QQInbound = {
+    kind: 'message', groupId: '123', userId: 2, botId: 1, messageId: '42',
+    segments: [], images: [{ file: 'image' }], text: '[图片]', directText: '',
+    mentionedUserIds: [], isAtBot: false, hasForward: false, imageCount: 1,
+    faceIds: [], ts: Date.now(), trust: 'NORMAL',
+  };
+  const ref = store.recordInbound(inbound).assetRefs[0]!;
+  assert.deepEqual(await store.readImageForVision('123', ref), { mimeType: 'image/jpeg', data: jpeg.toString('base64') });
+  assert.equal(imageQueries, 1);
+  const other = store.recordInbound({ ...inbound, messageId: '43', images: [{ url: 'http://127.0.0.1:9/private' }] });
+  await assert.rejects(store.readImageForVision('123', other.assetRefs[0]!));
+});
+
+test('vision accepts QQ multimedia domain while rejecting similarly named hosts', async () => {
+  const originalFetch = globalThis.fetch;
+  const jpeg = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
+  const visited: string[] = [];
+  globalThis.fetch = (async input => {
+    visited.push(String(input));
+    return new Response(jpeg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+  }) as typeof fetch;
+  try {
+    const store = new ChatContextStore({ botId: 1 });
+    const inbound: QQInbound = {
+      kind: 'message', groupId: '123', userId: 2, botId: 1, messageId: '42',
+      segments: [], images: [{ url: 'https://multimedia.nt.qq.com.cn/download?id=1' }],
+      text: '[图片]', directText: '', mentionedUserIds: [], isAtBot: false, hasForward: false,
+      imageCount: 1, faceIds: [], ts: Date.now(), trust: 'NORMAL',
+    };
+    const ref = store.recordInbound(inbound).assetRefs[0]!;
+    assert.equal((await store.readImageForVision('123', ref)).mimeType, 'image/jpeg');
+    assert.equal(visited.length, 1);
+    const bad = store.recordInbound({ ...inbound, messageId: '43', images: [{ url: 'https://qq.com.cn.example.org/download' }] });
+    await assert.rejects(store.readImageForVision('123', bad.assetRefs[0]!));
+    assert.equal(visited.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('recall_memory is restricted to its enabled group and validates each call', async () => {
   const enabledGroup = '100000001';
   const disabledGroup = '100000002';

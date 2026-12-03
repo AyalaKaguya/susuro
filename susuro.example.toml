@@ -40,6 +40,10 @@ request_timeout_ms = 120000
 # provider = "local"
 # model = "memory-model"
 #
+# [gateway_models.vision]
+# provider = "local"
+# model = "vision-model"
+#
 # 本机音频理解服务也可在控制台「模型」配置。
 # [gateway_models.asr]
 # base_url = "http://127.0.0.1:18082"

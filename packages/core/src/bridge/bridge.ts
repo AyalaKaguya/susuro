@@ -11,7 +11,7 @@ import type { SandboxManager } from '../infra/sandbox/manager.js';
 import type { OneBotClient, QQAction, QQActionResult, QQObservedFileUpload } from '../onebot/client.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
 import { numericId, parseMessageContent, positiveId } from '../onebot/protocol.js';
-import type { ChatAudioHooks } from './audio.js';
+import type { ChatAudioHooks, ChatImageHooks } from './audio.js';
 import { ChatContextStore } from './chat-context-store.js';
 import { ChatMcpServer } from './chat-mcp-server.js';
 import { countVisibleChars } from './reply-format.js';
@@ -68,6 +68,7 @@ export class AcpBridge {
   private memoryRecallProvider?: MemoryRecallProvider;
   private scheduledTaskHooks?: ScheduledTaskHooks;
   private audioHooks?: ChatAudioHooks;
+  private imageHooks?: ChatImageHooks;
   private readonly pendingAudioWakes = new Map<string, {
     readonly inbound: QQInbound;
     readonly meta: InboundTurnMeta;
@@ -94,6 +95,7 @@ export class AcpBridge {
     });
     this.chatMcp = new ChatMcpServer(this.contextStore, {
       getAudioHooks: () => this.audioHooks,
+      getImageHooks: () => this.imageHooks,
       canAccessAudio: (scopeId, actor, download) => {
         if (!actor || actor.scopeId !== scopeId || this.sendLifetime.signal.aborted) return false;
         const access = this.permission.resolvePermissions(actor);
@@ -191,6 +193,10 @@ export class AcpBridge {
   setAudioHooks(hooks?: ChatAudioHooks): void {
     this.audioHooks = hooks;
     this.pendingAudioWakes.clear();
+  }
+
+  setImageHooks(hooks?: ChatImageHooks): void {
+    this.imageHooks = hooks;
   }
 
   filterAudioText(scopeId: string, text: string): string | undefined {
@@ -291,6 +297,7 @@ export class AcpBridge {
           chatMcp: this.chatMcp,
           contextStore: this.contextStore,
           getAudioHooks: () => this.audioHooks,
+          getImageHooks: () => this.imageHooks,
           recallMemory: req => (this.memoryRecallProvider ? this.memoryRecallProvider(req) : Promise.resolve(null)),
           getEffectiveConfig: scope => this.configService.getEffectiveGroupConfig(scope),
           getSessionModelOverrides: scope => this.configService.get().groups[scope]?.acp,
@@ -306,6 +313,7 @@ export class AcpBridge {
     if (rawInbound.kind === 'recall' && rawInbound.messageId) {
       this.pendingAudioWakes.delete(`${rawInbound.groupId}:${rawInbound.messageId}`);
       this.audioHooks?.forget?.(rawInbound);
+      this.imageHooks?.forget(rawInbound);
     }
     const replyText = rawInbound.replyToMsgId
       ? this.awareness.extractReplyChain(rawInbound.groupId, rawInbound.replyToMsgId, 1)[0]?.text
@@ -333,6 +341,7 @@ export class AcpBridge {
 
     const displayName = this.awareness.roster.getDisplayLabel(inbound.groupId, inbound.userId);
     const recorded = this.contextStore.recordInbound(inbound, displayName, rawInbound);
+    if (actorRole !== 'blocked' && inbound.messageId && inbound.images?.length) this.imageHooks?.ingest(inbound);
     const loop = this.getOrCreateLoop(inbound.groupId);
     const isReplyToBot = Boolean(
       inbound.replyToMsgId && this.onebot.isOwnMessage(inbound.groupId, inbound.replyToMsgId),

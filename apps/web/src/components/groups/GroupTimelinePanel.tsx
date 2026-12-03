@@ -11,6 +11,7 @@ import { Label } from '@/components/ui/label';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Textarea } from '@/components/ui/textarea';
 import { apiFetch } from '@/lib/api';
+import { GroupMessageMedia } from './GroupMessageMedia';
 
 function formatClock(ts: number): string {
   const d = new Date(ts);
@@ -190,7 +191,7 @@ export function GroupTimelinePanel({
           ) : (
             visibleItems.map(item => (
               <div
-                key={item.id}
+                key={`${scopeId}:${item.id}`}
                 className={`space-y-1.5 px-4 py-2.5 text-sm ${
                   item.kind === 'bot_reply'
                     ? 'bg-primary/5'
@@ -271,6 +272,7 @@ export function GroupTimelinePanel({
                 >
                   {item.text}
                 </div>
+                <GroupMessageMedia scopeId={scopeId} item={item} />
               </div>
             ))
           )}

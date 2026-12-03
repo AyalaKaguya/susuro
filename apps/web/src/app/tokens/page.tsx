@@ -46,6 +46,7 @@ const SOURCE_OPTIONS: ReadonlyArray<{ readonly value: TokenUsageSource | 'all'; 
   { value: 'acp', label: '对话 ACP' },
   { value: 'memory', label: '记忆梳理' },
   { value: 'embedding', label: '向量编码' },
+  { value: 'vision', label: '图片识别' },
 ];
 
 export default function TokensPage() {

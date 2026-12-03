@@ -74,6 +74,8 @@ import type {
 } from '@susuro/contracts';
 import { readTrafficBackfill } from './traffic-backfill.js';
 import { AudioPipeline, audioMessageId } from './audio-pipeline.js';
+import { ImagePipeline } from './image-pipeline.js';
+import { GroupMessageMediaService } from './group-message-media.js';
 import { MessageTrafficStore, TRAFFIC_RETENTION_MS, trafficMessageKey, type TrafficSample } from './traffic-store.js';
 
 export type { ConsoleStreamEvent };
@@ -215,6 +217,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   readonly acp: StdioAcpClient;
   readonly bridge: AcpBridge;
   readonly audio: AudioPipeline;
+  readonly images: ImagePipeline;
+  readonly groupMessageMedia: GroupMessageMediaService;
   private unsubscribeAudio?: () => void;
 
   private static readonly INBOUND_SSE_COALESCE_MS = 350;
@@ -300,12 +304,21 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       this.sandbox,
       this.firewall,
     );
+    this.images = new ImagePipeline(path.join(this.rootDir, '.run', 'images', 'jobs.sqlite'), this);
+    this.groupMessageMedia = new GroupMessageMediaService(this);
 
     this.wireEventObservers();
   }
 
   async onModuleInit(): Promise<void> {
     this.audio.start();
+    this.images.start();
+    this.bridge.setImageHooks({
+      ingest: inbound => this.images.register(inbound),
+      forget: inbound => this.images.forget(inbound),
+      get: (scope, message) => this.images.get(scope, message),
+      wait: (scope, message, signal) => this.images.wait(scope, message, signal),
+    });
     this.bridge.setAudioHooks({
       ingest: inbound => { this.audio.register(inbound); },
       get: (scope, message) => this.audio.get(scope, message),
@@ -342,6 +355,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     }
     this.configService.stopWatch();
     this.unsubscribeAudio?.();
+    this.bridge.setImageHooks(undefined);
+    await this.images.stop();
     await this.audio.stop();
     this.bridge.setAudioHooks(undefined);
     if (this.bridgeStarted) {
@@ -1235,14 +1250,25 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       })
       .sort((a, b) => a.userId - b.userId);
 
-    const timeline = this.awareness.getTimeline(scopeId, timelineLimit).map(item => ({
-      ...item,
-      permissionRole: this.permission.resolveRole({
-        scopeId,
-        userId: item.userId,
-        qqRole: item.qqRole,
-      }),
-    }));
+    const timeline = this.awareness.getTimeline(scopeId, timelineLimit).map(item => {
+      const hasImages = item.imageCount > 0 || /\[(?:图片|商城表情)\]/u.test(item.text);
+      const mayHaveAudio = /\[(?:语音|音频|文件:|合并转发)/u.test(item.text) || !item.text.trim();
+      const showMedia = !item.recalled && item.messageId && (item.kind === 'message' || item.kind === 'bot_reply');
+      return {
+        ...item,
+        ...(showMedia && (hasImages || mayHaveAudio) ? {
+          mediaRecognition: {
+            image: hasImages ? this.images.get(scopeId, item.messageId!) : undefined,
+            audio: mayHaveAudio ? this.audio.get(scopeId, item.messageId!) : [],
+          },
+        } : {}),
+        permissionRole: this.permission.resolveRole({
+          scopeId,
+          userId: item.userId,
+          qqRole: item.qqRole,
+        }),
+      };
+    });
 
     const digest = this.awareness.buildConversationDigest(scopeId);
     const threads = this.awareness.extractThreads(scopeId, 8);

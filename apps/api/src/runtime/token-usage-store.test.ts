@@ -10,6 +10,38 @@ import {
   TokenUsageStore,
 } from './token-usage-store.js';
 
+test('existing token usage database migrates without losing records', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-token-migration-'));
+  const file = path.join(dir, 'usage.sqlite');
+  try {
+    const old = new DatabaseSync(file);
+    old.exec(`
+      CREATE TABLE token_usage (
+        event_key TEXT PRIMARY KEY, ts INTEGER NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('acp', 'memory', 'embedding')),
+        model TEXT NOT NULL, stage TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER
+      );
+      CREATE INDEX token_usage_ts ON token_usage(ts);
+      INSERT INTO token_usage VALUES ('old', 1796280000000, 'acp', 'old-model', 'chat', 100, 20, 50, 10, 150, 5);
+    `);
+    old.close();
+    const store = new TokenUsageStore(file);
+    store.record({
+      eventKey: 'vision:1', ts: 1796280001000, source: 'vision', model: 'vision-model',
+      inputTokens: 500, cachedInputTokens: 10, outputTokens: 50, reasoningTokens: 0, totalTokens: 550,
+    });
+    const all = store.query({ range: 'all', asOf: 1796281000000 });
+    assert.equal(all.summary.totalTokens, 700);
+    assert.equal(store.query({ range: 'all', source: 'vision', asOf: 1796281000000 }).summary.totalTokens, 550);
+    store.close();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('TokenUsageStore persists samples, deduplicates by eventKey, and aligns timezone buckets', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-tokens-'));
   const file = path.join(dir, 'token-usage.sqlite');

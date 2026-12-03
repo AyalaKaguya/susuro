@@ -257,6 +257,10 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
         rendered.push(' [语音] ');
         break;
       }
+      case 'video': {
+        rendered.push(' [视频] ');
+        break;
+      }
       case 'file': {
         const name = cleanOptionalString(data.name ?? data.file_name, 256) ?? cleanOptionalString(data.file, 256) ?? '未命名文件';
         const sizeNum = numericId(data.file_size ?? data.size);

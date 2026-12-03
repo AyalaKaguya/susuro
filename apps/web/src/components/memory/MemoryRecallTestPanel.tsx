@@ -249,6 +249,21 @@ export function MemoryRecallTestPanel({
                   ))}
                 </section>
               ) : null}
+              {result.imageMessages?.length ? (
+                <section className="space-y-2.5 p-3.5 text-xs">
+                  <div className="font-semibold text-foreground">命中图片 ({result.imageMessages.length})</div>
+                  {result.imageMessages.map(hit => (
+                    <div key={hit.message.msg_id} className="space-y-1.5 rounded-md border bg-muted/15 p-2.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-foreground">{hit.message.sender_name}</span>
+                        <span className="text-muted-foreground">{new Date(hit.message.timestamp).toLocaleString()}</span>
+                      </div>
+                      <p className="whitespace-pre-wrap break-words">{hit.imageText}</p>
+                      <div className="break-all text-muted-foreground">原消息 {hit.message.msg_id}</div>
+                    </div>
+                  ))}
+                </section>
+              ) : null}
 
               <section className="space-y-2.5 p-3.5">
                 <div className="flex items-center justify-between text-xs font-semibold text-foreground">

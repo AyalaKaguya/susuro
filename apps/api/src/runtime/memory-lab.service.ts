@@ -13,6 +13,7 @@ import {
 import type {
   FirewallStageBadge,
   MemoryAudioMessage,
+  MemoryImageMessage,
   MemoryEpisodesResponse,
   MemoryGraphResponse,
   MemoryModelStatus,
@@ -166,6 +167,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private readonly manualCancelledAtCount = new Map<string, number>();
   private autoTimer?: NodeJS.Timeout;
   private unsubscribeAudio?: () => void;
+  private unsubscribeImages?: () => void;
   private readonly onConfigChange = () => {
     void this.scanAutoConsolidateScopes().catch(() => {});
   };
@@ -198,6 +200,30 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       }
       this.settleAudioMessage(inbound.groupId, msgId);
     });
+    this.unsubscribeImages = this.runtime.images.subscribe((inbound, memoryAllowed) => {
+      const store = this.store;
+      if (!store || !inbound.messageId) return;
+      const derivedId = `vision:${inbound.messageId}`;
+      if (inbound.kind === 'recall') {
+        store.updateRawMessageContent(this.runIdForScope(inbound.groupId), derivedId, '[图片已撤回]');
+        return;
+      }
+      if (!memoryAllowed || !this.runtime.configService.getEffectiveGroupConfig(inbound.groupId).firewall.memoryIngestEnabled
+        || this.runtime.bridge.contextStore.isMessageRecalled(inbound.groupId, inbound.messageId)) return;
+      const result = this.runtime.images.get(inbound.groupId, inbound.messageId);
+      if (result?.status !== 'ready' || !result.text) return;
+      const msg: MemoryRawMessage = {
+        msg_id: derivedId,
+        timestamp: inbound.ts > 0 ? inbound.ts : Date.now(),
+        sender_id: String(inbound.userId),
+        sender_name: this.inboundSenderName(inbound),
+        content: `[图片识别结果，机器描述可能有误]\n${result.text}`,
+        reply_to: inbound.messageId,
+      };
+      const inserted = this.insertRawMessage(inbound.groupId, msg);
+      void this.finishRawMessageIngest(inbound.groupId, msg.msg_id, inserted).catch(() => {});
+    });
+    this.runtime.images.replayMemoryResults();
     for (const { scopeId, message } of this.store.listPendingAudioMessages()) {
       this.settleAudioMessage(scopeId, message.msg_id);
     }
@@ -219,6 +245,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy(): void {
     this.unsubscribeAudio?.();
+    this.unsubscribeImages?.();
     this.runtime.firewall.setMemoryIngestHook(undefined);
     this.runtime.bridge.setMemoryRecallProvider(undefined);
     this.runtime.configService.off('change', this.onConfigChange);
@@ -539,10 +566,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     if (!store) return;
 
     let text = (inbound.text || inbound.directText || '').trim();
-    if (!text && !inbound.audios?.length) return;
-
     const scopeId = inbound.groupId;
     const msgId = this.inboundMessageId(inbound);
+    if (inbound.images?.length && inbound.messageId) this.runtime.images.register(inbound, true);
+    if (!text && !inbound.audios?.length) return;
     const nestedAudio: QQInboundAudio[] = [];
     if (inbound.hasForward || text.includes('[合并转发]')) {
       const fwdIds = inbound.forwards?.map(f => f.id).filter((id): id is string => Boolean(id));
@@ -813,6 +840,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     if (!fw.memoryRecallEnabled) return null;
     const audioMessages = this.getAudioMessages(req.scopeId, req.query, 3, true);
     const audioSection = this.formatAudioRecall(req.scopeId, audioMessages, Math.floor((req.maxChars ?? 1800) / 3));
+    const imageMessages = req.query.trim() ? this.runtime.images.listMemoryImages(req.scopeId, req.query, 3).filter(item => item.status === 'ready') : [];
+    const imageSection = this.formatImageRecall(req.scopeId, imageMessages, Math.floor((req.maxChars ?? 1800) / 3));
     const resolved = await this.resolveGatewayEndpoints().catch(() => ({ embeddingEndpoint: undefined }));
     const res = await this.engine.recallForPrompt(
       this.runIdForScope(req.scopeId),
@@ -822,15 +851,15 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         recentSpeakers: req.recentSpeakers,
         topK: 4,
         minScore: 0.22,
-        maxChars: (req.maxChars ?? 1800) - audioSection.length,
+        maxChars: (req.maxChars ?? 1800) - audioSection.length - imageSection.length,
       },
       {
         embeddingEndpoint: resolved.embeddingEndpoint,
         embeddingTimeoutMs: 1500,
       },
     );
-    const formattedSection = [res.formattedSection, audioSection].filter(Boolean).join('\n\n');
-    const hitCount = res.hitCount + (audioSection ? audioMessages.length : 0);
+    const formattedSection = [res.formattedSection, audioSection, imageSection].filter(Boolean).join('\n\n');
+    const hitCount = res.hitCount + (audioSection ? audioMessages.length : 0) + (imageSection ? imageMessages.length : 0);
     if (hitCount === 0 || !formattedSection) return null;
     return {
       formattedSection,
@@ -855,6 +884,29 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         durationMs: entry.durationMs,
       })),
     }));
+  }
+
+  listScopeImages(scopeId: string, query: string): { scopeId: string; messages: MemoryImageMessage[] } {
+    const text = typeof query === 'string' ? query.trim().slice(0, 240) : '';
+    return { scopeId, messages: this.runtime.images.listMemoryImages(scopeId, text, 100) };
+  }
+
+  private formatImageRecall(scopeId: string, messages: readonly MemoryImageMessage[], maxChars: number): string {
+    if (!messages.length || maxChars < 100) return '';
+    const mapper = this.runtime.bridge.contextStore.getMapper(scopeId);
+    const lines = ['【历史图片】（机器识别结果，可能有误）'];
+    let budget = maxChars - lines[0]!.length;
+    for (const hit of messages) {
+      const prefix = `- ${mapper.toMsgRef(hit.message.msg_id)} ${mapper.sanitizeText(hit.message.sender_name)} `;
+      const text = mapper.sanitizeText(hit.imageText).replace(/\s+/gu, ' ').trim();
+      const maxText = Math.min(240, Math.floor((budget - prefix.length - 3) / 2));
+      if (maxText < 10) break;
+      const line = prefix + JSON.stringify(text.length > maxText ? `${text.slice(0, maxText - 1)}…` : text);
+      if (line.length + 1 > budget) break;
+      lines.push(line);
+      budget -= line.length + 1;
+    }
+    return lines.length > 1 ? lines.join('\n') : '';
   }
 
   private formatAudioRecall(scopeId: string, messages: readonly MemoryAudioMessage[], maxChars: number): string {
@@ -1310,11 +1362,14 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const topK = Math.max(1, Math.min(20, Math.floor(input.topK ?? 6)));
     const audioMessages = this.getAudioMessages(scopeId, input.query, topK, true);
     const audioSection = this.formatAudioRecall(scopeId, audioMessages, 1200);
+    const imageMessages = input.query.trim() ? this.runtime.images.listMemoryImages(scopeId, input.query, topK).filter(item => item.status === 'ready') : [];
+    const imageSection = this.formatImageRecall(scopeId, imageMessages, 1200);
     return {
       ...result,
       audioMessages,
-      promptContextPreview: [result.promptContextPreview, audioSection].filter(Boolean).join('\n\n'),
-      estimatedTokens: result.estimatedTokens + Math.ceil(audioSection.length / 3),
+      imageMessages,
+      promptContextPreview: [result.promptContextPreview, audioSection, imageSection].filter(Boolean).join('\n\n'),
+      estimatedTokens: result.estimatedTokens + Math.ceil((audioSection.length + imageSection.length) / 3),
     };
   }
 }

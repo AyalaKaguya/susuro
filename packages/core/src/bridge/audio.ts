@@ -21,6 +21,13 @@ export interface ChatAudioHooks {
   } | undefined>;
 }
 
+export interface ChatImageHooks {
+  ingest(inbound: QQInbound): void;
+  forget(inbound: QQInbound): void;
+  get(scopeId: string, messageId: string): { readonly status: 'pending' | 'ready' | 'failed'; readonly text?: string } | undefined;
+  wait(scopeId: string, messageId: string, signal?: AbortSignal): Promise<void>;
+}
+
 export function projectChatAudio(mapper: OpaqueIdMapper, audio: ChatAudioResult) {
   return {
     segment_index: audio.segmentIndex,

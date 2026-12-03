@@ -273,6 +273,35 @@ test('AwarenessEngine builds timeline, speaker stats, topics, reply threads, and
   }
 });
 
+test('history hydration restores lost media markers without restoring recalled messages', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-aware-media-'));
+  try {
+    const cfg = new ConfigService({ baseDir: dir, env: { ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005' } });
+    const gateway: RosterQueryClient = { async query<T = unknown>(action: string): Promise<T | undefined> {
+      if (action !== 'get_group_msg_history') return undefined;
+      return { messages: [
+        { message_id: 101, user_id: 100000004, message: [{ type: 'text', data: { text: '看看这个' } }, { type: 'video', data: { file: 'clip' } }] },
+        { message_id: 102, user_id: 100000004, message: [{ type: 'image', data: { file: 'image' } }] },
+        { message_id: 103, user_id: 100000004, message: [{ type: 'file', data: { name: 'speech.mp3', file: 'audio' } }] },
+        { message_id: 104, user_id: 100000004, message: [{ type: 'video', data: { file: 'deleted' } }] },
+      ] } as T;
+    } };
+    const awareness = new AwarenessEngine(cfg, gateway);
+    for (const messageId of ['101', '102', '103', '104']) {
+      awareness.ingest(msg({ messageId, text: '看看这个', directText: '看看这个' }));
+    }
+    awareness.ingest(msg({ messageId: '104', kind: 'recall', text: '', directText: '' }));
+    await awareness.hydrateGroupHistory('100000001', 40);
+    const timeline = awareness.getTimeline('100000001');
+    assert.equal(timeline.find(entry => entry.messageId === '101')?.text, '看看这个 [视频]');
+    assert.equal(timeline.find(entry => entry.messageId === '102')?.imageCount, 1);
+    assert.equal(timeline.find(entry => entry.messageId === '103')?.text, '看看这个 [音频]');
+    assert.equal(timeline.find(entry => entry.messageId === '104' && entry.kind === 'message')?.text, '看看这个');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('AwarenessEngine flush merges private message history before writing after restart', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-aware-restart-'));
   try {

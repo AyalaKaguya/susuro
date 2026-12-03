@@ -107,6 +107,7 @@ export interface GatewayModelConfig {
   readonly decision?: GatewayModelSelection;
   readonly bert?: GatewayModelSelection;
   readonly memory?: GatewayModelSelection;
+  readonly vision?: GatewayModelSelection;
   readonly asr?: { readonly base_url: string };
   readonly providers?: Readonly<Record<string, GatewayModelProvider>>;
 }
@@ -239,6 +240,23 @@ export interface GroupTimelineItem {
   readonly imageCount: number;
   readonly hasForward: boolean;
   readonly recalled?: boolean;
+  readonly mediaRecognition?: {
+    readonly image?: { readonly status: 'pending' | 'ready' | 'failed'; readonly text?: string };
+    readonly audio: readonly {
+      readonly segmentIndex: number;
+      readonly status: 'pending' | 'ready' | 'failed';
+      readonly text?: string;
+      readonly durationMs?: number;
+    }[];
+  };
+}
+
+export interface GroupMessageMedia {
+  readonly items: readonly {
+    readonly kind: 'image' | 'audio' | 'video';
+    readonly index: number;
+  }[];
+  readonly sourceAvailable: boolean;
 }
 
 export interface GroupThreadItem {
@@ -633,7 +651,7 @@ export interface FirewallPipelineSimulationResponse {
 
 export * from './memory.js';
 
-export type TokenUsageSource = 'acp' | 'memory' | 'embedding';
+export type TokenUsageSource = 'acp' | 'memory' | 'embedding' | 'vision';
 export type TokenUsageRange = '24h' | '7d' | '30d' | 'all';
 export type TokenUsageGranularity = 'hour' | 'day';
 

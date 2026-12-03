@@ -8,7 +8,7 @@ import type { PermissionEngine } from '../infra/permission/engine.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
 import type { QQInbound } from '../onebot/protocol.js';
-import { projectChatAudio, type ChatAudioHooks } from './audio.js';
+import { projectChatAudio, type ChatAudioHooks, type ChatImageHooks } from './audio.js';
 import type { ChatContextStore } from './chat-context-store.js';
 import type { ChatMcpServer } from './chat-mcp-server.js';
 import { ContextBuffer } from './context-buffer.js';
@@ -49,6 +49,7 @@ export interface LoopInfraHooks {
   readonly chatMcp?: ChatMcpServer;
   readonly contextStore?: ChatContextStore;
   readonly getAudioHooks?: () => ChatAudioHooks | undefined;
+  readonly getImageHooks?: () => ChatImageHooks | undefined;
   readonly recallMemory?: MemoryRecallProvider;
   readonly memoryRecallTimeoutMs?: number;
   readonly getEffectiveConfig?: (scopeId: string) => EffectiveGroupConfig;
@@ -584,6 +585,16 @@ export class ConversationLoop {
       assetRefs: meta.assetRefs,
       attachedImageRefs: attachedImages.map(img => img.assetRef),
       audioContext: audioSections(),
+      imageContext: (() => {
+        const hooks = this.infra.getImageHooks?.();
+        if (!hooks || !mapper) return [];
+        const ids = new Set([...this.context.recentMessageIds(), ...(inbound.replyToMsgId ? [inbound.replyToMsgId] : []), ...(inbound.messageId ? [inbound.messageId] : [])]);
+        return [...ids].reverse().flatMap(id => {
+          if (this.infra.contextStore?.isMessageRecalled(this.scopeId, id)) return [];
+          const result = hooks.get(this.scopeId, id);
+          return result ? [{ msg_ref: mapper.toMsgRef(id), status: result.status, ...(result.text ? { description: mapper.sanitizeText(result.text).slice(0, 1600) } : {}) }] : [];
+        }).slice(0, 4);
+      })(),
       spokenTrigger: meta.spokenTrigger,
     });
 

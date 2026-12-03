@@ -7,8 +7,10 @@ import {
   Param,
   Post,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { ConsoleTokenGuard } from '../auth/console-token.guard.js';
 import { SusuroRuntimeService } from '../runtime/susuro-runtime.service.js';
 
@@ -30,6 +32,26 @@ export class GroupsController {
     const raw = limit ? Number(limit) : 80;
     const clamped = Number.isFinite(raw) ? Math.max(10, Math.min(200, Math.floor(raw))) : 80;
     return await this.runtime.getGroupDetail(scopeId, clamped);
+  }
+
+  @Get(':scopeId/messages/:messageId/media')
+  async getMessageMedia(@Param('scopeId') scopeId: string, @Param('messageId') messageId: string) {
+    return this.runtime.groupMessageMedia.list(scopeId, messageId);
+  }
+
+  @Get(':scopeId/messages/:messageId/media/:kind/:index')
+  async getMessageMediaContent(
+    @Param('scopeId') scopeId: string,
+    @Param('messageId') messageId: string,
+    @Param('kind') kind: string,
+    @Param('index') index: string,
+    @Res() response: Response,
+  ) {
+    const media = await this.runtime.groupMessageMedia.download(scopeId, messageId, kind, Number(index));
+    response.setHeader('Content-Type', media.mimeType);
+    response.setHeader('Cache-Control', 'private, no-store');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.send(media.bytes);
   }
 
   @Post(':scopeId/refresh-roster')

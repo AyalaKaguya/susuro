@@ -25,6 +25,7 @@ const ROLES = [
   { id: 'decision', name: 'Decision', purpose: '判断是否介入对话' },
   { id: 'bert', name: 'BERT', purpose: '防火墙语义匹配与记忆向量编码共用' },
   { id: 'memory', name: 'Memory', purpose: '记忆梳理、情景聚类与图谱抽取' },
+  { id: 'vision', name: 'Vision', purpose: '异步提取聊天图片内容' },
 ] as const;
 
 type ModelRole = (typeof ROLES)[number]['id'];

@@ -11,6 +11,7 @@ import { MemoryEpisodesAuditPanel } from '@/components/memory/MemoryEpisodesAudi
 import { MemoryGraphCanvas } from '@/components/memory/MemoryGraphCanvas';
 import { MemoryHeaderBar } from '@/components/memory/MemoryHeaderBar';
 import { MemoryRecallTestPanel } from '@/components/memory/MemoryRecallTestPanel';
+import { MemoryMediaPanel } from '@/components/memory/MemoryMediaPanel';
 import { MemorySocialPanel } from '@/components/memory/MemorySocialPanel';
 import { MemoryTracePanel } from '@/components/memory/MemoryTracePanel';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -208,6 +209,7 @@ function MemoryWorkspace() {
             <TabsTrigger value="recall">
               召回测试
             </TabsTrigger>
+            <TabsTrigger value="media">图片与音频</TabsTrigger>
             <TabsTrigger value="episodes" className="tabular-nums">
               情景与流水 ({detail.scope.episodeCount})
             </TabsTrigger>
@@ -232,6 +234,10 @@ function MemoryWorkspace() {
               scopeId={selectedScopeId}
               refreshVersion={refreshVersion}
             />
+          </TabsContent>
+
+          <TabsContent value="media" className="mt-0 flex min-h-0 flex-1 flex-col">
+            <MemoryMediaPanel scopeId={selectedScopeId} refreshVersion={refreshVersion} />
           </TabsContent>
 
           <TabsContent value="episodes" className="mt-0 flex min-h-0 flex-1 flex-col">

@@ -191,6 +191,7 @@ export {
   type ResolvedGroupPromptMention,
 } from './bridge/reply-format.js';
 export { getGlobalAcpSkillCatalog } from './acp/global-skills.js';
+export type { ChatImageHooks } from './bridge/audio.js';
 export {
   inspectGatewayModelSettings,
   resolveGatewayProviderEndpoint,
