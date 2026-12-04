@@ -4,6 +4,7 @@ export interface ConsoleStreamEvent {
   readonly id: string;
   readonly ts: string;
   readonly type: ConsoleStreamEventType;
+  readonly scopeId?: string;
   readonly summary: string;
   readonly data: Record<string, unknown>;
 }
@@ -709,4 +710,24 @@ export interface TokenUsageResponse {
   readonly summary: TokenUsageSummary;
   readonly buckets: readonly TokenUsageTimeBucket[];
   readonly models: readonly TokenUsageModelRow[];
+}
+
+export type ScheduledTaskStatus = 'pending' | 'running' | 'sent' | 'cancelled' | 'expired' | 'failed';
+
+export interface ScheduledTask {
+  readonly id: string;
+  readonly scopeId: string;
+  readonly userId: number;
+  readonly title: string;
+  readonly dueAt: number;
+  readonly expiresAt: number | null;
+  readonly status: ScheduledTaskStatus;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly result: string | null;
+}
+
+export interface ScheduledTasksResponse {
+  readonly asOf: number;
+  readonly tasks: readonly ScheduledTask[];
 }

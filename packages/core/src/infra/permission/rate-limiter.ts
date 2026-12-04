@@ -4,6 +4,8 @@ export interface RateLimitConsumeResult {
   readonly retryAfterMs: number;
 }
 
+const MAX_BUCKETS = 4096;
+
 /**
  * In-memory sliding window rate limiter keyed by user/group scopes.
  */
@@ -20,6 +22,8 @@ export class SlidingWindowRateLimiter {
     const active = existing ? existing.filter(ts => ts > cutoff) : [];
 
     if (active.length >= limit) {
+      // Refresh LRU position without adding a new hit.
+      this.buckets.delete(key);
       this.buckets.set(key, active);
       const oldest = active[0] ?? now;
       return {
@@ -30,10 +34,16 @@ export class SlidingWindowRateLimiter {
     }
 
     active.push(now);
+    this.buckets.delete(key);
     this.buckets.set(key, active);
 
-    if (this.buckets.size > 4096) {
+    if (this.buckets.size > MAX_BUCKETS) {
       this.prune(cutoff);
+      while (this.buckets.size > MAX_BUCKETS) {
+        const oldestKey = this.buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.buckets.delete(oldestKey);
+      }
     }
 
     return {

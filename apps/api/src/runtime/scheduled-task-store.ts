@@ -2,21 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
+import type { ScheduledTask, ScheduledTaskStatus } from '@susuro/contracts';
 
-export type ScheduledTaskStatus = 'pending' | 'running' | 'sent' | 'cancelled' | 'expired' | 'failed';
-
-export interface ScheduledTask {
-  readonly id: string;
-  readonly scopeId: string;
-  readonly userId: number;
-  readonly title: string;
-  readonly dueAt: number;
-  readonly expiresAt: number | null;
-  readonly status: ScheduledTaskStatus;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-  readonly result: string | null;
-}
+export type { ScheduledTask, ScheduledTaskStatus };
 
 export interface ScheduledTaskInput {
   readonly id?: string;

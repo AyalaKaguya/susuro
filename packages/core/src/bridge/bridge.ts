@@ -28,6 +28,7 @@ const PENDING_REACTION_EMOJI_ID = '481';
 const TYPING_CHARS_PER_SECOND = 8;
 const TEXT_SEND_PAUSE_MS = 3000;
 const MAX_PENDING_AUDIO_WAKES = 500;
+const MAX_LOOPS = 200;
 
 function isSameTtsConfig(
   first: { readonly base_url: string; readonly model: string; readonly voice: string },
@@ -318,8 +319,30 @@ export class AcpBridge {
         },
       );
       this.loops.set(scopeId, loop);
+      this.evictIdlePrivateLoopsIfNeeded(scopeId);
     }
     return loop;
+  }
+
+  private evictIdlePrivateLoopsIfNeeded(activeScopeId: string): void {
+    if (this.loops.size <= MAX_LOOPS) return;
+    let oldestScope: string | undefined;
+    let oldestUsedAt = Number.POSITIVE_INFINITY;
+    for (const [scope, candidate] of this.loops.entries()) {
+      if (scope === activeScopeId || !scope.startsWith('private:')) continue;
+      const status = candidate.getStatus();
+      if (status.busy || status.activeTaskCount > 0 || status.queueLength > 0) continue;
+      const usedAt = status.lastUsedAt ?? 0;
+      if (usedAt < oldestUsedAt) {
+        oldestUsedAt = usedAt;
+        oldestScope = scope;
+      }
+    }
+    if (oldestScope) {
+      const evicted = this.loops.get(oldestScope);
+      this.loops.delete(oldestScope);
+      void evicted?.stop().catch(() => undefined);
+    }
   }
 
   private handleInbound(rawInbound: QQInbound, uploadedAudio = false): void {

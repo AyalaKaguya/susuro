@@ -116,6 +116,7 @@ export function rewriteText(text: string, rules: ReturnType<typeof compileRewrit
   let current = text;
   const matchedIds: string[] = [];
   for (const { id, pattern, replacement } of rules) {
+    pattern.lastIndex = 0;
     const parts: string[] = [];
     let end = 0;
     let length = 0;

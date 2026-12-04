@@ -1,7 +1,7 @@
-import { NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { parseMessageContent, type QQInbound, type QQInboundAudio, type QQInboundImage, type QQSegment } from '@susuro/core';
 import type { GroupMessageMedia } from '@susuro/contracts';
-import type { SusuroRuntimeService } from './susuro-runtime.service.js';
+import { SusuroRuntimeService } from './susuro-runtime.service.js';
 
 const MAX_VIDEO_BYTES = 64 * 1024 * 1024;
 const CACHE_MS = 30_000;
@@ -63,10 +63,14 @@ async function downloadVideo(data: Record<string, unknown>): Promise<{ bytes: Bu
 }
 
 /** Resolve media only for messages already present in this group's timeline. */
+@Injectable()
 export class GroupMessageMediaService {
   private readonly cache = new Map<string, { expires: number; promise: Promise<Sources> }>();
 
-  constructor(private readonly runtime: SusuroRuntimeService) {}
+  constructor(
+    @Inject(SusuroRuntimeService)
+    private readonly runtime: SusuroRuntimeService,
+  ) {}
 
   private assertMessage(scope: string, message: string) {
     const item = this.runtime.awareness.getTimeline(scope, 200).find(candidate =>

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { MemoryLabService } from './memory-lab.service.js';
+import { SandboxAuditService } from './sandbox-audit.service.js';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
 import { parseCodexRolloutChunk, parseCodexRolloutContent } from './token-usage-store.js';
 
@@ -179,8 +180,9 @@ test('SusuroRuntimeService.readAuditLogs reads newest entries across multiple ch
   const prevRoot = process.env.SUSURO_ROOT;
   process.env.SUSURO_ROOT = dir;
   const runtime = new SusuroRuntimeService();
+  const sandboxAudit = new SandboxAuditService(runtime);
   try {
-    const res = await runtime.readAuditLogs({ date: '2026-12-04', kind: 'tool', limit: 5 });
+    const res = await sandboxAudit.readAuditLogs({ date: '2026-12-04', kind: 'tool', limit: 5 });
     assert.equal(res.events.length, 5);
     assert.deepEqual(
       res.events.map(e => e.seq),

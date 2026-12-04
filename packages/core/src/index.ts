@@ -217,4 +217,15 @@ export {
   type GatewayProviderProbeResult,
   type GatewayTokenUsage,
 } from './infra/gateway/client.js';
+export {
+  DomainEventBus,
+  type CoreDomainEvent,
+  type CoreDomainEventOf,
+  type CoreDomainEventType,
+} from './infra/events/domain-event-bus.js';
+export {
+  createCoreRuntime,
+  type CoreRuntimeBundle,
+  type CoreRuntimeOptions,
+} from './runtime-factory.js';
 export * from './infra/memory/index.js';

@@ -13,8 +13,13 @@ import { PermissionsController } from './controllers/permissions.controller.js';
 import { SandboxesController } from './controllers/sandboxes.controller.js';
 import { TokensController } from './controllers/tokens.controller.js';
 import { ScheduledTasksController } from './controllers/scheduled-tasks.controller.js';
-import { ScheduledTaskService } from './runtime/scheduled-task.service.js';
+import { ConsoleEventBusService } from './runtime/console-event-bus.service.js';
+import { FirewallConsoleService } from './runtime/firewall-console.service.js';
+import { GroupConsoleService } from './runtime/group-console.service.js';
+import { GroupMessageMediaService } from './runtime/group-message-media.js';
 import { MemoryLabService } from './runtime/memory-lab.service.js';
+import { SandboxAuditService } from './runtime/sandbox-audit.service.js';
+import { ScheduledTaskService } from './runtime/scheduled-task.service.js';
 import { SusuroRuntimeService } from './runtime/susuro-runtime.service.js';
 import { TokenUsageService } from './runtime/token-usage.service.js';
 
@@ -34,7 +39,12 @@ import { TokenUsageService } from './runtime/token-usage.service.js';
     TokensController,
   ],
   providers: [
+    ConsoleEventBusService,
     SusuroRuntimeService,
+    GroupMessageMediaService,
+    GroupConsoleService,
+    FirewallConsoleService,
+    SandboxAuditService,
     ScheduledTaskService,
     MemoryLabService,
     TokenUsageService,

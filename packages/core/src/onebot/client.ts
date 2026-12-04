@@ -125,6 +125,7 @@ const supportedQueries: ReadonlySet<OneBotQueryAction> = new Set([
 export class OneBotClient extends EventEmitter<OneBotEvents> {
   private readonly connections = new Map<Role, WebSocket>();
   private readonly reconnects = new Set<NodeJS.Timeout>();
+  private readonly reconnectAttempts = new Map<Role, number>();
   private readonly pending = new Map<string, Pending>();
   private readonly recent = new Map<string, SeenMessage>();
   private stopped = false;
@@ -139,12 +140,14 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
 
   start(): void {
     this.stopped = false;
+    this.reconnectAttempts.clear();
     this.connect(this.config.eventUrl ? 'api' : 'universal', this.config.url);
     if (this.config.eventUrl) this.connect('event', this.config.eventUrl);
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.reconnectAttempts.clear();
     for (const timer of this.reconnects) clearTimeout(timer);
     this.reconnects.clear();
     for (const pending of this.pending.values()) pending.finish();
@@ -224,7 +227,10 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
       headers: this.config.accessToken ? { Authorization: `Bearer ${this.config.accessToken}` } : undefined,
     });
     this.connections.set(role, socket);
-    socket.on('open', () => this.emitConnection({ role, state: 'open' }));
+    socket.on('open', () => {
+      this.reconnectAttempts.set(role, 0);
+      this.emitConnection({ role, state: 'open' });
+    });
     socket.on('error', () => this.emitConnection({ role, state: 'error' }));
     socket.on('message', (raw, binary) => {
       if (!binary && !this.stopped) this.receive(role, socket, raw);
@@ -236,10 +242,18 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
       }
       this.emitConnection({ role, state: 'closed', code });
       if (this.stopped) return;
+      const attempt = this.reconnectAttempts.get(role) ?? 0;
+      this.reconnectAttempts.set(role, Math.min(attempt + 1, 10));
+      const baseDelay = Math.max(250, this.config.reconnectMs);
+      const cappedDelay = Math.min(30_000, baseDelay * (2 ** Math.min(attempt, 6)));
+      const jitter = Math.floor(Math.random() * Math.min(1000, Math.max(100, cappedDelay * 0.2)));
       const timer = setTimeout(() => {
         this.reconnects.delete(timer);
-        if (!this.stopped) this.connect(role, url);
-      }, this.config.reconnectMs);
+        if (this.stopped) return;
+        const freshUrl = role === 'event' ? (this.config.eventUrl ?? this.config.url) : this.config.url;
+        this.connect(role, freshUrl);
+      }, cappedDelay + jitter);
+      timer.unref?.();
       this.reconnects.add(timer);
     });
   }

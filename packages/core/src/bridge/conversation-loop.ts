@@ -137,10 +137,13 @@ function isOutboundDeliveryTool(title: string): boolean {
  * tool executions into background tasks, and routes completion back into the
  * agent for seamless continuation without blocking other conversations or new messages.
  */
+const MAX_QUEUE_DEPTH = 32;
+
 export class ConversationLoop {
   readonly context: ContextBuffer;
   private readonly queue: QueueItem[] = [];
   private readonly activeTasks = new Map<string, ActiveTask>();
+  private readonly activeTurnControllers = new Set<AbortController>();
   private readonly backgroundPromises = new Set<Promise<void>>();
   private readonly sessionMcpTokens = new Map<string, string>();
   private readonly scheduledLifetime = new AbortController();
@@ -184,6 +187,17 @@ export class ConversationLoop {
     if (this.stopped) return;
     const displayName = meta.actor?.displayName ?? this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId);
     if (!meta.alreadyRecorded) this.context.appendUser(inbound, displayName);
+    if (this.queue.length >= MAX_QUEUE_DEPTH) {
+      const dropIndex = this.queue.findIndex(item => item.kind === 'inbound' && item.meta.allowSilentSkip);
+      if (dropIndex >= 0) {
+        this.queue.splice(dropIndex, 1);
+      } else if (meta.allowSilentSkip) {
+        return;
+      } else {
+        const oldestInbound = this.queue.findIndex(item => item.kind === 'inbound');
+        if (oldestInbound >= 0) this.queue.splice(oldestInbound, 1);
+      }
+    }
     this.queue.push({ kind: 'inbound', inbound, meta });
     this.kickPump();
   }
@@ -213,6 +227,10 @@ export class ConversationLoop {
   async stop(): Promise<void> {
     this.stopped = true;
     this.scheduledLifetime.abort();
+    for (const controller of this.activeTurnControllers) {
+      controller.abort(new Error('Conversation loop stopped'));
+    }
+    this.activeTurnControllers.clear();
     for (const item of this.queue) {
       if (item.kind === 'scheduled') item.complete('unavailable');
     }
@@ -630,10 +648,12 @@ export class ConversationLoop {
     const { sessionId, isPrimary, promptText, promptImages, triggerInbound, actor, allowSilentSkip, nameMention, wakeWord } = params;
     const toolCalls = new Map<string, AcpToolCallInfo>();
     const abortController = new AbortController();
+    this.activeTurnControllers.add(abortController);
     const maxTimer = setTimeout(() => {
       abortController.abort(new Error(`ACP task exceeded ${this.config.asyncMaxMs}ms limit`));
       void this.acp.cancelSession(sessionId);
     }, this.config.asyncMaxMs);
+    maxTimer.unref?.();
 
     let asyncTimer: NodeJS.Timeout | undefined;
     let reactionTimer: NodeJS.Timeout | undefined;
@@ -866,6 +886,7 @@ export class ConversationLoop {
 
     this.backgroundPromises.add(completionWatcher);
     void completionWatcher.finally(() => {
+      this.activeTurnControllers.delete(abortController);
       this.backgroundPromises.delete(completionWatcher);
     });
 

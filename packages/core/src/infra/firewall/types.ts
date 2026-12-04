@@ -4,6 +4,7 @@ export type InboundFirewallAction = 'allow' | 'block' | 'sanitize' | 'flag';
 export type OutboundFirewallAction = 'allow' | 'block' | 'redact';
 
 export type FirewallStageId =
+  | 'message_source'
   | 'admission'
   | 'user_blacklist'
   | 'inbound_fulltext'

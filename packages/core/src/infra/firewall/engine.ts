@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { QQInbound } from '../../onebot/protocol.js';
 import { asRecord, positiveId } from '../../onebot/protocol.js';
-import { countGroupPromptMentions } from '../../bridge/reply-format.js';
-import type { EffectiveGroupConfig, SusuroConfig } from '../config/schema.js';
+import { countGroupPromptMentions } from '../text/group-prompt-mentions.js';
+import type { EffectiveGroupConfig, FirewallConfig, SusuroConfig } from '../config/schema.js';
 import type { AuditLogger } from '../permission/audit.js';
 import { sanitizeFilenameSegment } from '../sandbox/filename.js';
 import { prepareOutboundPayload } from './outbound-payload.js';
@@ -178,6 +178,15 @@ function mapInboundText(inbound: QQInbound, transform: (text: string, target: st
  * Per-scope multi-stage inbound & outbound security firewall.
  * Evaluates inbound messages and the outbound payloads accepted by the bridge.
  */
+interface CompiledFirewallRules {
+  readonly inboundCustom: readonly NamedRegexRule[];
+  readonly semanticTopic: readonly NamedRegexRule[];
+  readonly inboundRewrites: ReturnType<typeof compileRewrites>;
+  readonly outboundRewrites: ReturnType<typeof compileRewrites>;
+  readonly outboundCustom: readonly NamedRegexRule[];
+  readonly outboundSemantic: readonly NamedRegexRule[];
+}
+
 export class FirewallEngine {
   private readonly inboundDedup = new Map<string, number>();
   private readonly outboundDedup = new Map<string, number>();
@@ -185,9 +194,26 @@ export class FirewallEngine {
   private readonly outboundRateHits = new Map<string, number[]>();
   private readonly outboundContextHistory = new Map<string, string[]>();
   private readonly stageTelemetry = new Map<string, Map<FirewallStageId, MutableStageStats>>();
+  private readonly compiledRulesCache = new WeakMap<FirewallConfig, CompiledFirewallRules>();
   private readonly decisionLogs: FirewallDecisionRecord[] = [];
   private decisionSeq = 0;
   private memoryIngestHook?: (inbound: QQInbound) => void;
+
+  private getCompiledRules(fw: FirewallConfig): CompiledFirewallRules {
+    let compiled = this.compiledRulesCache.get(fw);
+    if (!compiled) {
+      compiled = {
+        inboundCustom: compilePatterns(fw.inboundDenyPatterns, 'inbound_custom'),
+        semanticTopic: compilePatterns(fw.semanticDenyTopics, 'semantic_topic'),
+        inboundRewrites: compileRewrites(fw.inboundRewriteRules, 'inbound_rewrite'),
+        outboundRewrites: compileRewrites(fw.outboundRewriteRules, 'outbound_rewrite'),
+        outboundCustom: compilePatterns(fw.outboundDenyPatterns, 'outbound_custom'),
+        outboundSemantic: compilePatterns(fw.outboundSemanticDenyTopics, 'outbound_semantic'),
+      };
+      this.compiledRulesCache.set(fw, compiled);
+    }
+    return compiled;
+  }
 
   setMemoryIngestHook(hook: ((inbound: QQInbound) => void) | undefined): void {
     this.memoryIngestHook = hook;
@@ -233,9 +259,10 @@ export class FirewallEngine {
     if (!fw.enabled || !fw.inboundEnabled) return text;
     if (text.length > fw.maxInboundChars && fw.inboundOversizeAction === 'block') return undefined;
     let result = text.slice(0, fw.maxInboundChars);
+    const compiled = this.getCompiledRules(fw);
     const fulltextRules = [
       ...(fw.builtinPromptInjectionGuard ? BUILTIN_PROMPT_INJECTION_RULES : []),
-      ...compilePatterns(fw.inboundDenyPatterns, 'inbound_custom'),
+      ...compiled.inboundCustom,
     ];
     if (matchPatterns([{ target: 'text', text: result }], fulltextRules).length) {
       if (fw.promptInjectionAction === 'block') return undefined;
@@ -244,7 +271,7 @@ export class FirewallEngine {
       }
     }
     if (fw.semanticEnabled && fw.semanticTextEnabled) {
-      const semanticRules = [...BUILTIN_SEMANTIC_TEXT_RULES, ...compilePatterns(fw.semanticDenyTopics, 'semantic_topic')];
+      const semanticRules = [...BUILTIN_SEMANTIC_TEXT_RULES, ...compiled.semanticTopic];
       if (matchPatterns([{ target: 'text', text: result }], semanticRules).length) {
         if (fw.semanticAction === 'block') return undefined;
         if (fw.semanticAction === 'sanitize') {
@@ -252,7 +279,7 @@ export class FirewallEngine {
         }
       }
     }
-    const rewritten = rewriteText(result, compileRewrites(fw.inboundRewriteRules, 'inbound_rewrite'), fw.maxInboundChars);
+    const rewritten = rewriteText(result, compiled.inboundRewrites, fw.maxInboundChars);
     return rewritten.overflow ? undefined : rewritten.text;
   }
 
@@ -418,13 +445,14 @@ export class FirewallEngine {
     let overallStage: FirewallStageId | undefined;
     const riskNotes: string[] = [];
 
+    const compiled = this.getCompiledRules(fw);
     const fulltextRules: NamedRegexRule[] = [
       ...(fw.builtinPromptInjectionGuard ? BUILTIN_PROMPT_INJECTION_RULES : []),
-      ...compilePatterns(fw.inboundDenyPatterns, 'inbound_custom'),
+      ...compiled.inboundCustom,
     ];
     const semanticTextRules: NamedRegexRule[] = [
       ...BUILTIN_SEMANTIC_TEXT_RULES,
-      ...compilePatterns(fw.semanticDenyTopics, 'semantic_topic'),
+      ...compiled.semanticTopic,
     ];
 
     if (currentInbound.kind === 'message') {
@@ -849,7 +877,7 @@ export class FirewallEngine {
         durationMs: 0,
       });
     } else {
-      const rules = compileRewrites(fw.inboundRewriteRules, 'inbound_rewrite');
+      const rules = compiled.inboundRewrites;
       const matches: FirewallMatch[] = [];
       let overflow = false;
       let changed = false;
@@ -1003,11 +1031,12 @@ export class FirewallEngine {
       return { allowed: false, action: 'block', reason, rule, stageId, stages: traces, text: '' };
     };
 
+    const compiled = this.getCompiledRules(fw);
     const outRewrite = 'outbound_rewrite';
     if (fw.outboundRewriteRules.length === 0) {
       traces.push(stageTrace(outRewrite, 'skipped', 'no_rewrite_rules'));
     } else {
-      const rules = compileRewrites(fw.outboundRewriteRules, outRewrite);
+      const rules = compiled.outboundRewrites;
       const matches: FirewallMatch[] = [];
       let changed = false;
       for (const part of payload.parts) {
@@ -1041,7 +1070,7 @@ export class FirewallEngine {
       })),
       ...BUILTIN_DLP_RULES,
     ] : [];
-    const customRules = compilePatterns(fw.outboundDenyPatterns, 'outbound_custom');
+    const customRules = compiled.outboundCustom;
     const atAllRules = fw.allowOutboundAtAll ? [] : [{ id: 'allow_outbound_at_all', pattern: AT_ALL_PATTERN }];
     const urlRules = fw.blockOutboundUrls ? [{ id: 'block_outbound_urls', pattern: URL_PATTERN }] : [];
     const blockRules = [...atAllRules, ...urlRules, ...customRules];
@@ -1088,7 +1117,7 @@ export class FirewallEngine {
     started = Date.now();
     const semanticRules = fw.outboundSemanticEnabled ? [
       ...BUILTIN_OUTBOUND_SEMANTIC_RULES,
-      ...compilePatterns(fw.outboundSemanticDenyTopics, 'outbound_semantic'),
+      ...compiled.outboundSemantic,
     ] : [];
     const historySize = Math.max(0, fw.outboundContextWindowSize - 1);
     const history = request.contextMessages ?? this.outboundContextHistory.get(request.scopeId) ?? [];

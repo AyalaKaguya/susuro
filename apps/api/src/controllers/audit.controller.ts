@@ -6,14 +6,14 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ConsoleTokenGuard } from '../auth/console-token.guard.js';
-import { SusuroRuntimeService } from '../runtime/susuro-runtime.service.js';
+import { SandboxAuditService } from '../runtime/sandbox-audit.service.js';
 
 @UseGuards(ConsoleTokenGuard)
 @Controller('api/audit')
 export class AuditController {
   constructor(
-    @Inject(SusuroRuntimeService)
-    private readonly runtime: SusuroRuntimeService,
+    @Inject(SandboxAuditService)
+    private readonly sandboxAudit: SandboxAuditService,
   ) {}
 
   @Get()
@@ -22,7 +22,7 @@ export class AuditController {
     @Query('kind') kind?: string,
     @Query('limit') limit?: string,
   ) {
-    return await this.runtime.readAuditLogs({
+    return await this.sandboxAudit.readAuditLogs({
       date,
       kind,
       limit: limit ? Number(limit) : undefined,

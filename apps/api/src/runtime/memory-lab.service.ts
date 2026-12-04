@@ -70,6 +70,8 @@ interface AwarenessDiskEntry {
 const DEFAULT_WINDOW_STRATEGY: MemoryWindowStrategy = 'silence_gap';
 const DEFAULT_WINDOW_SIZE = 24;
 const DEFAULT_SILENCE_GAP_MS = 20 * 60_000;
+const INGEST_BATCH_FLUSH_MS = 500;
+const INGEST_BATCH_MAX_SIZE = 25;
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -164,11 +166,14 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private readonly activeScopes = new Map<string, { cancelled: boolean; shuttingDown: boolean }>();
   private readonly activeTasks = new Map<string, Promise<void>>();
   private readonly inFlightIngests = new Set<Promise<void>>();
+  private readonly pendingIngestQueues = new Map<string, MemoryRawMessage[]>();
+  private readonly pendingIngestTimers = new Map<string, NodeJS.Timeout>();
   private readonly pendingAutoChecks = new Set<string>();
   private readonly hydratedQuoteCache = new Map<string, MemoryRawMessage | null>();
   private readonly autoFailureAt = new Map<string, number>();
   private readonly manualCancelledAtCount = new Map<string, number>();
   private autoTimer?: NodeJS.Timeout;
+  private unsubscribeInboundAccepted?: () => void;
   private unsubscribeAudio?: () => void;
   private unsubscribeImages?: () => void;
   private closing = false;
@@ -204,10 +209,17 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const interruptedRunIds = this.store.recoverInterruptedRuns();
 
     this.closing = false;
-    this.runtime.firewall.setMemoryIngestHook(inbound => {
-      if (this.closing) return;
-      this.trackIngest(this.ingestLiveInbound(inbound));
-    });
+    if (this.runtime.eventBus) {
+      this.unsubscribeInboundAccepted = this.runtime.eventBus.on('chat.inbound.accepted', event => {
+        if (this.closing) return;
+        this.trackIngest(this.ingestLiveInbound(event.inbound));
+      });
+    } else {
+      this.runtime.firewall.setMemoryIngestHook(inbound => {
+        if (this.closing) return;
+        this.trackIngest(this.ingestLiveInbound(inbound));
+      });
+    }
     this.unsubscribeAudio = this.runtime.audio.subscribe(inbound => {
       const msgId = this.inboundMessageId(inbound);
       if (inbound.kind === 'recall') {
@@ -265,15 +277,23 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     this.closing = true;
+    const closingStore = this.store;
+    this.unsubscribeInboundAccepted?.();
+    this.unsubscribeInboundAccepted = undefined;
     this.unsubscribeAudio?.();
     this.unsubscribeImages?.();
-    this.runtime.firewall.setMemoryIngestHook(undefined);
+    if (!this.runtime.eventBus) {
+      this.runtime.firewall.setMemoryIngestHook(undefined);
+    }
     this.runtime.bridge.setMemoryRecallProvider(undefined);
     this.runtime.setMemoryPipelineBadgesProvider(undefined);
     this.runtime.configService.off('change', this.onConfigChange);
     if (this.autoTimer) {
       clearInterval(this.autoTimer);
       this.autoTimer = undefined;
+    }
+    if (this.pendingIngestQueues.size > 0 || this.pendingIngestTimers.size > 0) {
+      await this.flushPendingIngests().catch(() => {});
     }
     for (const ctrl of this.activeScopes.values()) {
       ctrl.shuttingDown = true;
@@ -288,12 +308,14 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         }),
       ]);
     }
-    this.activeScopes.clear();
-    this.activeTasks.clear();
-    this.inFlightIngests.clear();
-    this.store?.close();
-    this.store = undefined;
-    this.engine = undefined;
+    if (this.store === closingStore) {
+      this.activeScopes.clear();
+      this.activeTasks.clear();
+      this.inFlightIngests.clear();
+      this.store = undefined;
+      this.engine = undefined;
+    }
+    closingStore?.close();
   }
 
   private requireStore(): MemoryConsolidationStore {
@@ -644,8 +666,68 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       reply_to: inbound.replyToMsgId?.trim() || null,
     };
 
-    const inserted = this.insertRawMessage(scopeId, msg);
-    await this.finishRawMessageIngest(scopeId, msg.msg_id, inserted);
+    this.enqueueRawMessageIngest(scopeId, msg);
+  }
+
+  private enqueueRawMessageIngest(scopeId: string, message: MemoryRawMessage): void {
+    let queue = this.pendingIngestQueues.get(scopeId);
+    if (!queue) {
+      queue = [];
+      this.pendingIngestQueues.set(scopeId, queue);
+    }
+    queue.push(message);
+
+    if (queue.length >= INGEST_BATCH_MAX_SIZE) {
+      this.trackIngest(this.flushScopeIngest(scopeId));
+      return;
+    }
+
+    if (!this.pendingIngestTimers.has(scopeId)) {
+      const timer = setTimeout(() => {
+        this.pendingIngestTimers.delete(scopeId);
+        this.trackIngest(this.flushScopeIngest(scopeId));
+      }, INGEST_BATCH_FLUSH_MS);
+      timer.unref?.();
+      this.pendingIngestTimers.set(scopeId, timer);
+    }
+  }
+
+  async flushPendingIngests(scopeId?: string): Promise<void> {
+    if (scopeId) {
+      await this.flushScopeIngest(scopeId);
+      return;
+    }
+    const scopes = [...new Set([...this.pendingIngestQueues.keys(), ...this.pendingIngestTimers.keys()])];
+    for (const scope of scopes) {
+      await this.flushScopeIngest(scope);
+    }
+  }
+
+  private async flushScopeIngest(scopeId: string): Promise<void> {
+    const timer = this.pendingIngestTimers.get(scopeId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingIngestTimers.delete(scopeId);
+    }
+    const batch = this.pendingIngestQueues.get(scopeId);
+    if (!batch || batch.length === 0) {
+      this.pendingIngestQueues.delete(scopeId);
+      return;
+    }
+    this.pendingIngestQueues.delete(scopeId);
+
+    const store = this.store;
+    if (!store) return;
+
+    const { insertedCount } = store.upsertDatasetMessages({
+      datasetId: this.runIdForScope(scopeId),
+      name: this.formatScopeLabel(scopeId),
+      sourceType: 'live_scope',
+      sourceRef: scopeId,
+      messages: batch,
+    });
+    const lastMsgId = batch[batch.length - 1]!.msg_id;
+    await this.finishRawMessageIngest(scopeId, lastMsgId, insertedCount > 0, insertedCount);
   }
 
   async ingestHistoricalAudio(inbound: QQInbound): Promise<void> {
@@ -709,7 +791,12 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     return insertedCount > 0;
   }
 
-  private async finishRawMessageIngest(scopeId: string, msgId: string, inserted: boolean): Promise<void> {
+  private async finishRawMessageIngest(
+    scopeId: string,
+    msgId: string,
+    inserted: boolean,
+    insertedCount = 1,
+  ): Promise<void> {
     const store = this.store;
     const resolved = await this.resolveGatewayEndpoints();
     if (!store || this.store !== store) return;
@@ -727,11 +814,20 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     });
 
     if (inserted) {
-      this.runtime.emitMemoryEvent(`Captured inbound message for memory in ${scopeId}`, {
-        scopeId,
-        msgId,
-      });
-      void this.maybeAutoConsolidateScope(scopeId).catch(() => {});
+      this.runtime.emitMemoryEvent(
+        insertedCount > 1
+          ? `Captured ${insertedCount} inbound messages for memory in ${scopeId}`
+          : `Captured inbound message for memory in ${scopeId}`,
+        {
+          scopeId,
+          msgId,
+          count: insertedCount,
+          action: 'ingest',
+        },
+      );
+      if (!this.closing) {
+        void this.maybeAutoConsolidateScope(scopeId).catch(() => {});
+      }
     }
   }
 

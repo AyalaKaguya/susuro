@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ConflictException, UnprocessableEntityException } from '@nestjs/common';
+import { FirewallConsoleService } from './firewall-console.service.js';
 import { MemoryLabService } from './memory-lab.service.js';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
 
@@ -84,11 +85,12 @@ test('SusuroRuntimeService.updateFirewallScope refuses to overwrite malformed su
   const prevRoot = process.env.SUSURO_ROOT;
   process.env.SUSURO_ROOT = dir;
   const runtime = new SusuroRuntimeService();
+  const firewallConsole = new FirewallConsoleService(runtime);
   const brokenContent = '[qq]\nbot_id = "not-a-number"\n[[broken\n';
   try {
     await writeFile(tomlPath, brokenContent, 'utf8');
     await assert.rejects(
-      () => runtime.updateFirewallScope('global', { enabled: false }),
+      () => firewallConsole.updateFirewallScope('global', { enabled: false }),
       UnprocessableEntityException,
     );
     const after = await readFile(tomlPath, 'utf8');

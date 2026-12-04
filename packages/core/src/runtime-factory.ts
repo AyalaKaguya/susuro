@@ -1,0 +1,91 @@
+import path from 'node:path';
+import { StdioAcpClient } from './acp/client.js';
+import { collectRuntimeAllowedTools } from './acp/codex-home.js';
+import { AcpBridge } from './bridge/bridge.js';
+import { AwarenessEngine } from './infra/awareness/engine.js';
+import { ConfigService } from './infra/config/service.js';
+import { ContactDirectory } from './infra/directory/directory.js';
+import { DomainEventBus } from './infra/events/domain-event-bus.js';
+import { FirewallEngine, type FirewallMessageBlock } from './infra/firewall/engine.js';
+import { PermissionEngine } from './infra/permission/engine.js';
+import { SandboxManager } from './infra/sandbox/manager.js';
+import { OneBotClient } from './onebot/client.js';
+
+export interface CoreRuntimeOptions {
+  readonly baseDir: string;
+  readonly awarenessStorageDir?: string;
+  readonly directoryStorageDir?: string;
+  readonly onFirewallBlock?: (event: FirewallMessageBlock) => void;
+  readonly onAcpRuntimeStateChange?: (status: {
+    readonly state: 'idle' | 'starting' | 'ready' | 'error';
+    readonly pendingRestart: boolean;
+    readonly activeTurns: number;
+  }) => void;
+}
+
+export interface CoreRuntimeBundle {
+  readonly rootDir: string;
+  readonly eventBus: DomainEventBus;
+  readonly configService: ConfigService;
+  readonly onebot: OneBotClient;
+  readonly permission: PermissionEngine;
+  readonly firewall: FirewallEngine;
+  readonly awareness: AwarenessEngine;
+  readonly directory: ContactDirectory;
+  readonly sandbox: SandboxManager;
+  readonly acp: StdioAcpClient;
+  readonly bridge: AcpBridge;
+}
+
+/**
+ * Shared authoritative factory for assembling the Susuro core runtime.
+ * Used by both `@susuro/bot` and `@susuro/api` so core wiring never drifts.
+ */
+export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundle {
+  const rootDir = path.resolve(options.baseDir);
+  const eventBus = new DomainEventBus();
+  const configService = new ConfigService({ baseDir: rootDir });
+  const initial = configService.get();
+
+  const onebot = new OneBotClient(initial.qq);
+  const permission = new PermissionEngine(configService);
+  const firewall = new FirewallEngine(
+    configService,
+    permission.audit,
+    undefined,
+    options.onFirewallBlock,
+  );
+  const awareness = new AwarenessEngine(configService, onebot, {
+    storageDir: options.awarenessStorageDir ?? path.join(rootDir, '.run', 'awareness'),
+  });
+  const directory = new ContactDirectory({
+    storageDir: options.directoryStorageDir ?? path.join(rootDir, '.run', 'directory'),
+    botId: initial.qq.botId,
+  });
+  directory.seedFromConfig(initial);
+
+  const sandbox = new SandboxManager(() => configService.get().sandbox, permission.audit);
+  const acp = new StdioAcpClient(
+    initial.acp,
+    (ctx, req) => permission.evaluateToolPermission(ctx, req),
+    {
+      getFeatureAllowedTools: () => collectRuntimeAllowedTools(configService.get()),
+      ...(options.onAcpRuntimeStateChange ? { onRuntimeStateChange: options.onAcpRuntimeStateChange } : {}),
+    },
+  );
+  const bridge = new AcpBridge(configService, onebot, acp, awareness, permission, sandbox, firewall);
+
+  return {
+    rootDir,
+    eventBus,
+    configService,
+    onebot,
+    permission,
+    firewall,
+    awareness,
+    directory,
+    sandbox,
+    acp,
+    bridge,
+  };
+}

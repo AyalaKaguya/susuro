@@ -651,6 +651,7 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
   private readonly options: ConfigServiceOptions;
   private readonly resolvedConfigPath: string;
   private current: SusuroConfig;
+  private readonly effectiveGroupCache = new Map<string, EffectiveGroupConfig>();
   private watcher: FSWatcher | undefined;
   private debounceTimer: NodeJS.Timeout | undefined;
 
@@ -674,6 +675,9 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
   }
 
   getEffectiveGroupConfig(scopeId: string): EffectiveGroupConfig {
+    const cached = this.effectiveGroupCache.get(scopeId);
+    if (cached) return cached;
+
     const cfg = this.current;
     const override = cfg.groups[scopeId];
     const numericGroup = /^[1-9]\d*$/u.test(scopeId) ? Number(scopeId) : undefined;
@@ -734,7 +738,7 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
       ...(override?.acp ?? {}),
     });
 
-    return Object.freeze({
+    const resolved: EffectiveGroupConfig = Object.freeze({
       scopeId,
       readOnly,
       persona: override?.persona,
@@ -744,12 +748,19 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
       firewall: effectiveFirewall,
       acp: effectiveAcp,
     });
+    if (this.effectiveGroupCache.size >= 512) {
+      const oldestKey = this.effectiveGroupCache.keys().next().value;
+      if (oldestKey !== undefined) this.effectiveGroupCache.delete(oldestKey);
+    }
+    this.effectiveGroupCache.set(scopeId, resolved);
+    return resolved;
   }
 
   reload(): { ok: true; config: SusuroConfig } | { ok: false; error: Error } {
     try {
       const next = buildSusuroConfig({ ...this.options, configPath: this.resolvedConfigPath });
       this.current = next;
+      this.effectiveGroupCache.clear();
       this.emit('change', next);
       return { ok: true, config: next };
     } catch (err) {

@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useState } from 'react';
+import type { ScheduledTasksResponse } from '@susuro/contracts';
 import { RefreshCw } from 'lucide-react';
 import { DataTable } from '@/components/DataTable';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -21,22 +22,6 @@ const STATUS_LABELS = {
   expired: '已过期',
   failed: '执行失败',
 } as const;
-
-type TaskStatus = keyof typeof STATUS_LABELS;
-
-interface ScheduledTask {
-  readonly id: string;
-  readonly scopeId: string;
-  readonly userId: string | number;
-  readonly title: string;
-  readonly dueAt: number | null;
-  readonly status: TaskStatus;
-  readonly updatedAt: number;
-}
-
-interface ScheduledTasksResponse {
-  readonly tasks: readonly ScheduledTask[];
-}
 
 const TASKS_PATH = '/api/scheduled-tasks';
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
