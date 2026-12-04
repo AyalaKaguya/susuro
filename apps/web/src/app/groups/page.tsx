@@ -261,7 +261,7 @@ function GroupsContent() {
                   <div className="shrink-0 border-b border-border px-4 py-2.5">
                     <TabsList>
                       <TabsTrigger value="timeline">
-                        对话实况 ({detail.timeline.length})
+                        对话实况 ({mergedTimeline.length})
                       </TabsTrigger>
                       <TabsTrigger value="people">
                         参与成员 ({detail.members.length})

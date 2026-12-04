@@ -64,12 +64,24 @@ function mediaPath(scopeId: string, messageId: string): string {
   return `/api/groups/${encodeURIComponent(scopeId)}/messages/${encodeURIComponent(messageId)}/media`;
 }
 
-function MediaContent({ path, item }: { readonly path: string; readonly item: MediaItem }) {
+function MediaContent({
+  path,
+  item,
+  onMediaResize,
+}: {
+  readonly path: string;
+  readonly item: MediaItem;
+  readonly onMediaResize?: () => void;
+}) {
   const [requested, setRequested] = useState(item.kind === 'image');
   const [url, setUrl] = useState('');
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const connection = useConnectionState();
+
+  useEffect(() => {
+    onMediaResize?.();
+  }, [error, onMediaResize, requested, url]);
 
   useEffect(() => {
     if (!requested) return;
@@ -105,18 +117,60 @@ function MediaContent({ path, item }: { readonly path: string; readonly item: Me
     return <Button type="button" variant="outline" size="sm" onClick={() => setRequested(true)}>加载{label}</Button>;
   }
   if (error) {
-    return <div className="text-xs text-muted-foreground">{label}：{error} <button type="button" className="underline" onClick={() => setRetry(value => value + 1)}>重试</button></div>;
+    return (
+      <div className="inline-flex items-center gap-2 rounded-md border border-dashed border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+        <span>{label}：{error}</span>
+        <button type="button" className="underline hover:text-foreground" onClick={() => setRetry(value => value + 1)}>
+          重试
+        </button>
+      </div>
+    );
   }
-  if (!url) return <div className="text-xs text-muted-foreground" role="status">正在加载{label}…</div>;
+  if (!url) {
+    return (
+      <div
+        className="inline-flex items-center gap-2 rounded-md border border-dashed border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground"
+        role="status"
+      >
+        正在加载{label}…
+      </div>
+    );
+  }
   if (item.kind === 'image') {
-    return <a href={url} target="_blank" rel="noreferrer" aria-label="打开原图">
-      {/* The source is an authenticated object URL, fetched on demand. */}
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      <img src={url} alt="群聊图片，点击查看原图" className="max-h-72 max-w-full rounded-md border object-contain" />
-    </a>;
+    return (
+      <a
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        aria-label="打开原图"
+        className="inline-block max-w-full overflow-hidden rounded-lg border border-border bg-muted/20 transition-opacity hover:opacity-95"
+      >
+        {/* The source is an authenticated object URL, fetched on demand. */}
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img
+          src={url}
+          alt="群聊图片，点击查看原图"
+          decoding="async"
+          onLoad={() => onMediaResize?.()}
+          onError={() => onMediaResize?.()}
+          className="block max-h-72 max-w-full object-contain"
+        />
+      </a>
+    );
   }
-  if (item.kind === 'audio') return <audio controls preload="none" src={url} className="max-w-full" aria-label="群聊音频" />;
-  return <video controls preload="none" src={url} className="max-h-96 max-w-full rounded-md" aria-label="群聊视频" />;
+  if (item.kind === 'audio') {
+    return <audio controls preload="none" src={url} className="block max-w-full" aria-label="群聊音频" />;
+  }
+  return (
+    <video
+      controls
+      preload="none"
+      src={url}
+      onLoadedMetadata={() => onMediaResize?.()}
+      className="block max-h-96 max-w-full rounded-lg border border-border bg-black/5"
+      aria-label="群聊视频"
+    />
+  );
 }
 
 function Result({ label, result }: {
@@ -125,13 +179,21 @@ function Result({ label, result }: {
 }) {
   const text = !result ? '暂无结果' : result.status === 'pending' ? '处理中…'
     : result.status === 'failed' ? '处理失败' : result.text?.trim() || '未识别到文字';
-  return <div className="rounded-md bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+  return <div className="rounded-md border border-border/70 bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
     <span className="font-medium text-foreground">{label}：</span>
     <span className="whitespace-pre-wrap break-words">{text}</span>
   </div>;
 }
 
-export function GroupMessageMedia({ scopeId, item }: { readonly scopeId: string; readonly item: GroupTimelineItem }) {
+export function GroupMessageMedia({
+  scopeId,
+  item,
+  onMediaResize,
+}: {
+  readonly scopeId: string;
+  readonly item: GroupTimelineItem;
+  readonly onMediaResize?: () => void;
+}) {
   const hostRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
   const [media, setMedia] = useState<MediaList | null>(null);
@@ -177,16 +239,42 @@ export function GroupMessageMedia({ scopeId, item }: { readonly scopeId: string;
     return () => controller.abort();
   }, [connection.version, eligible, path, retry, visible]);
 
+  useEffect(() => {
+    if (eligible) onMediaResize?.();
+  }, [eligible, error, media, onMediaResize, visible]);
+
   if (!eligible) return null;
   const mediaItems = media?.items ?? [];
   const audioEntries = recognition?.audio ?? [];
   return <div ref={hostRef} className="space-y-2">
-    {!visible ? <div className="text-xs text-muted-foreground">媒体内容</div> : null}
-    {visible && !media && !error ? <div className="text-xs text-muted-foreground" role="status">正在获取媒体信息…</div> : null}
-    {error ? <div className="text-xs text-muted-foreground">{error} <button type="button" className="underline" onClick={() => setRetry(value => value + 1)}>重试</button></div> : null}
-    {media && !mediaItems.length ? <div className="text-xs text-muted-foreground">原媒体暂时无法获取，可能已失效。</div> : null}
+    {!visible ? (
+      <div className="inline-flex items-center gap-2 rounded-md border border-dashed border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+        媒体内容
+      </div>
+    ) : null}
+    {visible && !media && !error ? (
+      <div
+        className="inline-flex items-center gap-2 rounded-md border border-dashed border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground"
+        role="status"
+      >
+        正在获取媒体信息…
+      </div>
+    ) : null}
+    {error ? (
+      <div className="inline-flex items-center gap-2 rounded-md border border-dashed border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+        <span>{error}</span>
+        <button type="button" className="underline hover:text-foreground" onClick={() => setRetry(value => value + 1)}>
+          重试
+        </button>
+      </div>
+    ) : null}
+    {media && !mediaItems.length ? (
+      <div className="inline-flex items-center gap-2 rounded-md border border-dashed border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+        原媒体暂时无法获取，可能已失效。
+      </div>
+    ) : null}
     {mediaItems.map(source => <div key={`${source.kind}:${source.index}`} className="space-y-2">
-      <MediaContent path={path} item={source} />
+      <MediaContent path={path} item={source} onMediaResize={onMediaResize} />
       {source.kind === 'audio' ? <Result label={source.index >= 256 ? '合并转发语音转写' : '语音转写'} result={audioEntries.find(entry => entry.segmentIndex === source.index)} /> : null}
       {source.kind === 'video' ? <div className="text-xs text-muted-foreground">视频转写尚未启用</div> : null}
     </div>)}

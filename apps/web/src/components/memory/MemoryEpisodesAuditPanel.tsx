@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type {
   MemoryBatchSummary,
@@ -20,6 +20,12 @@ import { apiFetch } from '@/lib/api';
 function formatClock(ts: number): string {
   const d = new Date(ts);
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function measureVirtualRow(element: Element, entry?: ResizeObserverEntry): number {
+  const box = entry?.borderBoxSize?.[0];
+  if (box) return Math.ceil(box.blockSize);
+  return Math.ceil(element.getBoundingClientRect().height);
 }
 
 type AuditFilter = 'all' | 'episodes' | 'discarded';
@@ -191,17 +197,37 @@ export function MemoryEpisodesAuditPanel({
     return rows;
   }, [auditFilter, visibleEpisodes, visibleDiscarded]);
 
+  const getMessageKey = useCallback(
+    (index: number) => {
+      const msg = messages[index];
+      return msg ? `${msg.seq}-${msg.msg_id}` : `msg-idx-${index}`;
+    },
+    [messages],
+  );
+
+  const getAuditKey = useCallback(
+    (index: number) => {
+      const row = auditRows[index];
+      return row ? `${row.kind}-${row.id}` : `audit-idx-${index}`;
+    },
+    [auditRows],
+  );
+
   const msgVirtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement: () => msgScrollRef.current,
+    getItemKey: getMessageKey,
     estimateSize: () => 84,
+    measureElement: measureVirtualRow,
     overscan: 8,
   });
 
   const auditVirtualizer = useVirtualizer({
     count: auditRows.length,
     getScrollElement: () => auditScrollRef.current,
+    getItemKey: getAuditKey,
     estimateSize: () => 136,
+    measureElement: measureVirtualRow,
     overscan: 6,
   });
 

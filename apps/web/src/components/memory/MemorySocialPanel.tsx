@@ -1,6 +1,6 @@
 'use client';
 
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type {
   MemoryProfileDiffRecord,
@@ -19,6 +19,12 @@ const OP_LABEL: Record<string, string> = {
   update: '变更',
   remove: '移除',
 };
+
+function measureVirtualRow(element: Element, entry?: ResizeObserverEntry): number {
+  const box = entry?.borderBoxSize?.[0];
+  if (box) return Math.ceil(box.blockSize);
+  return Math.ceil(element.getBoundingClientRect().height);
+}
 
 export function MemorySocialPanel({
   scopeId,
@@ -105,17 +111,31 @@ export function MemorySocialPanel({
   const evidenceLookup = social?.evidenceMessages ?? {};
   const totalPeople = peopleList.length;
 
+  const getPersonKey = useCallback(
+    (index: number) => peopleList[index]?.[0] ?? `person-idx-${index}`,
+    [peopleList],
+  );
+
+  const getSlangKey = useCallback(
+    (index: number) => slangEntries[index]?.term ?? `slang-idx-${index}`,
+    [slangEntries],
+  );
+
   const peopleVirtualizer = useVirtualizer({
     count: peopleList.length,
     getScrollElement: () => peopleScrollRef.current,
+    getItemKey: getPersonKey,
     estimateSize: () => 180,
+    measureElement: measureVirtualRow,
     overscan: 4,
   });
 
   const slangVirtualizer = useVirtualizer({
     count: slangEntries.length,
     getScrollElement: () => slangScrollRef.current,
+    getItemKey: getSlangKey,
     estimateSize: () => 140,
+    measureElement: measureVirtualRow,
     overscan: 6,
   });
 
