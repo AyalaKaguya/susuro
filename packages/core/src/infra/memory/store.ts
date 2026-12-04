@@ -88,6 +88,7 @@ export interface TraceInput {
   readonly retries: readonly MemoryTraceRetryEntry[];
   readonly durationMs: number;
   readonly promptTokens: number | null;
+  readonly cachedPromptTokens?: number | null;
   readonly completionTokens: number | null;
   readonly totalTokens: number | null;
   readonly errorMessage?: string | null;
@@ -331,6 +332,7 @@ export class MemoryConsolidationStore {
         retries_json TEXT NOT NULL,
         duration_ms INTEGER NOT NULL,
         prompt_tokens INTEGER,
+        cached_prompt_tokens INTEGER,
         completion_tokens INTEGER,
         total_tokens INTEGER,
         error_message TEXT,
@@ -338,6 +340,12 @@ export class MemoryConsolidationStore {
       );
       CREATE INDEX IF NOT EXISTS idx_traces_run_batch ON memory_traces(run_id, batch_id);
     `);
+
+    const traceCols = (this.db.prepare('PRAGMA table_info(memory_traces)').all() as Array<{ name?: unknown }>)
+      .map(col => String(col.name));
+    if (!traceCols.includes('cached_prompt_tokens')) {
+      this.db.exec('ALTER TABLE memory_traces ADD COLUMN cached_prompt_tokens INTEGER');
+    }
   }
 
   close(): void {
@@ -1638,12 +1646,13 @@ export class MemoryConsolidationStore {
   saveTrace(input: TraceInput): MemoryTraceDetail {
     const traceId = `tr-${randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
+    const cachedPromptTokens = input.cachedPromptTokens ?? null;
     this.db.prepare(`
       INSERT INTO memory_traces (
         trace_id, run_id, batch_id, stage, provider_mode, model, prompt_version,
         system_prompt, user_prompt, raw_response, parse_status, retry_count, retries_json,
-        duration_ms, prompt_tokens, completion_tokens, total_tokens, error_message, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        duration_ms, prompt_tokens, cached_prompt_tokens, completion_tokens, total_tokens, error_message, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       traceId,
       input.runId,
@@ -1660,6 +1669,7 @@ export class MemoryConsolidationStore {
       JSON.stringify(input.retries),
       input.durationMs,
       input.promptTokens,
+      cachedPromptTokens,
       input.completionTokens,
       input.totalTokens,
       input.errorMessage ?? null,
@@ -1682,6 +1692,7 @@ export class MemoryConsolidationStore {
       retries: input.retries,
       durationMs: input.durationMs,
       promptTokens: input.promptTokens,
+      cachedPromptTokens,
       completionTokens: input.completionTokens,
       totalTokens: input.totalTokens,
       errorMessage: input.errorMessage ?? null,
@@ -2064,8 +2075,8 @@ export class MemoryConsolidationStore {
     const offset = hasPaging ? Math.max(0, Math.floor(options?.offset ?? 0)) : 0;
     const sql = `
       SELECT trace_id, run_id, batch_id, stage, provider_mode, model, prompt_version,
-             parse_status, retry_count, duration_ms, prompt_tokens, completion_tokens,
-             total_tokens, error_message, created_at
+             parse_status, retry_count, duration_ms, prompt_tokens, cached_prompt_tokens,
+             completion_tokens, total_tokens, error_message, created_at
       FROM memory_traces
       WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
       ORDER BY created_at DESC
@@ -2089,6 +2100,9 @@ export class MemoryConsolidationStore {
       retryCount: Number(r.retry_count),
       durationMs: Number(r.duration_ms),
       promptTokens: r.prompt_tokens === null ? null : Number(r.prompt_tokens),
+      cachedPromptTokens: r.cached_prompt_tokens === null || r.cached_prompt_tokens === undefined
+        ? null
+        : Number(r.cached_prompt_tokens),
       completionTokens: r.completion_tokens === null ? null : Number(r.completion_tokens),
       totalTokens: r.total_tokens === null ? null : Number(r.total_tokens),
       errorMessage: r.error_message === null ? null : String(r.error_message),
@@ -2117,6 +2131,9 @@ export class MemoryConsolidationStore {
       retries: parseRetries(r.retries_json),
       durationMs: Number(r.duration_ms),
       promptTokens: r.prompt_tokens === null ? null : Number(r.prompt_tokens),
+      cachedPromptTokens: r.cached_prompt_tokens === null || r.cached_prompt_tokens === undefined
+        ? null
+        : Number(r.cached_prompt_tokens),
       completionTokens: r.completion_tokens === null ? null : Number(r.completion_tokens),
       totalTokens: r.total_tokens === null ? null : Number(r.total_tokens),
       errorMessage: r.error_message === null ? null : String(r.error_message),

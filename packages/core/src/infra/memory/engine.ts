@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
-import { gatewayChatCompletion, gatewayCreateEmbeddings } from '../gateway/client.js';
+import { gatewayChatCompletion, gatewayCreateEmbeddings, type GatewayChatMessage } from '../gateway/client.js';
 import { mergeGraphExtraction, type VectorEntityCandidate } from './graph-merger.js';
 import {
   runMockEpisodesStage,
@@ -55,10 +55,13 @@ export interface MemoryChatCompletionAdapter {
     readonly model: string;
     readonly systemPrompt: string;
     readonly userPrompt: string;
+    readonly messages?: readonly GatewayChatMessage[];
+    readonly promptCacheKey?: string;
   }): Promise<{
     readonly content: string;
     readonly durationMs: number;
     readonly promptTokens?: number;
+    readonly cachedPromptTokens?: number;
     readonly completionTokens?: number;
     readonly totalTokens?: number;
   }>;
@@ -122,6 +125,8 @@ export function createGatewayChatAdapter(endpoint: MemoryLlmEndpointConfig): Mem
         model: input.model || endpoint.model,
         systemPrompt: input.systemPrompt,
         userPrompt: input.userPrompt,
+        ...(input.messages && input.messages.length > 0 ? { messages: input.messages } : {}),
+        ...(input.promptCacheKey ? { promptCacheKey: input.promptCacheKey } : {}),
         jsonMode: true,
         temperature: 0.2,
       });
@@ -129,6 +134,9 @@ export function createGatewayChatAdapter(endpoint: MemoryLlmEndpointConfig): Mem
         content: res.content,
         durationMs: res.durationMs,
         promptTokens: res.usage?.promptTokens,
+        ...(res.usage?.cachedPromptTokens !== undefined
+          ? { cachedPromptTokens: res.usage.cachedPromptTokens }
+          : {}),
         completionTokens: res.usage?.completionTokens,
         totalTokens: res.usage?.totalTokens,
       };
@@ -332,19 +340,26 @@ export class MemoryConsolidationEngine {
     readonly stage: MemoryStageName;
     readonly mode: MemoryRunMode;
     readonly model: string;
+    readonly promptVersion?: string;
     readonly systemPrompt: string;
     readonly userPrompt: string;
+    readonly messages?: readonly GatewayChatMessage[];
+    readonly promptCacheKey?: string;
     readonly schema: z.ZodType<T>;
     readonly verify: (parsed: T) => T;
     readonly chatAdapter: MemoryChatCompletionAdapter;
   }): Promise<T> {
+    const promptVersion = input.promptVersion ?? MEMORY_PROMPT_VERSION;
     const retries: MemoryTraceRetryEntry[] = [];
     let currentUserPrompt = input.userPrompt;
+    let currentMessages: GatewayChatMessage[] | undefined = input.messages ? [...input.messages] : undefined;
     let totalDurationMs = 0;
     let promptTokens = 0;
+    let cachedPromptTokens = 0;
     let completionTokens = 0;
     let totalTokens = 0;
     let hasUsage = false;
+    let hasCachedUsage = false;
     let lastRawResponse = '';
 
     for (let attempt = 1; attempt <= 1 + MAX_JSON_RETRIES; attempt += 1) {
@@ -355,11 +370,17 @@ export class MemoryConsolidationEngine {
           model: input.model,
           systemPrompt: input.systemPrompt,
           userPrompt: currentUserPrompt,
+          ...(currentMessages ? { messages: currentMessages } : {}),
+          ...(input.promptCacheKey ? { promptCacheKey: input.promptCacheKey } : {}),
         });
         totalDurationMs += res.durationMs;
         if (typeof res.promptTokens === 'number') {
           promptTokens += res.promptTokens;
           hasUsage = true;
+        }
+        if (typeof res.cachedPromptTokens === 'number') {
+          cachedPromptTokens += res.cachedPromptTokens;
+          hasCachedUsage = true;
         }
         if (typeof res.completionTokens === 'number') {
           completionTokens += res.completionTokens;
@@ -383,7 +404,7 @@ export class MemoryConsolidationEngine {
           stage: input.stage,
           providerMode: input.mode,
           model: input.model,
-          promptVersion: MEMORY_PROMPT_VERSION,
+          promptVersion,
           systemPrompt: input.systemPrompt,
           userPrompt: input.userPrompt,
           rawResponse: lastRawResponse,
@@ -392,6 +413,7 @@ export class MemoryConsolidationEngine {
           retries,
           durationMs: totalDurationMs,
           promptTokens: hasUsage ? promptTokens : null,
+          cachedPromptTokens: hasCachedUsage ? cachedPromptTokens : null,
           completionTokens: hasUsage ? completionTokens : null,
           totalTokens: hasUsage ? (totalTokens || promptTokens + completionTokens) : null,
           errorMessage: null,
@@ -413,7 +435,7 @@ export class MemoryConsolidationEngine {
             stage: input.stage,
             providerMode: input.mode,
             model: input.model,
-            promptVersion: MEMORY_PROMPT_VERSION,
+            promptVersion,
             systemPrompt: input.systemPrompt,
             userPrompt: input.userPrompt,
             rawResponse: lastRawResponse,
@@ -422,6 +444,7 @@ export class MemoryConsolidationEngine {
             retries,
             durationMs: totalDurationMs,
             promptTokens: hasUsage ? promptTokens : null,
+            cachedPromptTokens: hasCachedUsage ? cachedPromptTokens : null,
             completionTokens: hasUsage ? completionTokens : null,
             totalTokens: hasUsage ? (totalTokens || promptTokens + completionTokens) : null,
             errorMessage: message,
@@ -429,11 +452,18 @@ export class MemoryConsolidationEngine {
           throw error;
         }
 
-        currentUserPrompt = [
-          input.userPrompt,
+        const repairInstruction = [
           `你上一次的输出未通过 JSON/Schema 校验，具体错误：${message}`,
           '请严格修复错误并返回纯 JSON，所有 evidence_ids 必须准确来自本批次真实 msg_id。',
-        ].join('\n\n');
+        ].join('\n');
+        currentUserPrompt = `${input.userPrompt}\n\n${repairInstruction}`;
+        if (currentMessages) {
+          currentMessages = [
+            ...currentMessages,
+            { role: 'assistant', content: lastRawResponse || '(empty)' },
+            { role: 'user', content: repairInstruction },
+          ];
+        }
       }
     }
 
@@ -486,6 +516,8 @@ export class MemoryConsolidationEngine {
       chatAdapter = createGatewayChatAdapter(options.llmEndpoint);
     }
 
+    const promptCacheKey = `susuro:memory:${runId}:${batch.batchId}:${MEMORY_PROMPT_VERSION}`;
+
     this.store.updateRunStatus(runId, 'running', null);
     this.store.updateBatchStatus(runId, batch.batchId, 'running', null);
     this.store.clearBatchArtifacts(runId, batch.batchId);
@@ -503,6 +535,8 @@ export class MemoryConsolidationEngine {
           model: detail.run.model,
           systemPrompt: epPrompt.systemPrompt,
           userPrompt: epPrompt.userPrompt,
+          messages: epPrompt.messages,
+          promptCacheKey,
           schema: EpisodesStageOutputSchema,
           verify: parsed => normalizeAndVerifyEpisodes(parsed, validMsgIds),
           chatAdapter,
@@ -622,6 +656,8 @@ export class MemoryConsolidationEngine {
               model: detail.run.model,
               systemPrompt: graphPrompt.systemPrompt,
               userPrompt: graphPrompt.userPrompt,
+              messages: graphPrompt.messages,
+              promptCacheKey,
               schema: GraphStageOutputSchema,
               verify: parsed => normalizeAndVerifyGraph(parsed, validMsgIds),
               chatAdapter,
@@ -660,6 +696,8 @@ export class MemoryConsolidationEngine {
               model: detail.run.model,
               systemPrompt: socialPrompt.systemPrompt,
               userPrompt: socialPrompt.userPrompt,
+              messages: socialPrompt.messages,
+              promptCacheKey,
               schema: SocialStageOutputSchema,
               verify: parsed => normalizeAndVerifySocial(parsed, validMsgIds),
               chatAdapter,
@@ -697,12 +735,17 @@ export class MemoryConsolidationEngine {
 
       // Vector similarity lookup per newly extracted entity name for cross-batch dedup
       const vectorCandidatesByName = new Map<string, VectorEntityCandidate[]>();
+      const entityTextVectorMemo = new Map<string, Float32Array>();
+      const entityEmbeddingText = (name: string, aliases: readonly string[], description: string) =>
+        `${name} ${aliases.join(' ')} ${description}`.trim().replace(/\s+/gu, ' ');
+
       if (graphStage.entities.length > 0 && existingGraph.entities.length > 0) {
-        const queryTexts = graphStage.entities.map(e => `${e.canonical_name} ${e.aliases.join(' ')} ${e.description}`);
+        const queryTexts = graphStage.entities.map(e => entityEmbeddingText(e.canonical_name, e.aliases, e.description));
         const vecs = await embeddingAdapter.embed(queryTexts);
         graphStage.entities.forEach((ent, idx) => {
           const qv = vecs[idx];
           if (!qv) return;
+          entityTextVectorMemo.set(queryTexts[idx]!, qv);
           const hits = this.store.vectorIndex.searchTopK(runId, 'entity', qv, 3, 0.72);
           if (hits.length > 0) {
             vectorCandidatesByName.set(
@@ -723,13 +766,27 @@ export class MemoryConsolidationEngine {
       });
       this.store.saveGraphStage(runId, mergedGraph.entities, mergedGraph.relations);
 
-      // Update entity vectors for touched entities
+      // Update entity vectors for touched entities, reusing Stage 2 dedup vectors whenever text matches.
       const touchedEntities = mergedGraph.entities.filter(e => mergedGraph.touchedEntityIds.includes(e.entityId));
       if (touchedEntities.length > 0) {
-        const entTexts = touchedEntities.map(e => `${e.canonicalName} ${e.aliases.join(' ')} ${e.description}`);
-        const entVecs = await embeddingAdapter.embed(entTexts);
+        const entTexts = touchedEntities.map(e => entityEmbeddingText(e.canonicalName, e.aliases, e.description));
+        const missingIdx: number[] = [];
+        const missingTexts: string[] = [];
+        const resolvedVecs: Array<Float32Array | undefined> = entTexts.map((text, idx) => {
+          const memo = entityTextVectorMemo.get(text);
+          if (memo) return memo;
+          missingIdx.push(idx);
+          missingTexts.push(text);
+          return undefined;
+        });
+        if (missingTexts.length > 0) {
+          const computed = await embeddingAdapter.embed(missingTexts);
+          missingIdx.forEach((targetIdx, j) => {
+            resolvedVecs[targetIdx] = computed[j];
+          });
+        }
         touchedEntities.forEach((ent, idx) => {
-          const vec = entVecs[idx];
+          const vec = resolvedVecs[idx];
           if (vec) {
             this.store.vectorIndex.upsert(
               runId,

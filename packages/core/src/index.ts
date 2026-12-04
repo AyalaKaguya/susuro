@@ -210,6 +210,7 @@ export {
   setGatewayEmbeddingUsageListener,
   type GatewayChatCompletionOptions,
   type GatewayChatCompletionResult,
+  type GatewayChatMessage,
   type GatewayEmbeddingUsageEvent,
   type GatewayEmbeddingUsageListener,
   type GatewayEmbeddingsOptions,

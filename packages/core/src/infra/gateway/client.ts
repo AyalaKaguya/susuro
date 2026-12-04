@@ -8,6 +8,7 @@ export interface GatewayProviderProbeResult {
 
 export interface GatewayTokenUsage {
   readonly promptTokens?: number;
+  readonly cachedPromptTokens?: number;
   readonly completionTokens?: number;
   readonly totalTokens?: number;
 }
@@ -30,12 +31,19 @@ export function setGatewayEmbeddingUsageListener(
   embeddingUsageListener = listener;
 }
 
+export interface GatewayChatMessage {
+  readonly role: 'system' | 'user' | 'assistant';
+  readonly content: string;
+}
+
 export interface GatewayChatCompletionOptions {
   readonly baseUrl: string;
   readonly apiKey?: string;
   readonly model: string;
   readonly systemPrompt: string;
   readonly userPrompt: string;
+  readonly messages?: readonly GatewayChatMessage[];
+  readonly promptCacheKey?: string;
   readonly temperature?: number;
   readonly jsonMode?: boolean;
   readonly timeoutMs?: number;
@@ -105,16 +113,35 @@ function buildAuthHeaders(apiKey?: string): Record<string, string> {
   return headers;
 }
 
+function parseNonNegInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+}
+
 function parseUsage(rawUsage: unknown): GatewayTokenUsage | undefined {
   const usage = asRecord(rawUsage);
   if (!usage) return undefined;
-  const promptTokens = typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : undefined;
-  const completionTokens = typeof usage.completion_tokens === 'number' ? usage.completion_tokens : undefined;
-  const totalTokens = typeof usage.total_tokens === 'number' ? usage.total_tokens : undefined;
-  if (promptTokens === undefined && completionTokens === undefined && totalTokens === undefined) {
+  const promptTokens = parseNonNegInt(usage.prompt_tokens);
+  const promptDetails = asRecord(usage.prompt_tokens_details);
+  const cachedPromptTokens =
+    parseNonNegInt(promptDetails?.cached_tokens)
+    ?? parseNonNegInt(usage.prompt_cache_hit_tokens)
+    ?? parseNonNegInt(usage.cache_read_input_tokens);
+  const completionTokens = parseNonNegInt(usage.completion_tokens);
+  const totalTokens = parseNonNegInt(usage.total_tokens);
+  if (
+    promptTokens === undefined
+    && cachedPromptTokens === undefined
+    && completionTokens === undefined
+    && totalTokens === undefined
+  ) {
     return undefined;
   }
-  return { promptTokens, completionTokens, totalTokens };
+  return {
+    promptTokens,
+    ...(cachedPromptTokens !== undefined ? { cachedPromptTokens } : {}),
+    completionTokens,
+    totalTokens,
+  };
 }
 
 function extractChatContent(payload: unknown): string {
@@ -222,23 +249,29 @@ export async function gatewayChatCompletion(
   const timeoutMs = options.timeoutMs ?? 60_000;
   const start = Date.now();
 
+  const messages = options.messages && options.messages.length > 0
+    ? options.messages
+    : [
+        { role: 'system' as const, content: options.systemPrompt },
+        { role: 'user' as const, content: options.userPrompt },
+      ];
+
   const basePayload: Record<string, unknown> = {
     model: options.model,
-    messages: [
-      { role: 'system', content: options.systemPrompt },
-      { role: 'user', content: options.userPrompt },
-    ],
+    messages,
     temperature: options.temperature ?? 0.2,
   };
 
-  let attemptPayload: Record<string, unknown> = options.jsonMode
-    ? { ...basePayload, response_format: { type: 'json_object' } }
-    : basePayload;
+  let attemptPayload: Record<string, unknown> = {
+    ...basePayload,
+    ...(options.jsonMode ? { response_format: { type: 'json_object' } } : {}),
+    ...(options.promptCacheKey ? { prompt_cache_key: options.promptCacheKey } : {}),
+  };
 
   let result = await postChatCompletion(url, headers, attemptPayload, timeoutMs);
 
-  // Some OpenAI-Compatible relays reject response_format=json_object with 400/422; retry once cleanly without it.
-  if (!result.ok && options.jsonMode && (result.status === 400 || result.status === 422)) {
+  // Some OpenAI-Compatible relays reject response_format or prompt_cache_key with 400/422; retry once cleanly without them.
+  if (!result.ok && (options.jsonMode || options.promptCacheKey) && (result.status === 400 || result.status === 422)) {
     attemptPayload = basePayload;
     result = await postChatCompletion(url, headers, attemptPayload, timeoutMs);
   }

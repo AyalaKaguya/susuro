@@ -651,6 +651,10 @@ export function readMemoryTraceSamples(
       return { samples: [], maxRowId: afterRowId };
     }
 
+    const cols = (db.prepare('PRAGMA table_info(memory_traces)').all() as Array<{ name?: unknown }>)
+      .map(col => String(col.name));
+    const hasCachedCol = cols.includes('cached_prompt_tokens');
+
     const rows = db.prepare(`
       SELECT
         rowid AS row_id,
@@ -658,6 +662,7 @@ export function readMemoryTraceSamples(
         stage,
         model,
         prompt_tokens,
+        ${hasCachedCol ? 'cached_prompt_tokens' : 'NULL AS cached_prompt_tokens'},
         completion_tokens,
         total_tokens,
         duration_ms,
@@ -671,6 +676,7 @@ export function readMemoryTraceSamples(
       stage: string;
       model: string;
       prompt_tokens: number | null;
+      cached_prompt_tokens: number | null;
       completion_tokens: number | null;
       total_tokens: number | null;
       duration_ms: number | null;
@@ -688,6 +694,7 @@ export function readMemoryTraceSamples(
       if (!Number.isFinite(ts) || ts <= 0) continue;
 
       const inputTokens = normalizeTokenInt(row.prompt_tokens);
+      const cachedInputTokens = Math.min(inputTokens, normalizeTokenInt(row.cached_prompt_tokens));
       const outputTokens = normalizeTokenInt(row.completion_tokens);
       const totalTokens = Math.max(normalizeTokenInt(row.total_tokens), inputTokens + outputTokens);
       if (totalTokens <= 0) continue;
@@ -699,7 +706,7 @@ export function readMemoryTraceSamples(
         model: row.model?.trim() || 'memory-unknown',
         stage: row.stage ?? null,
         inputTokens,
-        cachedInputTokens: 0,
+        cachedInputTokens,
         outputTokens,
         reasoningTokens: 0,
         totalTokens,

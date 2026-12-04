@@ -307,6 +307,7 @@ export interface MemoryTraceSummary {
   readonly retryCount: number;
   readonly durationMs: number;
   readonly promptTokens: number | null;
+  readonly cachedPromptTokens?: number | null;
   readonly completionTokens: number | null;
   readonly totalTokens: number | null;
   readonly errorMessage?: string | null;

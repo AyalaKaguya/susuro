@@ -219,6 +219,7 @@ export interface MemoryTraceSummary {
   readonly retryCount: number;
   readonly durationMs: number;
   readonly promptTokens: number | null;
+  readonly cachedPromptTokens?: number | null;
   readonly completionTokens: number | null;
   readonly totalTokens: number | null;
   readonly errorMessage?: string | null;
@@ -372,6 +373,17 @@ export const SocialStageOutputSchema = z.object({
 });
 
 export type SocialStageOutput = z.infer<typeof SocialStageOutputSchema>;
+
+export const CombinedStageOutputSchema = z.object({
+  episodes: EpisodesStageOutputSchema.shape.episodes,
+  discarded: EpisodesStageOutputSchema.shape.discarded,
+  entities: GraphStageOutputSchema.shape.entities,
+  relations: GraphStageOutputSchema.shape.relations,
+  profile_diffs: SocialStageOutputSchema.shape.profile_diffs,
+  slang_diffs: SocialStageOutputSchema.shape.slang_diffs,
+});
+
+export type CombinedStageOutput = z.infer<typeof CombinedStageOutputSchema>;
 
 export const RawMessageImportSchema = z.object({
   msg_id: z.union([z.string(), z.number()]).transform(v => String(v).trim()).refine(v => v.length > 0),

@@ -183,7 +183,19 @@ export function MemoryTracePanel({
                       {tr.durationMs}ms
                     </td>
                     <td data-label="Token" className="border-b border-border px-3 py-2.5 text-right font-mono text-muted-foreground tabular-nums whitespace-nowrap">
-                      {tr.totalTokens !== null ? tr.totalTokens : '—'}
+                      {tr.totalTokens !== null ? (
+                        <div className="inline-flex flex-col items-end">
+                          <span>{tr.totalTokens}</span>
+                          {tr.cachedPromptTokens != null && tr.cachedPromptTokens > 0 ? (
+                            <span className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                              缓存 {tr.cachedPromptTokens}
+                              {tr.promptTokens && tr.promptTokens > 0
+                                ? ` (${Math.min(100, Math.round((tr.cachedPromptTokens / tr.promptTokens) * 100))}%)`
+                                : ''}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : '—'}
                     </td>
                     <td data-label="操作" className="border-b border-border px-3 py-2.5 text-right whitespace-nowrap">
                       <Button
@@ -242,6 +254,10 @@ export function MemoryTracePanel({
               {' · '}耗时 {selectedSummary?.durationMs ?? traceDetail?.durationMs ?? 0}ms
               {(selectedSummary?.totalTokens ?? traceDetail?.totalTokens) !== null
                 ? ` · ${selectedSummary?.totalTokens ?? traceDetail?.totalTokens} tokens`
+                : ''}
+              {(selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens) != null
+              && (selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens ?? 0) > 0
+                ? `（命中缓存 ${selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens}）`
                 : ''}
             </SheetDescription>
           </SheetHeader>

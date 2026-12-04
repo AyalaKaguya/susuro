@@ -15,10 +15,15 @@ export {
 export { MemoryConsolidationStore, type MemoryPendingSummary, type TraceInput } from './store.js';
 export {
   MEMORY_PROMPT_VERSION,
+  MEMORY_SHARED_SYSTEM_PREFIX,
+  buildCombinedPrompt,
   buildEpisodesPrompt,
   buildGraphPrompt,
+  buildSharedBatchPrefix,
   buildSocialPrompt,
   formatMessagesForPrompt,
+  selectScopedSocialContext,
+  type MemoryBuiltPrompt,
 } from './prompts.js';
 export { mergeGraphExtraction, normalizeEntityKey, type VectorEntityCandidate } from './graph-merger.js';
 export { applySocialDiffs } from './social-reducer.js';
