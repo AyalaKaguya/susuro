@@ -53,6 +53,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
   private lastSyncAt = 0;
   private syncPromise?: Promise<void>;
   private unsubscribeVisionUsage?: () => void;
+  private closing = false;
 
   constructor(
     @Inject(SusuroRuntimeService)
@@ -60,6 +61,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit(): void {
+    this.closing = false;
     const dbPath = path.join(this.runtime.rootDir, '.run', 'traffic', 'token-usage.sqlite');
     this.store = new TokenUsageStore(dbPath);
     this.unsubscribeVisionUsage = this.runtime.images.subscribeUsage(() => {
@@ -96,11 +98,23 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
+    this.closing = true;
     setGatewayEmbeddingUsageListener(undefined);
     this.unsubscribeVisionUsage?.();
-    this.store?.close();
+    this.unsubscribeVisionUsage = undefined;
+    if (this.syncPromise) {
+      await Promise.race([
+        this.syncPromise.catch(() => {}),
+        new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 3_000);
+          timer.unref?.();
+        }),
+      ]);
+    }
+    const store = this.store;
     this.store = undefined;
+    store?.close();
   }
 
   private resolveCodexSessionsDir(): string {
@@ -167,6 +181,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
       batch.push(...memoryResult.samples);
     }
 
+    if (this.closing || this.store !== store) return;
     if (batch.length > 0) {
       store.recordBatch(batch);
     }

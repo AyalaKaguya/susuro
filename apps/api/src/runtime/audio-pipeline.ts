@@ -119,6 +119,7 @@ function normalizeAudio(bytes: Buffer, signal: AbortSignal): Promise<{ wav: Buff
 export class AudioPipeline {
   private db?: DatabaseSync;
   private readonly active = new Map<string, Promise<void>>();
+  private readonly cancellations = new Map<string, Set<AbortController>>();
   private readonly listeners = new Set<(inbound: QQInbound) => void>();
   private readonly stopped = new AbortController();
   private timer?: NodeJS.Timeout;
@@ -135,6 +136,7 @@ export class AudioPipeline {
     this.db = new DatabaseSync(this.filename);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 3000;
       CREATE TABLE IF NOT EXISTS audio_jobs (
         scope TEXT NOT NULL,
@@ -194,6 +196,12 @@ export class AudioPipeline {
 
   forget(inbound: QQInbound): void {
     if (!inbound.messageId || inbound.kind !== 'recall') return;
+    const msgKey = JSON.stringify([inbound.groupId, inbound.messageId]);
+    const controllers = this.cancellations.get(msgKey);
+    if (controllers) {
+      for (const controller of controllers) controller.abort();
+      this.cancellations.delete(msgKey);
+    }
     const removed = this.db?.prepare('DELETE FROM audio_jobs WHERE scope = ? AND message = ?')
       .run(inbound.groupId, inbound.messageId);
     if (removed?.changes) this.notify(inbound);
@@ -284,28 +292,48 @@ export class AudioPipeline {
     for (const job of rows) {
       const key = JSON.stringify([job.scope, job.message, job.segment]);
       if (this.active.has(key)) continue;
-      const task = this.process(job).catch(() => {
+      const msgKey = JSON.stringify([job.scope, job.message]);
+      const cancellation = new AbortController();
+      let set = this.cancellations.get(msgKey);
+      if (!set) {
+        set = new Set();
+        this.cancellations.set(msgKey, set);
+      }
+      set.add(cancellation);
+      let shouldContinue = false;
+      const task = this.process(job, cancellation.signal).then(transitioned => {
+        shouldContinue = transitioned;
+      }).catch(() => {
         process.stderr.write('[susuro:audio] unable to persist audio processing result\n');
       }).finally(() => {
         this.active.delete(key);
-        this.pump();
+        const currentSet = this.cancellations.get(msgKey);
+        if (currentSet) {
+          currentSet.delete(cancellation);
+          if (currentSet.size === 0) this.cancellations.delete(msgKey);
+        }
+        if (shouldContinue) this.pump();
       });
       this.active.set(key, task);
       if (this.active.size >= MAX_WORKERS) break;
     }
   }
 
-  private async process(job: JobRow): Promise<void> {
+  private async process(job: JobRow, cancellation: AbortSignal): Promise<boolean> {
     let status: AudioEntry['status'] = 'ready';
     let result: string | null = null;
     let nextAttempt = 0;
-    const signal = AbortSignal.any([this.stopped.signal, AbortSignal.timeout(180000)]);
+    const signal = AbortSignal.any([this.stopped.signal, cancellation, AbortSignal.timeout(180000)]);
     try {
       const bytes = await this.fetchAudio(job.scope, JSON.parse(job.source) as QQInboundAudio, signal);
       const { wav, durationMs } = await normalizeAudio(bytes, signal);
       if (wav.length > MAX_WAV_BYTES) throw new Error('Normalized audio is too large');
       const endpoint = this.getEndpoint();
-      if (!endpoint) return;
+      if (!endpoint) {
+        this.db?.prepare("UPDATE audio_jobs SET next_attempt = ? WHERE scope = ? AND message = ? AND segment = ? AND status = 'pending'")
+          .run(Date.now() + 60_000, job.scope, job.message, job.segment);
+        return false;
+      }
       const response = await fetch(new URL('/transcribe', endpoint), {
         method: 'POST',
         body: new Uint8Array(wav),
@@ -327,16 +355,18 @@ export class AudioPipeline {
         : [];
       result = JSON.stringify({ text, tags, durationMs });
     } catch {
-      if (this.stopped.signal.aborted) return;
+      if (this.stopped.signal.aborted || cancellation.aborted) return false;
       status = status === 'failed' || job.attempts >= 2 ? 'failed' : 'pending';
       nextAttempt = Date.now() + RETRY_MS * (1 + job.attempts);
     }
+    if (this.stopped.signal.aborted || cancellation.aborted) return false;
     const updated = this.db?.prepare(`
       UPDATE audio_jobs SET status = ?, result = ?, attempts = attempts + 1, next_attempt = ?
       WHERE scope = ? AND message = ? AND segment = ?`).run(status, result, nextAttempt, job.scope, job.message, job.segment);
     if (updated?.changes && status !== 'pending') {
       this.notify(JSON.parse(job.inbound) as QQInbound);
     }
+    return true;
   }
 
   private notify(inbound: QQInbound): void {

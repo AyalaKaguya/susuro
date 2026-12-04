@@ -12,7 +12,9 @@
   "scripts": {
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm --filter @susuro/core test",
+    "test": "pnpm --filter @susuro/core test && pnpm --filter @susuro/api test",
+    "test:core": "pnpm --filter @susuro/core test",
+    "test:api": "pnpm --filter @susuro/api test",
     "start:bot": "pnpm --filter @susuro/bot start",
     "start:api": "pnpm --filter @susuro/api start",
     "dev:web": "pnpm --filter @susuro/web dev",

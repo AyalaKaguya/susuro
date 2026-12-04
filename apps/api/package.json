@@ -6,6 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
+    "test": "pnpm run build && node --test dist/runtime/*.test.js",
     "start": "node --env-file-if-exists=../../.env dist/main.js"
   },
   "dependencies": {

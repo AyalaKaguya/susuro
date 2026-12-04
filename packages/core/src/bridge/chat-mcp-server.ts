@@ -609,8 +609,13 @@ export class ChatMcpServer {
       const server = createServer((req, res) => {
         void this.handleHttpRequest(req, res);
       });
-      server.once('error', err => reject(err));
+      const onStartupError = (err: Error) => reject(err);
+      server.once('error', onStartupError);
       server.listen(0, '127.0.0.1', () => {
+        server.off('error', onStartupError);
+        server.on('error', err => {
+          process.stderr.write(`[susuro:mcp] server error: ${err.message}\n`);
+        });
         const addr = server.address();
         if (!addr || typeof addr === 'string') {
           reject(new Error('ChatMcpServer failed to bind loopback port'));
@@ -634,7 +639,17 @@ export class ChatMcpServer {
     this.listenUrl = undefined;
     if (!srv) return;
     await new Promise<void>(resolve => {
-      srv.close(() => resolve());
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, 2_000);
+      timer.unref?.();
+      srv.close(finish);
+      srv.closeAllConnections?.();
     });
   }
 

@@ -160,6 +160,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private store?: MemoryConsolidationStore;
   private engine?: MemoryConsolidationEngine;
   private readonly activeScopes = new Map<string, { cancelled: boolean; shuttingDown: boolean }>();
+  private readonly activeTasks = new Map<string, Promise<void>>();
+  private readonly inFlightIngests = new Set<Promise<void>>();
   private readonly pendingAutoChecks = new Set<string>();
   private readonly hydratedQuoteCache = new Map<string, MemoryRawMessage | null>();
   private readonly autoFailureAt = new Map<string, number>();
@@ -167,9 +169,17 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private autoTimer?: NodeJS.Timeout;
   private unsubscribeAudio?: () => void;
   private unsubscribeImages?: () => void;
+  private closing = false;
   private readonly onConfigChange = () => {
     void this.scanAutoConsolidateScopes().catch(() => {});
   };
+
+  private trackIngest(promise: Promise<void>): void {
+    const tracked = promise.catch(() => {}).finally(() => {
+      this.inFlightIngests.delete(tracked);
+    });
+    this.inFlightIngests.add(tracked);
+  }
 
   constructor(
     @Inject(SusuroRuntimeService)
@@ -182,8 +192,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     this.engine = new MemoryConsolidationEngine(this.store);
     const interruptedRunIds = this.store.recoverInterruptedRuns();
 
+    this.closing = false;
     this.runtime.firewall.setMemoryIngestHook(inbound => {
-      void this.ingestLiveInbound(inbound).catch(() => {});
+      if (this.closing) return;
+      this.trackIngest(this.ingestLiveInbound(inbound));
     });
     this.unsubscribeAudio = this.runtime.audio.subscribe(inbound => {
       const msgId = this.inboundMessageId(inbound);
@@ -218,7 +230,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         reply_to: inbound.messageId,
       };
       const inserted = this.insertRawMessage(inbound.groupId, msg);
-      void this.finishRawMessageIngest(inbound.groupId, msg.msg_id, inserted).catch(() => {});
+      this.trackIngest(this.finishRawMessageIngest(inbound.groupId, msg.msg_id, inserted));
     });
     this.runtime.images.replayMemoryResults();
     for (const { scopeId, message } of this.store.listPendingAudioMessages()) {
@@ -240,11 +252,13 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     void this.scanAutoConsolidateScopes().catch(() => {});
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
+    this.closing = true;
     this.unsubscribeAudio?.();
     this.unsubscribeImages?.();
     this.runtime.firewall.setMemoryIngestHook(undefined);
     this.runtime.bridge.setMemoryRecallProvider(undefined);
+    this.runtime.setMemoryPipelineBadgesProvider(undefined);
     this.runtime.configService.off('change', this.onConfigChange);
     if (this.autoTimer) {
       clearInterval(this.autoTimer);
@@ -253,7 +267,19 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     for (const ctrl of this.activeScopes.values()) {
       ctrl.shuttingDown = true;
     }
+    const pending = [...this.activeTasks.values(), ...this.inFlightIngests];
+    if (pending.length > 0) {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 3_000);
+          timer.unref?.();
+        }),
+      ]);
+    }
     this.activeScopes.clear();
+    this.activeTasks.clear();
+    this.inFlightIngests.clear();
     this.store?.close();
     this.store = undefined;
     this.engine = undefined;
@@ -811,7 +837,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  getFirewallStageBadges(scopeId: string): { readonly badges: FirewallStageBadge[]; readonly summary?: Record<string, unknown> } {
+  getFirewallStageBadges(scopeId: string): { readonly badges: FirewallStageBadge[] } {
     if (!this.store || scopeId === 'global' || scopeId === 'private') {
       const scopes = this.store ? this.store.listDatasets().filter(d => d.sourceType === 'live_scope') : [];
       const totalMsgs = scopes.reduce((acc, d) => acc + d.messageCount, 0);
@@ -1078,160 +1104,187 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     body: MemoryScopeConsolidateRequest,
     internalOptions?: { readonly autoTriggerReason?: AutoConsolidateTriggerReason },
   ): Promise<MemoryScopeDetailResponse> {
+    if (this.closing) {
+      throw new ConflictException(`服务正在关闭，无法启动作用域 ${scopeId} 的记忆梳理`);
+    }
     if (this.activeScopes.has(scopeId)) {
       if (internalOptions?.autoTriggerReason) {
         return this.getScopeDetail(scopeId);
       }
       throw new ConflictException(`作用域 ${scopeId} 正在进行后台记忆梳理`);
     }
-    this.manualCancelledAtCount.delete(scopeId);
-    this.autoFailureAt.delete(scopeId);
-
-    const { status: modelStatus, llmEndpoint, embeddingEndpoint } = await this.resolveGatewayEndpoints();
-    if (!modelStatus.ready || !llmEndpoint) {
-      throw new UnprocessableEntityException(
-        '请先在「模型」页面配置 Memory 模型以及对应 Provider 的 API Key，再运行真实记忆梳理。',
-      );
-    }
-
-    await this.syncScopeMessages(scopeId, modelStatus);
-    const store = this.requireStore();
-    const engine = this.requireEngine();
-    const runId = this.runIdForScope(scopeId);
-
-    const strategy = body.windowStrategy === 'count' ? 'count' : DEFAULT_WINDOW_STRATEGY;
-    const windowSize = Math.max(5, Math.min(200, Math.floor(Number(body.windowSize) || DEFAULT_WINDOW_SIZE)));
-    const silenceGapMs = Math.max(60_000, Math.floor(Number(body.silenceGapMs) || DEFAULT_SILENCE_GAP_MS));
-
-    store.ensureScopeRun({
-      scopeId,
-      datasetId: runId,
-      mode: 'gateway',
-      providerId: modelStatus.llmProviderId ?? null,
-      model: modelStatus.llmModel ?? 'unconfigured',
-      embeddingModel: modelStatus.embeddingModel ?? 'local-bigram-128d',
-      promptVersion: MEMORY_PROMPT_VERSION,
-      windowStrategy: strategy,
-      windowSize,
-      silenceGapMs,
-    });
-
-    const isAutoMode = Boolean(internalOptions?.autoTriggerReason);
-    if (!body.batchId) {
-      if (isAutoMode) {
-        const pending = store.getPendingSummary(runId, runId);
-        const check = shouldAutoConsolidate({
-          pending,
-          windowStrategy: strategy,
-          windowSize,
-          silenceGapMs,
-          now: Date.now(),
-        });
-        if (check.reason === 'window_full' || check.reason === 'silence_gap') {
-          store.appendPendingBatches(runId, runId, { strategy, windowSize, silenceGapMs });
-        }
-      } else {
-        store.appendPendingBatches(runId, runId, {
-          strategy,
-          windowSize,
-          silenceGapMs,
-        });
-      }
-    }
-
-    const targetBatch = body.batchId?.trim() || undefined;
-    const nextPending = targetBatch ? store.getBatch(runId, targetBatch) : store.getNextPendingBatch(runId);
-    if (!nextPending) {
-      return this.getScopeDetail(scopeId);
-    }
-
-    if (body.action === 'step' || targetBatch) {
-      const replyContextById = await this.enrichBatchBeforeConsolidation(runId, nextPending.batchId);
-      const result = await engine.runSingleBatch(runId, targetBatch ?? nextPending.batchId, {
-        llmEndpoint,
-        embeddingEndpoint,
-        replyContextById,
-      });
-      this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
-        scopeId,
-        batchId: result.batch.batchId,
-      });
-      return this.getScopeDetail(scopeId);
-    }
-
-    // Background incremental 'all' runner
+    // Reserve the scope lock synchronously before any await to prevent check-then-await races.
     const token = { cancelled: false, shuttingDown: false };
     this.activeScopes.set(scopeId, token);
-    store.updateRunStatus(runId, 'running', null);
-    this.runtime.emitMemoryEvent(`Started memory consolidation for ${scopeId}`, { scopeId, status: 'running' });
+    let handedOff = false;
+    const releaseLock = () => {
+      if (!handedOff && this.activeScopes.get(scopeId) === token) {
+        this.activeScopes.delete(scopeId);
+      }
+    };
 
-    void (async () => {
-      try {
-        while (!token.cancelled && !token.shuttingDown) {
-          if (isAutoMode) {
-            const curPending = store.getPendingSummary(runId, runId);
-            const check = shouldAutoConsolidate({
-              pending: curPending,
-              windowStrategy: strategy,
-              windowSize,
-              silenceGapMs,
-              now: Date.now(),
-            });
-            if (check.reason === 'window_full' || check.reason === 'silence_gap') {
-              store.appendPendingBatches(runId, runId, { strategy, windowSize, silenceGapMs });
-            }
-          } else {
+    try {
+      this.manualCancelledAtCount.delete(scopeId);
+      this.autoFailureAt.delete(scopeId);
+
+      const { status: modelStatus, llmEndpoint, embeddingEndpoint } = await this.resolveGatewayEndpoints();
+      if (!modelStatus.ready || !llmEndpoint) {
+        throw new UnprocessableEntityException(
+          '请先在「模型」页面配置 Memory 模型以及对应 Provider 的 API Key，再运行真实记忆梳理。',
+        );
+      }
+      if (token.shuttingDown || token.cancelled) {
+        return this.getScopeDetail(scopeId);
+      }
+
+      await this.syncScopeMessages(scopeId, modelStatus);
+      const store = this.requireStore();
+      const engine = this.requireEngine();
+      const runId = this.runIdForScope(scopeId);
+
+      const strategy = body.windowStrategy === 'count' ? 'count' : DEFAULT_WINDOW_STRATEGY;
+      const windowSize = Math.max(5, Math.min(200, Math.floor(Number(body.windowSize) || DEFAULT_WINDOW_SIZE)));
+      const silenceGapMs = Math.max(60_000, Math.floor(Number(body.silenceGapMs) || DEFAULT_SILENCE_GAP_MS));
+
+      store.ensureScopeRun({
+        scopeId,
+        datasetId: runId,
+        mode: 'gateway',
+        providerId: modelStatus.llmProviderId ?? null,
+        model: modelStatus.llmModel ?? 'unconfigured',
+        embeddingModel: modelStatus.embeddingModel ?? 'local-bigram-128d',
+        promptVersion: MEMORY_PROMPT_VERSION,
+        windowStrategy: strategy,
+        windowSize,
+        silenceGapMs,
+      });
+
+      const isAutoMode = Boolean(internalOptions?.autoTriggerReason);
+      if (!body.batchId) {
+        if (isAutoMode) {
+          const pending = store.getPendingSummary(runId, runId);
+          const check = shouldAutoConsolidate({
+            pending,
+            windowStrategy: strategy,
+            windowSize,
+            silenceGapMs,
+            now: Date.now(),
+          });
+          if (check.reason === 'window_full' || check.reason === 'silence_gap') {
             store.appendPendingBatches(runId, runId, { strategy, windowSize, silenceGapMs });
           }
-          const next = store.getNextPendingBatch(runId);
-          if (!next) break;
-          const replyContextById = await this.enrichBatchBeforeConsolidation(runId, next.batchId);
-          const result = await engine.runSingleBatch(runId, next.batchId, {
-            llmEndpoint,
-            embeddingEndpoint,
-            keepRunStatusRunning: true,
-            replyContextById,
-          });
-          this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
-            scopeId,
-            batchId: result.batch.batchId,
-          });
-        }
-        if (token.shuttingDown) {
-          if (this.store === store && store.getNextPendingBatch(runId)) {
-            store.updateRunStatus(runId, 'running', null);
-          }
-          return;
-        }
-        if (token.cancelled) {
-          store.updateRunStatus(runId, 'cancelled', '用户手动停止梳理');
-          this.runtime.emitMemoryEvent(`Cancelled memory consolidation for ${scopeId}`, { scopeId });
         } else {
-          const remaining = store.getNextPendingBatch(runId);
-          store.updateRunStatus(runId, remaining ? 'created' : 'completed', null);
-        }
-      } catch (err) {
-        if (token.shuttingDown) return;
-        this.autoFailureAt.set(scopeId, Date.now());
-        const message = err instanceof Error ? err.message : String(err);
-        const event: Record<string, unknown> = {
-          scopeId,
-          error: message,
-        };
-        try {
-          store.updateRunStatus(runId, 'failed', message);
-        } catch (persistenceError) {
-          event.persistenceError = persistenceError instanceof Error ? persistenceError.message : String(persistenceError);
-        }
-        this.runtime.emitMemoryEvent(`Memory consolidation failed for ${scopeId}`, event);
-      } finally {
-        if (this.activeScopes.get(scopeId) === token) {
-          this.activeScopes.delete(scopeId);
+          store.appendPendingBatches(runId, runId, {
+            strategy,
+            windowSize,
+            silenceGapMs,
+          });
         }
       }
-    })();
 
-    return this.getScopeDetail(scopeId);
+      const targetBatch = body.batchId?.trim() || undefined;
+      const nextPending = targetBatch ? store.getBatch(runId, targetBatch) : store.getNextPendingBatch(runId);
+      if (!nextPending) {
+        return this.getScopeDetail(scopeId);
+      }
+
+      if (body.action === 'step' || targetBatch) {
+        const replyContextById = await this.enrichBatchBeforeConsolidation(runId, nextPending.batchId);
+        const result = await engine.runSingleBatch(runId, targetBatch ?? nextPending.batchId, {
+          llmEndpoint,
+          embeddingEndpoint,
+          replyContextById,
+        });
+        this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
+          scopeId,
+          batchId: result.batch.batchId,
+        });
+        return this.getScopeDetail(scopeId);
+      }
+
+      // Background incremental 'all' runner
+      handedOff = true;
+      store.updateRunStatus(runId, 'running', null);
+      this.runtime.emitMemoryEvent(`Started memory consolidation for ${scopeId}`, { scopeId, status: 'running' });
+
+      let task!: Promise<void>;
+      task = (async () => {
+        try {
+          while (!token.cancelled && !token.shuttingDown) {
+            if (isAutoMode) {
+              const curPending = store.getPendingSummary(runId, runId);
+              const check = shouldAutoConsolidate({
+                pending: curPending,
+                windowStrategy: strategy,
+                windowSize,
+                silenceGapMs,
+                now: Date.now(),
+              });
+              if (check.reason === 'window_full' || check.reason === 'silence_gap') {
+                store.appendPendingBatches(runId, runId, { strategy, windowSize, silenceGapMs });
+              }
+            } else {
+              store.appendPendingBatches(runId, runId, { strategy, windowSize, silenceGapMs });
+            }
+            const next = store.getNextPendingBatch(runId);
+            if (!next) break;
+            const replyContextById = await this.enrichBatchBeforeConsolidation(runId, next.batchId);
+            if (token.shuttingDown || token.cancelled) break;
+            const result = await engine.runSingleBatch(runId, next.batchId, {
+              llmEndpoint,
+              embeddingEndpoint,
+              keepRunStatusRunning: true,
+              replyContextById,
+            });
+            this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
+              scopeId,
+              batchId: result.batch.batchId,
+            });
+          }
+          if (token.shuttingDown) {
+            if (this.store === store && store.getNextPendingBatch(runId)) {
+              store.updateRunStatus(runId, 'running', null);
+            }
+            return;
+          }
+          if (token.cancelled) {
+            store.updateRunStatus(runId, 'cancelled', '用户手动停止梳理');
+            this.runtime.emitMemoryEvent(`Cancelled memory consolidation for ${scopeId}`, { scopeId });
+          } else {
+            const remaining = store.getNextPendingBatch(runId);
+            store.updateRunStatus(runId, remaining ? 'created' : 'completed', null);
+          }
+        } catch (err) {
+          if (token.shuttingDown) return;
+          this.autoFailureAt.set(scopeId, Date.now());
+          const message = err instanceof Error ? err.message : String(err);
+          const event: Record<string, unknown> = {
+            scopeId,
+            error: message,
+          };
+          try {
+            if (this.store === store) {
+              store.updateRunStatus(runId, 'failed', message);
+            }
+          } catch (persistenceError) {
+            event.persistenceError = persistenceError instanceof Error ? persistenceError.message : String(persistenceError);
+          }
+          this.runtime.emitMemoryEvent(`Memory consolidation failed for ${scopeId}`, event);
+        } finally {
+          if (this.activeScopes.get(scopeId) === token) {
+            this.activeScopes.delete(scopeId);
+          }
+          if (this.activeTasks.get(scopeId) === task) {
+            this.activeTasks.delete(scopeId);
+          }
+        }
+      })();
+      this.activeTasks.set(scopeId, task);
+
+      return this.getScopeDetail(scopeId);
+    } finally {
+      releaseLock();
+    }
   }
 
   async cancelScope(scopeId: string): Promise<MemoryScopeDetailResponse> {

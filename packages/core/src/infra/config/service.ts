@@ -773,6 +773,10 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
         this.debounceTimer = undefined;
         this.reload();
       }, 200);
+      this.debounceTimer.unref?.();
+    });
+    this.watcher.on('error', err => {
+      process.stderr.write(`[susuro:config] file watcher error: ${err.message}\n`);
     });
   }
 

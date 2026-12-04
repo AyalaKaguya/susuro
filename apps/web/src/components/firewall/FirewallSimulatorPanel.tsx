@@ -39,7 +39,7 @@ const OUTBOUND_ACTION_ITEMS = [
   { label: 'upload_group_file', value: 'upload_group_file' },
 ];
 
-export function FirewallTraceMatches({ trace }: { readonly trace: FirewallStageTrace }) {
+function FirewallTraceMatches({ trace }: { readonly trace: FirewallStageTrace }) {
   if (!trace.matches?.length) {
     return trace.rule ? <Badge variant="secondary">{trace.rule}</Badge> : null;
   }

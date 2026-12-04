@@ -45,6 +45,8 @@ import {
   type DirectoryQueryOptions,
   type FirewallConfig,
   type InboundKind,
+  type QQActionResult,
+  type QQConnectionEvent,
   type QQInbound,
   type QQSendSegment,
   type QQSenderRole,
@@ -236,15 +238,15 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   private pendingInboundLast: QQInbound | null = null;
   private inboundCoalesceTimer?: NodeJS.Timeout;
   private configMutation: Promise<void> = Promise.resolve();
+  private rosterSyncPromise?: Promise<void>;
+  private readonly detachObservers: Array<() => void> = [];
   private memoryPipelineBadgesProvider?: (scopeId: string) => {
     readonly badges: FirewallStageBadge[];
-    readonly summary?: Record<string, unknown>;
   };
 
   setMemoryPipelineBadgesProvider(
-    provider: (scopeId: string) => {
+    provider?: (scopeId: string) => {
       readonly badges: FirewallStageBadge[];
-      readonly summary?: Record<string, unknown>;
     },
   ): void {
     this.memoryPipelineBadgesProvider = provider;
@@ -352,8 +354,12 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       clearTimeout(this.inboundCoalesceTimer);
       this.inboundCoalesceTimer = undefined;
     }
+    while (this.detachObservers.length > 0) {
+      this.detachObservers.pop()?.();
+    }
     this.configService.stopWatch();
     this.unsubscribeAudio?.();
+    this.unsubscribeAudio = undefined;
     this.bridge.setImageHooks(undefined);
     await this.images.stop();
     await this.audio.stop();
@@ -379,7 +385,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   private wireEventObservers(): void {
     let acpConfig = this.configService.get().acp;
     let acpTools = collectRuntimeAllowedTools(this.configService.get()).sort();
-    this.configService.on('change', updated => {
+    const onConfigChange = (updated: ReturnType<ConfigService['get']>) => {
       this.onebot.updateConfig(updated.qq);
       const nextAcpTools = collectRuntimeAllowedTools(updated).sort();
       if (!isDeepStrictEqual(updated.acp, acpConfig) || !isDeepStrictEqual(nextAcpTools, acpTools)) {
@@ -389,25 +395,31 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       }
       this.directory.seedFromConfig(updated);
       if (this.onebotState === 'open') {
-        void this.syncAllGroupRosters();
+        void this.syncAllGroupRosters().catch(() => {});
       }
       this.pushEvent('config', 'Reloaded susuro.toml configuration', this.configService.getRedactedSummary());
-    });
+    };
+    this.configService.on('change', onConfigChange);
+    this.detachObservers.push(() => this.configService.off('change', onConfigChange));
 
-    this.onebot.on('observed', contact => {
+    const onObserved = (contact: Parameters<ContactDirectory['observeContact']>[0]) => {
       this.directory.observeContact(contact);
-    });
+    };
+    this.onebot.on('observed', onObserved);
+    this.detachObservers.push(() => this.onebot.off('observed', onObserved));
 
-    this.onebot.on('connection', event => {
+    const onConnection = (event: QQConnectionEvent) => {
       this.onebotState = event.state;
       this.pushEvent('connection', `OneBot ${event.role} ${event.state}`, { ...event });
       if (event.state === 'open') {
-        void this.syncAllGroupRosters();
+        void this.syncAllGroupRosters().catch(() => {});
         void this.syncDirectory().catch(() => {});
       }
-    });
+    };
+    this.onebot.on('connection', onConnection);
+    this.detachObservers.push(() => this.onebot.off('connection', onConnection));
 
-    this.onebot.on('inbound', inbound => {
+    const onInbound = (inbound: QQInbound) => {
       if (inbound.kind === 'message') {
         this.recordTraffic({
           kind: 'inbound',
@@ -416,9 +428,11 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         });
       }
       this.handleInboundSseEvent(inbound);
-    });
+    };
+    this.onebot.on('inbound', onInbound);
+    this.detachObservers.push(() => this.onebot.off('inbound', onInbound));
 
-    this.onebot.on('outbound', result => {
+    const onOutbound = (result: QQActionResult) => {
       if (result.outcome === 'confirmed' && MESSAGE_SEND_ACTIONS.has(result.action)) {
         this.recordTraffic({
           kind: 'outbound',
@@ -433,7 +447,9 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         messageId: result.messageId,
         retcode: result.retcode,
       });
-    });
+    };
+    this.onebot.on('outbound', onOutbound);
+    this.detachObservers.push(() => this.onebot.off('outbound', onOutbound));
   }
 
   private async initializeTraffic(): Promise<void> {
@@ -588,28 +604,35 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private async syncAllGroupRosters(): Promise<void> {
-    const cfg = this.configService.get();
-    const scopes = new Set<string>([
-      ...cfg.qq.groupIds.map(id => String(id)),
-      ...Object.keys(cfg.groups),
-    ]);
-    let synced = 0;
-    for (const scopeId of scopes) {
-      if (!/^\d+$/.test(scopeId)) continue;
-      try {
-        await this.awareness.roster.ensureFresh(scopeId, false);
-        const roster = this.awareness.roster.getRoster(scopeId);
-        if (roster) this.directory.observeRoster(roster);
-        await this.awareness.hydrateGroupHistory(scopeId, 40);
-        synced += 1;
-      } catch {
-        // Best-effort sync on connect
+  private syncAllGroupRosters(): Promise<void> {
+    if (this.rosterSyncPromise) return this.rosterSyncPromise;
+    const run = (async () => {
+      const cfg = this.configService.get();
+      const scopes = new Set<string>([
+        ...cfg.qq.groupIds.map(id => String(id)),
+        ...Object.keys(cfg.groups),
+      ]);
+      let synced = 0;
+      for (const scopeId of scopes) {
+        if (!/^\d+$/.test(scopeId)) continue;
+        try {
+          await this.awareness.roster.ensureFresh(scopeId, false);
+          const roster = this.awareness.roster.getRoster(scopeId);
+          if (roster) this.directory.observeRoster(roster);
+          await this.awareness.hydrateGroupHistory(scopeId, 40);
+          synced += 1;
+        } catch {
+          // Best-effort sync on connect
+        }
       }
-    }
-    if (synced > 0) {
-      this.pushEvent('runtime', `Synced ${synced} group roster(s)`, { count: synced });
-    }
+      if (synced > 0) {
+        this.pushEvent('runtime', `Synced ${synced} group roster(s)`, { count: synced });
+      }
+    })().finally(() => {
+      if (this.rosterSyncPromise === run) this.rosterSyncPromise = undefined;
+    });
+    this.rosterSyncPromise = run;
+    return run;
   }
 
   private buildRedactedEffectiveConfig(): Record<string, unknown> {
@@ -1136,18 +1159,20 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   }
 
   reloadToml() {
-    const res = this.configService.reload();
-    if (!res.ok) {
-      throw new BadRequestException({
-        error: 'reload_failed',
-        message: '无法重新加载 susuro.toml',
-      });
-    }
-    return {
-      ok: true,
-      effective: this.buildRedactedEffectiveConfig(),
-      summary: this.configService.getRedactedSummary(),
-    };
+    return this.serializeConfigMutation(async () => {
+      const res = this.configService.reload();
+      if (!res.ok) {
+        throw new BadRequestException({
+          error: 'reload_failed',
+          message: '无法重新加载 susuro.toml',
+        });
+      }
+      return {
+        ok: true,
+        effective: this.buildRedactedEffectiveConfig(),
+        summary: this.configService.getRedactedSummary(),
+      };
+    });
   }
 
   async listGroups() {
@@ -1223,7 +1248,6 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       ...speakerStats.map(s => s.userId),
     ]);
 
-    const roleOrder: Record<string, number> = { owner: 0, admin: 1, member: 2 };
     const members = [...mergedIds]
       .map(userId => {
         const m = roster?.members.get(userId);
@@ -1891,8 +1915,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('patch must be an object');
     }
 
-    const current = await this.readRawToml();
-    const nextConfig = { ...current.parsed } as Record<string, unknown>;
+    const nextConfig = { ...(await this.readValidatedToml()) };
 
     const mergePatch = (base: Record<string, unknown>): Record<string, unknown> => {
       const merged = { ...base };
@@ -1943,8 +1966,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (scopeId === 'global') {
       throw new BadRequestException('Cannot reset global default firewall');
     }
-    const current = await this.readRawToml();
-    const nextConfig = { ...current.parsed } as Record<string, unknown>;
+    const nextConfig = { ...(await this.readValidatedToml()) };
     const groups = { ...((nextConfig.groups as Record<string, unknown> | undefined) ?? {}) };
     if (groups[scopeId] && typeof groups[scopeId] === 'object') {
       const curGroup = { ...(groups[scopeId] as Record<string, unknown>) };
@@ -2098,59 +2120,6 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
           }
         : null,
     };
-  }
-
-  simulateInboundFirewall(input: {
-    scopeId?: string;
-    userId?: number;
-    text: string;
-    mentionedCount?: number;
-    hasForward?: boolean;
-    isAtBot?: boolean;
-  }) {
-    const cfg = this.configService.get();
-    const scopeId = input.scopeId?.trim() || String(cfg.qq.groupIds[0] ?? SIMULATION_GROUP_ID);
-    const userId = Number(input.userId || 20001);
-    const mentionCount = Math.max(0, Math.min(200, Number(input.mentionedCount ?? 0)));
-    const mentionedUserIds = Array.from({ length: mentionCount }, (_, idx) => 10000 + idx);
-    if (input.isAtBot && !mentionedUserIds.includes(cfg.qq.botId)) {
-      mentionedUserIds.unshift(cfg.qq.botId);
-    }
-
-    const synthetic: QQInbound = {
-      kind: 'message',
-      groupId: scopeId,
-      userId,
-      botId: cfg.qq.botId,
-      messageId: `sim-${Date.now()}`,
-      segments: [{ type: 'text', data: { text: input.text ?? '' } }],
-      text: input.text ?? '',
-      directText: input.text ?? '',
-      mentionedUserIds,
-      isAtBot: Boolean(input.isAtBot),
-      hasForward: Boolean(input.hasForward),
-      imageCount: 0,
-      faceIds: [],
-      ts: Date.now(),
-      trust: cfg.qq.highPrivilegeIds.includes(userId) ? 'HIGH' : 'NORMAL',
-    };
-
-    return this.firewall.inspectInbound(synthetic, Date.now(), { dryRun: true });
-  }
-
-  simulateOutboundFirewall(input: {
-    scopeId?: string;
-    action?: 'send_group_msg' | 'send_private_msg' | 'upload_group_file';
-    text: string;
-  }) {
-    const cfg = this.configService.get();
-    const scopeId = input.scopeId?.trim() || String(cfg.qq.groupIds[0] ?? SIMULATION_GROUP_ID);
-    return this.firewall.inspectOutbound({
-      scopeId,
-      action: input.action ?? 'send_group_msg',
-      text: input.text ?? '',
-      dryRun: true,
-    });
   }
 
   getPermissionsOverview() {

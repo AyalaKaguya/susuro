@@ -460,13 +460,28 @@ export class StdioAcpClient implements AcpDriver {
     if (child && child.exitCode === null && child.signalCode === null) {
       // The ACP adapter closes its Codex child when it sees stdin EOF.
       await new Promise<void>(resolve => {
-        const closed = () => {
-          clearTimeout(timeout);
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(termTimer);
+          clearTimeout(killTimer);
+          clearTimeout(hardTimer);
+          child.off('close', finish);
           resolve();
         };
-        const timeout = setTimeout(() => child.kill(), 6_000);
-        child.once('close', closed);
-        child.stdin.end();
+        const termTimer = setTimeout(() => {
+          try { child.kill('SIGTERM'); } catch { /* already exited */ }
+        }, 3_000);
+        const killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch { /* already exited */ }
+        }, 5_000);
+        const hardTimer = setTimeout(finish, 6_000);
+        termTimer.unref?.();
+        killTimer.unref?.();
+        hardTimer.unref?.();
+        child.once('close', finish);
+        try { child.stdin.end(); } catch { /* ignore broken pipe */ }
       });
     }
     if (connection && !connection.signal.aborted) connection.close();
@@ -483,7 +498,9 @@ export class StdioAcpClient implements AcpDriver {
       if (this.child) await this.recycleConnection();
       return this.spawnAndInitialize();
     };
-    this.startPromise = start().catch(async () => {
+    this.startPromise = start().catch(async error => {
+      const reason = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[susuro:acp] initialization failed: ${reason.slice(0, 240)}\n`);
       await this.recycleConnection();
       this.runtimeState = this.stopped ? 'idle' : 'error';
       this.emitRuntimeState();
@@ -707,6 +724,11 @@ export class StdioAcpClient implements AcpDriver {
         this.finishOperation();
       }
       if (handle && !this.queuedReload) return handle;
+      if (handle && this.queuedReload) {
+        this.liveSessions.delete(handle.sessionId);
+        this.sessionMeta.delete(handle.sessionId);
+        void this.cancelSession(handle.sessionId).catch(() => {});
+      }
     }
   }
 
@@ -721,7 +743,9 @@ export class StdioAcpClient implements AcpDriver {
       headers: srv.headers.map(h => ({ name: h.name, value: h.value })),
     }));
     const requestOptions = { cancellationSignal: AbortSignal.timeout(config.requestTimeoutMs), stopWaitingOnCancel: true };
-    const response = await connection.agent.request('session/new', { cwd, mcpServers }, requestOptions).catch(() => {
+    const response = await connection.agent.request('session/new', { cwd, mcpServers }, requestOptions).catch(error => {
+      const reason = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[susuro:acp] session/new failed: ${reason.slice(0, 240)}\n`);
       throw new Error('ACP session could not be created. Check the model and Provider configuration.');
     });
     const { sessionId } = response;

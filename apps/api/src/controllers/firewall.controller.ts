@@ -50,33 +50,4 @@ export class FirewallController {
   simulatePipeline(@Body() body: FirewallPipelineSimulationRequest) {
     return this.runtime.simulateFirewallPipeline(body);
   }
-
-  @Post('simulate-inbound')
-  @HttpCode(200)
-  simulateInbound(
-    @Body()
-    body: {
-      scopeId?: string;
-      userId?: number;
-      text: string;
-      mentionedCount?: number;
-      hasForward?: boolean;
-      isAtBot?: boolean;
-    },
-  ) {
-    return this.runtime.simulateInboundFirewall(body);
-  }
-
-  @Post('simulate-outbound')
-  @HttpCode(200)
-  simulateOutbound(
-    @Body()
-    body: {
-      scopeId?: string;
-      action?: 'send_group_msg' | 'send_private_msg' | 'upload_group_file';
-      text: string;
-    },
-  ) {
-    return this.runtime.simulateOutboundFirewall(body);
-  }
 }

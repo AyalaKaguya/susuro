@@ -213,3 +213,48 @@ test('identical images share scoped results and a failed multi-image job retries
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('missing vision provider endpoint defers pending jobs instead of spin-looping', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'susuro-images-defer-'));
+  let readCalls = 0;
+  // Vision slot points to an undefined provider so resolveGatewayRoleEndpoint returns undefined.
+  const settings = {
+    vision: { provider: 'missing-provider', model: 'vision' },
+    providers: {},
+  };
+  const runtime = {
+    configService: { get: () => ({ gatewayModels: settings }) },
+    bridge: {
+      filterAudioText: (_scope: string, text: string) => text,
+      contextStore: {
+        isMessageRecalled: () => false,
+        recordInbound: (message: QQInbound) => {
+          readCalls += 1;
+          return { assetRefs: message.images!.map(image => image.file!) };
+        },
+        readImageForVision: async () => ({ mimeType: 'image/png', data: '' }),
+      },
+    },
+  } as unknown as SusuroRuntimeService;
+  const file = join(dir, 'images.sqlite');
+  const pipeline = new ImagePipeline(file, runtime);
+  try {
+    pipeline.start();
+    pipeline.register({
+      kind: 'message', groupId: '123', userId: 4, botId: 1, messageId: 'defer-1', ts: Date.now(), trust: 'NORMAL',
+      segments: [], text: '[图片]', directText: '', mentionedUserIds: [], isAtBot: false, hasForward: false,
+      imageCount: 1, faceIds: [], images: [{ file: 'a' }],
+    });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const db = new DatabaseSync(file);
+    const row = db.prepare('SELECT status, next_attempt FROM image_jobs WHERE scope = ? AND message = ?')
+      .get('123', 'defer-1') as { status: string; next_attempt: number } | undefined;
+    db.close();
+    assert.equal(row?.status, 'pending');
+    assert.ok((row?.next_attempt ?? 0) > Date.now() + 30_000, 'next_attempt should be deferred by backoff');
+    assert.equal(readCalls, 0);
+  } finally {
+    await pipeline.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

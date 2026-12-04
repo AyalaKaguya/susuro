@@ -8,10 +8,13 @@ export class ScheduledTaskService implements OnModuleInit, OnModuleDestroy {
   private store?: ScheduledTaskStore;
   private timer?: ReturnType<typeof setInterval>;
   private delivering = false;
+  private deliveryPromise?: Promise<void>;
+  private closing = false;
 
   constructor(@Inject(SusuroRuntimeService) private readonly runtime: SusuroRuntimeService) {}
 
   onModuleInit(): void {
+    this.closing = false;
     this.store = new ScheduledTaskStore(path.join(this.runtime.rootDir, '.run', 'scheduled-tasks.sqlite'));
     this.store.recoverInterrupted();
     this.runtime.bridge.setScheduledTaskHooks({
@@ -35,9 +38,20 @@ export class ScheduledTaskService implements OnModuleInit, OnModuleDestroy {
     this.tick();
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
+    this.closing = true;
     clearInterval(this.timer);
+    this.timer = undefined;
     this.runtime.bridge.setScheduledTaskHooks(undefined);
+    if (this.deliveryPromise) {
+      await Promise.race([
+        this.deliveryPromise.catch(() => {}),
+        new Promise<void>(resolve => {
+          const timer = setTimeout(resolve, 3_000);
+          timer.unref?.();
+        }),
+      ]);
+    }
     const store = this.store;
     this.store = undefined;
     store?.close();
@@ -75,20 +89,24 @@ export class ScheduledTaskService implements OnModuleInit, OnModuleDestroy {
   }
 
   private tick(): void {
-    if (this.delivering) return;
+    if (this.delivering || this.closing) return;
     this.delivering = true;
-    void this.deliver().catch(() => {
-      this.runtime.emitScheduledTaskEvent('定时任务队列执行失败', {});
-    }).finally(() => { this.delivering = false; });
+    const promise = this.deliver().catch(() => {
+      if (!this.closing) this.runtime.emitScheduledTaskEvent('定时任务队列执行失败', {});
+    }).finally(() => {
+      this.delivering = false;
+      if (this.deliveryPromise === promise) this.deliveryPromise = undefined;
+    });
+    this.deliveryPromise = promise;
   }
 
   private async deliver(): Promise<void> {
     const store = this.store;
-    if (!store || !this.runtime.isOneBotConnected()) return;
+    if (!store || this.closing || !this.runtime.isOneBotConnected()) return;
     for (const task of store.getReady()) {
-      if (this.store !== store) return;
+      if (this.closing || this.store !== store) return;
       const { scopeId, userId } = task;
-      const allowed = () => this.store === store && this.runtime.isOneBotConnected()
+      const allowed = () => !this.closing && this.store === store && this.runtime.isOneBotConnected()
         && this.agentEnabled(scopeId) && this.canAct(scopeId, userId);
       if (!allowed()) continue;
       const claim = store.claim(task.id);

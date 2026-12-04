@@ -49,6 +49,7 @@ export class ImagePipeline {
     this.db = new DatabaseSync(this.filename);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       PRAGMA busy_timeout = 3000;
       CREATE TABLE IF NOT EXISTS image_jobs (
         scope TEXT NOT NULL, message TEXT NOT NULL, inbound TEXT NOT NULL,
@@ -239,6 +240,13 @@ export class ImagePipeline {
     }
   }
 
+  private deferJob(scope: string, message: string, delayMs: number): void {
+    this.db?.prepare(`
+      UPDATE image_jobs SET next_attempt = ?
+      WHERE scope = ? AND message = ? AND status = 'pending'
+    `).run(Date.now() + delayMs, scope, message);
+  }
+
   private pump(): void {
     if (!this.db || this.stopped.signal.aborted || !this.runtime.configService.get().gatewayModels.vision || this.active.size >= 2) return;
     const jobs = this.db.prepare(`
@@ -250,36 +258,52 @@ export class ImagePipeline {
       if (this.active.has(key)) continue;
       const cancellation = new AbortController();
       this.cancellations.set(key, cancellation);
-      const task = this.process(job, cancellation.signal).catch(() => {
+      let shouldContinue = false;
+      const task = this.process(job, cancellation.signal).then(transitioned => {
+        shouldContinue = transitioned;
+      }).catch(() => {
         process.stderr.write('[susuro:vision] unable to persist image result\n');
       }).finally(() => {
         this.active.delete(key);
         this.cancellations.delete(key);
-        this.pump();
+        if (shouldContinue) this.pump();
       });
       this.active.set(key, task);
       if (this.active.size >= 2) break;
     }
   }
 
-  private async process(job: ImageJob, cancellation: AbortSignal): Promise<void> {
+  private async process(job: ImageJob, cancellation: AbortSignal): Promise<boolean> {
     const inbound = JSON.parse(job.inbound) as QQInbound;
     let status: ImageResult['status'] = 'ready';
     let result: string | null = null;
     try {
       const selected = this.runtime.configService.get().gatewayModels;
       const endpoint = await resolveGatewayRoleEndpoint(selected, 'vision');
-      if (!endpoint) return;
-      if (this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) return;
+      if (!endpoint) {
+        this.deferJob(job.scope, job.message, 60_000);
+        return false;
+      }
+      if (this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) {
+        this.forget({ ...inbound, kind: 'recall', messageId: job.message });
+        return true;
+      }
       const refs = this.runtime.bridge.contextStore.recordInbound(inbound).assetRefs;
       const descriptions: string[] = [];
       if (refs.length !== inbound.images?.length) throw new Error('Unable to retrieve images');
       for (const ref of refs) {
         const image = await this.runtime.bridge.contextStore.readImageForVision(job.scope, ref);
-        if (cancellation.aborted || this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) return;
+        if (cancellation.aborted) return false;
+        if (this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) {
+          this.forget({ ...inbound, kind: 'recall', messageId: job.message });
+          return true;
+        }
         const latest = this.runtime.configService.get().gatewayModels;
         if (JSON.stringify(latest.vision) !== JSON.stringify(selected.vision)
-          || JSON.stringify(latest.providers?.[selected.vision!.provider]) !== JSON.stringify(selected.providers?.[selected.vision!.provider])) return;
+          || JSON.stringify(latest.providers?.[selected.vision!.provider]) !== JSON.stringify(selected.providers?.[selected.vision!.provider])) {
+          this.deferJob(job.scope, job.message, 1_500);
+          return false;
+        }
         if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(image.mimeType.toLowerCase())) {
           throw new Error('Unsupported image type');
         }
@@ -301,11 +325,17 @@ export class ImagePipeline {
           }
           raw = await recognition;
         }
-        if (this.stopped.signal.aborted || cancellation.aborted
-          || this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) return;
+        if (this.stopped.signal.aborted || cancellation.aborted) return false;
+        if (this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) {
+          this.forget({ ...inbound, kind: 'recall', messageId: job.message });
+          return true;
+        }
         const current = this.runtime.configService.get().gatewayModels;
         if (JSON.stringify(current.vision) !== JSON.stringify(selected.vision)
-          || JSON.stringify(current.providers?.[selected.vision!.provider]) !== JSON.stringify(selected.providers?.[selected.vision!.provider])) return;
+          || JSON.stringify(current.providers?.[selected.vision!.provider]) !== JSON.stringify(selected.providers?.[selected.vision!.provider])) {
+          this.deferJob(job.scope, job.message, 1_500);
+          return false;
+        }
         this.db?.prepare(`INSERT INTO image_recognition_cache(scope, cache_key, description, created_at) VALUES(?, ?, ?, ?)
           ON CONFLICT(scope, cache_key) DO UPDATE SET description = excluded.description, created_at = excluded.created_at`)
           .run(job.scope, cacheKey, raw, Date.now());
@@ -315,21 +345,29 @@ export class ImagePipeline {
       }
       const current = this.runtime.configService.get().gatewayModels;
       if (JSON.stringify(current.vision) !== JSON.stringify(selected.vision)
-        || JSON.stringify(current.providers?.[selected.vision!.provider]) !== JSON.stringify(selected.providers?.[selected.vision!.provider])) return;
+        || JSON.stringify(current.providers?.[selected.vision!.provider]) !== JSON.stringify(selected.providers?.[selected.vision!.provider])) {
+        this.deferJob(job.scope, job.message, 1_500);
+        return false;
+      }
       const rawText = descriptions.join('\n').slice(0, 8000);
       const filtered = this.runtime.bridge.filterAudioText(job.scope, rawText);
       if (!filtered) throw new Error('Image content blocked');
       result = filtered;
     } catch {
-      if (this.stopped.signal.aborted || cancellation.aborted) return;
+      if (this.stopped.signal.aborted || cancellation.aborted) return false;
       status = job.attempts >= 2 ? 'failed' : 'pending';
     }
-    if (this.stopped.signal.aborted || cancellation.aborted || this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) return;
+    if (this.stopped.signal.aborted || cancellation.aborted) return false;
+    if (this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) {
+      this.forget({ ...inbound, kind: 'recall', messageId: job.message });
+      return true;
+    }
     const updated = this.db?.prepare(`
       UPDATE image_jobs SET status = ?, result = ?, attempts = attempts + 1, next_attempt = ?
       WHERE scope = ? AND message = ?
     `).run(status, result, status === 'pending' ? Date.now() + 3000 * (job.attempts + 1) : 0, job.scope, job.message);
     if (updated?.changes && status !== 'pending') this.notify(inbound);
+    return true;
   }
 
   private async recognize(
