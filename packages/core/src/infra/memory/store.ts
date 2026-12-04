@@ -339,6 +339,26 @@ export class MemoryConsolidationStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_traces_run_batch ON memory_traces(run_id, batch_id);
+
+      CREATE TABLE IF NOT EXISTS memory_embedding_cache (
+        cache_key TEXT PRIMARY KEY,
+        model TEXT NOT NULL,
+        dims INTEGER NOT NULL,
+        vector BLOB NOT NULL,
+        last_used_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_embedding_cache_lru ON memory_embedding_cache(last_used_at ASC);
+
+      CREATE TABLE IF NOT EXISTS memory_batch_checkpoints (
+        run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK(stage IN ('episodes', 'graph', 'social')),
+        prompt_version TEXT NOT NULL,
+        input_hash TEXT NOT NULL,
+        output_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, batch_id, stage)
+      );
     `);
 
     const traceCols = (this.db.prepare('PRAGMA table_info(memory_traces)').all() as Array<{ name?: unknown }>)
@@ -803,6 +823,7 @@ export class MemoryConsolidationStore {
       this.db.prepare('DELETE FROM memory_slang_entries WHERE run_id = ?').run(runId);
       this.db.prepare('DELETE FROM memory_slang_diffs WHERE run_id = ?').run(runId);
       this.db.prepare('DELETE FROM memory_traces WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM memory_batch_checkpoints WHERE run_id = ?').run(runId);
       this.db.prepare('DELETE FROM memory_batches WHERE run_id = ?').run(runId);
       this.vectorIndex.clearRun(runId);
       this.db.prepare(`
@@ -1292,6 +1313,7 @@ export class MemoryConsolidationStore {
     this.db.prepare('DELETE FROM memory_traces WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
     this.db.prepare('DELETE FROM memory_profile_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
     this.db.prepare('DELETE FROM memory_slang_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+    this.db.prepare('DELETE FROM memory_batch_checkpoints WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
   }
 
   private resetRunningBatchesInTx(runId: string): number {
@@ -1306,9 +1328,18 @@ export class MemoryConsolidationStore {
       SET status = 'pending', error_message = NULL, started_at = NULL, finished_at = NULL
       WHERE run_id = ? AND batch_id = ?
     `);
+    const hasEpisodesCheckpointStmt = this.db.prepare(`
+      SELECT 1 FROM memory_batch_checkpoints WHERE run_id = ? AND batch_id = ? AND stage = 'episodes'
+    `);
     for (const row of runningBatches) {
       const batchId = String(row.batch_id);
-      this.clearBatchArtifactsInTx(runId, batchId);
+      if (hasEpisodesCheckpointStmt.get(runId, batchId)) {
+        // Preserve already-completed stage checkpoints and committed episodes for fast resume.
+        this.db.prepare('DELETE FROM memory_profile_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+        this.db.prepare('DELETE FROM memory_slang_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+      } else {
+        this.clearBatchArtifactsInTx(runId, batchId);
+      }
       resetStmt.run(runId, batchId);
     }
 
@@ -2139,5 +2170,148 @@ export class MemoryConsolidationStore {
       errorMessage: r.error_message === null ? null : String(r.error_message),
       createdAt: String(r.created_at),
     };
+  }
+
+  getCachedEmbeddings(keys: readonly string[]): Map<string, Float32Array> {
+    const out = new Map<string, Float32Array>();
+    if (keys.length === 0) return out;
+    const unique = [...new Set(keys)];
+    const hitKeys: string[] = [];
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(`
+        SELECT cache_key, dims, vector
+        FROM memory_embedding_cache
+        WHERE cache_key IN (${placeholders})
+      `).all(...chunk) as Array<{ cache_key: string; dims: number; vector: Uint8Array }>;
+
+      for (const row of rows) {
+        const bytes = row.vector;
+        if (!bytes || bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) continue;
+        const vec = new Float32Array(bytes.byteLength / 4);
+        new Uint8Array(vec.buffer).set(bytes);
+        if (vec.length === Number(row.dims)) {
+          const key = String(row.cache_key);
+          out.set(key, vec);
+          hitKeys.push(key);
+        }
+      }
+    }
+
+    if (hitKeys.length > 0) {
+      const now = Date.now();
+      for (let offset = 0; offset < hitKeys.length; offset += 400) {
+        const chunk = hitKeys.slice(offset, offset + 400);
+        const placeholders = chunk.map(() => '?').join(',');
+        this.db.prepare(
+          `UPDATE memory_embedding_cache SET last_used_at = ? WHERE cache_key IN (${placeholders})`,
+        ).run(now, ...chunk);
+      }
+    }
+
+    return out;
+  }
+
+  putCachedEmbeddings(
+    entries: readonly { readonly key: string; readonly model: string; readonly vector: Float32Array }[],
+  ): void {
+    if (entries.length === 0) return;
+    const now = Date.now();
+    this.runInTransaction(() => {
+      const upsert = this.db.prepare(`
+        INSERT INTO memory_embedding_cache (cache_key, model, dims, vector, last_used_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET
+          model = excluded.model,
+          dims = excluded.dims,
+          vector = excluded.vector,
+          last_used_at = excluded.last_used_at
+      `);
+      for (const entry of entries) {
+        const bytes = new Uint8Array(
+          entry.vector.buffer,
+          entry.vector.byteOffset,
+          entry.vector.byteLength,
+        );
+        upsert.run(entry.key, entry.model, entry.vector.length, bytes, now);
+      }
+
+      const countRow = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_embedding_cache').get() as { cnt: number };
+      const total = Number(countRow.cnt);
+      if (total > 20_000) {
+        const toDelete = total - 16_000;
+        this.db.prepare(`
+          DELETE FROM memory_embedding_cache
+          WHERE cache_key IN (
+            SELECT cache_key FROM memory_embedding_cache
+            ORDER BY last_used_at ASC
+            LIMIT ?
+          )
+        `).run(toDelete);
+      }
+    });
+  }
+
+  getEmbeddingCacheStats(): { readonly entries: number } {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_embedding_cache').get() as { cnt: number };
+    return { entries: Number(row.cnt) };
+  }
+
+  saveBatchCheckpoint(input: {
+    readonly runId: string;
+    readonly batchId: string;
+    readonly stage: MemoryStageName;
+    readonly promptVersion: string;
+    readonly inputHash: string;
+    readonly outputJson: string;
+  }): void {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      INSERT INTO memory_batch_checkpoints (
+        run_id, batch_id, stage, prompt_version, input_hash, output_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id, batch_id, stage) DO UPDATE SET
+        prompt_version = excluded.prompt_version,
+        input_hash = excluded.input_hash,
+        output_json = excluded.output_json,
+        updated_at = excluded.updated_at
+    `).run(
+      input.runId,
+      input.batchId,
+      input.stage,
+      input.promptVersion,
+      input.inputHash,
+      input.outputJson,
+      now,
+    );
+  }
+
+  getBatchCheckpoint(
+    runId: string,
+    batchId: string,
+    stage: MemoryStageName,
+  ): { readonly promptVersion: string; readonly inputHash: string; readonly outputJson: string } | undefined {
+    const row = this.db.prepare(`
+      SELECT prompt_version, input_hash, output_json
+      FROM memory_batch_checkpoints
+      WHERE run_id = ? AND batch_id = ? AND stage = ?
+    `).get(runId, batchId, stage) as
+      | { prompt_version: string; input_hash: string; output_json: string }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      promptVersion: String(row.prompt_version),
+      inputHash: String(row.input_hash),
+      outputJson: String(row.output_json),
+    };
+  }
+
+  clearBatchCheckpoints(runId: string, batchId?: string): void {
+    if (batchId) {
+      this.db.prepare('DELETE FROM memory_batch_checkpoints WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
+    } else {
+      this.db.prepare('DELETE FROM memory_batch_checkpoints WHERE run_id = ?').run(runId);
+    }
   }
 }

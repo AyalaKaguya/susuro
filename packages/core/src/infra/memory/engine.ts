@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { gatewayChatCompletion, gatewayCreateEmbeddings, type GatewayChatMessage } from '../gateway/client.js';
+import { wrapEmbeddingAdapterWithCache } from './embedding-cache.js';
 import { mergeGraphExtraction, type VectorEntityCandidate } from './graph-merger.js';
 import {
   runMockEpisodesStage,
@@ -9,6 +10,7 @@ import {
 } from './mock-provider.js';
 import {
   MEMORY_PROMPT_VERSION,
+  buildCombinedPrompt,
   buildEpisodesPrompt,
   buildGraphPrompt,
   buildSocialPrompt,
@@ -17,11 +19,13 @@ import { sliceMessagesIntoBatches } from './slicer.js';
 import { applySocialDiffs } from './social-reducer.js';
 import type { MemoryConsolidationStore } from './store.js';
 import {
+  CombinedStageOutputSchema,
   EpisodesStageOutputSchema,
   GraphStageOutputSchema,
   SocialStageOutputSchema,
   extractJsonText,
   validateEvidenceIds,
+  type CombinedStageOutput,
   type EpisodesStageOutput,
   type GraphStageOutput,
   type MemoryBatchSummary,
@@ -88,6 +92,14 @@ export interface MemoryBatchExecutionResult {
   readonly batch: MemoryBatchSummary;
 }
 
+export interface MemoryConsolidationWorkingSet {
+  readonly runId: string;
+  entities: MemoryEntityRecord[];
+  relations: MemoryRelationRecord[];
+  profileSnapshots: MemoryProfileSnapshotRecord[];
+  slangEntries: MemorySlangEntryRecord[];
+}
+
 export interface RunBatchExecutionOptions {
   readonly llmEndpoint?: MemoryLlmEndpointConfig;
   readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
@@ -95,6 +107,9 @@ export interface RunBatchExecutionOptions {
   readonly embeddingAdapter?: MemoryEmbeddingAdapter;
   readonly keepRunStatusRunning?: boolean;
   readonly replyContextById?: Readonly<Record<string, MemoryRawMessage>>;
+  readonly forceRecompute?: boolean;
+  readonly workingSet?: MemoryConsolidationWorkingSet;
+  readonly allowCombinedPass?: boolean;
 }
 
 export interface MemoryPromptRecallInput {
@@ -296,8 +311,62 @@ function normalizeAndVerifySocial(raw: SocialStageOutput, validIds: ReadonlySet<
   return { profile_diffs, slang_diffs };
 }
 
+function hashStageInput(parts: readonly unknown[]): string {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+function normalizeAndVerifyCombined(raw: CombinedStageOutput, validIds: ReadonlySet<string>): {
+  readonly episodesStage: EpisodesStageOutput;
+  readonly graphStage: GraphStageOutput;
+  readonly socialStage: SocialStageOutput;
+} {
+  return {
+    episodesStage: normalizeAndVerifyEpisodes({ episodes: raw.episodes, discarded: raw.discarded }, validIds),
+    graphStage: normalizeAndVerifyGraph({ entities: raw.entities, relations: raw.relations }, validIds),
+    socialStage: normalizeAndVerifySocial({ profile_diffs: raw.profile_diffs, slang_diffs: raw.slang_diffs }, validIds),
+  };
+}
+
 export class MemoryConsolidationEngine {
+  private readonly l1EmbeddingCache = new Map<string, Float32Array>();
+
   constructor(readonly store: MemoryConsolidationStore) {}
+
+  createWorkingSet(runId: string): MemoryConsolidationWorkingSet {
+    const graph = this.store.queryGraph(runId);
+    const social = this.store.querySocial(runId);
+    return {
+      runId,
+      entities: [...graph.entities],
+      relations: [...graph.relations],
+      profileSnapshots: [...social.profileSnapshots],
+      slangEntries: [...social.slangEntries],
+    };
+  }
+
+  private getCachedEmbeddingAdapter(
+    mode: MemoryRunMode,
+    runEmbeddingModel: string | null | undefined,
+    options?: {
+      readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
+      readonly embeddingAdapter?: MemoryEmbeddingAdapter;
+      readonly embeddingTimeoutMs?: number;
+    },
+  ): MemoryEmbeddingAdapter {
+    const rawAdapter = options?.embeddingAdapter
+      ?? createGatewayEmbeddingAdapter(
+        mode === 'mock' ? undefined : options?.embeddingEndpoint,
+        options?.embeddingTimeoutMs,
+      );
+    const cacheModel = mode === 'mock' && !options?.embeddingAdapter
+      ? 'local-bigram-128d'
+      : (options?.embeddingEndpoint?.model ?? runEmbeddingModel ?? 'default');
+    return wrapEmbeddingAdapterWithCache(rawAdapter, {
+      model: cacheModel,
+      store: this.store,
+      l1Cache: this.l1EmbeddingCache,
+    });
+  }
 
   createRun(input: {
     readonly datasetId: string;
@@ -505,8 +574,10 @@ export class MemoryConsolidationEngine {
 
     const mode = detail.run.mode;
     const validMsgIds = new Set(batchMessages.map(m => m.msg_id));
-    const embeddingAdapter = options.embeddingAdapter
-      ?? createGatewayEmbeddingAdapter(mode === 'mock' ? undefined : options.embeddingEndpoint);
+    const embeddingAdapter = this.getCachedEmbeddingAdapter(mode, detail.run.embeddingModel, {
+      embeddingEndpoint: options.embeddingEndpoint,
+      embeddingAdapter: options.embeddingAdapter,
+    });
 
     let chatAdapter = options.chatAdapter;
     if (!chatAdapter && mode !== 'mock') {
@@ -517,104 +588,318 @@ export class MemoryConsolidationEngine {
     }
 
     const promptCacheKey = `susuro:memory:${runId}:${batch.batchId}:${MEMORY_PROMPT_VERSION}`;
+    const forceRecompute = Boolean(options.forceRecompute);
+    const useWorkingSet = Boolean(options.workingSet && options.workingSet.runId === runId);
 
     this.store.updateRunStatus(runId, 'running', null);
     this.store.updateBatchStatus(runId, batch.batchId, 'running', null);
-    this.store.clearBatchArtifacts(runId, batch.batchId);
 
     try {
-      // Stage 1: Episodes & Discarded
+      const entityEmbeddingText = (name: string, aliases: readonly string[], description: string) =>
+        `${name} ${aliases.join(' ')} ${description}`.trim().replace(/\s+/gu, ' ');
+
+      const getGraphState = () => (
+        useWorkingSet
+          ? { entities: options.workingSet!.entities, relations: options.workingSet!.relations }
+          : this.store.queryGraph(runId)
+      );
+      const getSocialState = () => (
+        useWorkingSet
+          ? { profileSnapshots: options.workingSet!.profileSnapshots, slangEntries: options.workingSet!.slangEntries }
+          : this.store.querySocial(runId)
+      );
+
+      // Helper: persist Episode Stage + vectors + checkpoint
+      const persistEpisodesStage = async (episodesStage: EpisodesStageOutput) => {
+        const episodeInputs: Array<Omit<MemoryEpisodeRecord, 'createdAt'>> = episodesStage.episodes.map(ep => {
+          const evMsgs = batchMessages.filter(m => ep.evidence_ids.includes(m.msg_id));
+          const fallbackStart = evMsgs[0]?.timestamp ?? batch.startTs;
+          const fallbackEnd = evMsgs[evMsgs.length - 1]?.timestamp ?? batch.endTs;
+          return {
+            id: `ep-${randomUUID().slice(0, 8)}`,
+            runId,
+            batchId: batch.batchId,
+            title: ep.title,
+            summary: ep.summary,
+            participants: ep.participants.length > 0
+              ? ep.participants
+              : [...new Set(evMsgs.map(m => m.sender_name))],
+            startTs: ep.start_ts ?? fallbackStart,
+            endTs: ep.end_ts ?? fallbackEnd,
+            importance: ep.importance,
+            evidenceIds: ep.evidence_ids,
+            reason: ep.reason,
+          };
+        });
+
+        const discardedInputs: Array<Omit<MemoryDiscardedRecord, 'createdAt'>> = episodesStage.discarded.map(d => ({
+          id: `dis-${randomUUID().slice(0, 8)}`,
+          runId,
+          batchId: batch.batchId,
+          msgId: d.msg_id,
+          category: d.category,
+          evidenceIds: d.evidence_ids && d.evidence_ids.length > 0 ? d.evidence_ids : [d.msg_id],
+          reason: d.reason,
+        }));
+
+        const savedEpStage = this.store.saveEpisodesStage(runId, batch.batchId, episodeInputs, discardedInputs);
+        if (savedEpStage.episodes.length > 0) {
+          const texts = savedEpStage.episodes.map(e => `${e.title}\n${e.summary}`);
+          const epVecs = await embeddingAdapter.embed(texts);
+          savedEpStage.episodes.forEach((ep, idx) => {
+            const vec = epVecs[idx];
+            if (vec) {
+              this.store.vectorIndex.upsert(runId, 'episode', ep.id, vec, `${ep.title}: ${ep.summary}`);
+            }
+          });
+        }
+        return savedEpStage;
+      };
+
+      const commitGraphAndSocial = async (params: {
+        readonly existingGraph: { readonly entities: readonly MemoryEntityRecord[]; readonly relations: readonly MemoryRelationRecord[] };
+        readonly socialSnapshot: { readonly profileSnapshots: readonly MemoryProfileSnapshotRecord[]; readonly slangEntries: readonly MemorySlangEntryRecord[] };
+        readonly graphStage: GraphStageOutput;
+        readonly socialStage: SocialStageOutput;
+      }) => {
+        const vectorCandidatesByName = new Map<string, VectorEntityCandidate[]>();
+        const entityTextVectorMemo = new Map<string, Float32Array>();
+
+        if (params.graphStage.entities.length > 0 && params.existingGraph.entities.length > 0) {
+          const queryTexts = params.graphStage.entities.map(e => entityEmbeddingText(e.canonical_name, e.aliases, e.description));
+          const vecs = await embeddingAdapter.embed(queryTexts);
+          params.graphStage.entities.forEach((ent, idx) => {
+            const qv = vecs[idx];
+            if (!qv) return;
+            entityTextVectorMemo.set(queryTexts[idx]!, qv);
+            const hits = this.store.vectorIndex.searchTopK(runId, 'entity', qv, 3, 0.72);
+            if (hits.length > 0) {
+              vectorCandidatesByName.set(
+                ent.canonical_name,
+                hits.map(h => ({ entityId: h.itemId, score: h.score })),
+              );
+            }
+          });
+        }
+
+        const mergedGraph = mergeGraphExtraction({
+          runId,
+          batchId: batch.batchId,
+          existingEntities: params.existingGraph.entities,
+          existingRelations: params.existingGraph.relations,
+          extracted: params.graphStage,
+          vectorCandidatesByName,
+        });
+        this.store.saveGraphStage(runId, mergedGraph.entities, mergedGraph.relations);
+
+        const touchedEntities = mergedGraph.entities.filter(e => mergedGraph.touchedEntityIds.includes(e.entityId));
+        if (touchedEntities.length > 0) {
+          const entTexts = touchedEntities.map(e => entityEmbeddingText(e.canonicalName, e.aliases, e.description));
+          const missingIdx: number[] = [];
+          const missingTexts: string[] = [];
+          const resolvedVecs: Array<Float32Array | undefined> = entTexts.map((text, idx) => {
+            const memo = entityTextVectorMemo.get(text);
+            if (memo) return memo;
+            missingIdx.push(idx);
+            missingTexts.push(text);
+            return undefined;
+          });
+          if (missingTexts.length > 0) {
+            const computed = await embeddingAdapter.embed(missingTexts);
+            missingIdx.forEach((targetIdx, j) => {
+              resolvedVecs[targetIdx] = computed[j];
+            });
+          }
+          touchedEntities.forEach((ent, idx) => {
+            const vec = resolvedVecs[idx];
+            if (vec) {
+              this.store.vectorIndex.upsert(
+                runId,
+                'entity',
+                ent.entityId,
+                vec,
+                `${ent.canonicalName} [${ent.entityType}] ${ent.aliases.join('/')}`,
+              );
+            }
+          });
+        }
+
+        const mergedSocial = applySocialDiffs({
+          runId,
+          batchId: batch.batchId,
+          currentProfiles: params.socialSnapshot.profileSnapshots,
+          currentSlang: params.socialSnapshot.slangEntries,
+          extracted: params.socialStage,
+        });
+        this.store.saveSocialStage(
+          runId,
+          batch.batchId,
+          mergedSocial.profileDiffs,
+          mergedSocial.profileSnapshots,
+          mergedSocial.slangDiffs,
+          mergedSocial.slangEntries,
+        );
+
+        if (useWorkingSet && options.workingSet) {
+          options.workingSet.entities = [...mergedGraph.entities];
+          options.workingSet.relations = [...mergedGraph.relations];
+          options.workingSet.profileSnapshots = [...mergedSocial.profileSnapshots];
+          options.workingSet.slangEntries = [...mergedSocial.slangEntries];
+        }
+      };
+
       const epPrompt = buildEpisodesPrompt(batch.batchId, batchMessages, replyContextById);
-      let episodesStage: EpisodesStageOutput;
-      if (chatAdapter) {
-        episodesStage = await this.runJsonStageWithRetries({
+      const episodesInputHash = hashStageInput([batch.batchId, detail.run.model, MEMORY_PROMPT_VERSION, epPrompt.userPrompt]);
+      const epCheckpoint = !forceRecompute ? this.store.getBatchCheckpoint(runId, batch.batchId, 'episodes') : undefined;
+      const hasAnyCheckpoint = Boolean(
+        epCheckpoint
+        || (!forceRecompute && this.store.getBatchCheckpoint(runId, batch.batchId, 'graph'))
+        || (!forceRecompute && this.store.getBatchCheckpoint(runId, batch.batchId, 'social')),
+      );
+
+      // Iter 3: Low-density single-pass combined consolidation (<= 8 messages, gateway mode, no prior partial checkpoint)
+      if (
+        options.allowCombinedPass
+        && mode !== 'mock'
+        && chatAdapter
+        && batchMessages.length <= 8
+        && !hasAnyCheckpoint
+      ) {
+        this.store.clearBatchArtifacts(runId, batch.batchId);
+        const existingGraph = getGraphState();
+        const socialSnapshot = getSocialState();
+        const recallQuery = batchMessages.map(m => `${m.sender_name}: ${m.content}`).join(' ').slice(0, 800);
+        const [recallVec] = recallQuery ? await embeddingAdapter.embed([recallQuery]) : [];
+        const recalledHits = recallVec
+          ? this.store.vectorIndex.searchTopK(runId, 'entity', recallVec, 12, 0.25)
+          : [];
+        const candidateEntityIds = [...new Set([
+          ...recalledHits.map(h => h.itemId),
+          ...existingGraph.entities.slice(0, 12).map(e => e.entityId),
+        ])];
+        const candidateEntities = this.store.getEntitiesByIds(runId, candidateEntityIds);
+
+        const combinedPrompt = buildCombinedPrompt({
+          batchId: batch.batchId,
+          messages: batchMessages,
+          candidateEntities,
+          currentProfiles: socialSnapshot.profileSnapshots,
+          currentSlang: socialSnapshot.slangEntries,
+          replyContextById,
+        });
+
+        const combinedResult = await this.runJsonStageWithRetries({
           runId,
           batchId: batch.batchId,
           stage: 'episodes',
           mode,
           model: detail.run.model,
-          systemPrompt: epPrompt.systemPrompt,
-          userPrompt: epPrompt.userPrompt,
-          messages: epPrompt.messages,
+          promptVersion: `${MEMORY_PROMPT_VERSION}:combined`,
+          systemPrompt: combinedPrompt.systemPrompt,
+          userPrompt: combinedPrompt.userPrompt,
+          messages: combinedPrompt.messages,
           promptCacheKey,
-          schema: EpisodesStageOutputSchema,
-          verify: parsed => normalizeAndVerifyEpisodes(parsed, validMsgIds),
+          schema: CombinedStageOutputSchema,
+          verify: parsed => parsed,
           chatAdapter,
         });
-      } else {
-        const mockEp = runMockEpisodesStage(batch.batchId, batchMessages);
-        episodesStage = normalizeAndVerifyEpisodes(mockEp.output, validMsgIds);
-        this.store.saveTrace({
+        const verified = normalizeAndVerifyCombined(combinedResult, validMsgIds);
+        await persistEpisodesStage(verified.episodesStage);
+        await commitGraphAndSocial({
+          existingGraph,
+          socialSnapshot,
+          graphStage: verified.graphStage,
+          socialStage: verified.socialStage,
+        });
+
+        this.store.clearBatchCheckpoints(runId, batch.batchId);
+        this.store.updateBatchStatus(runId, batch.batchId, 'completed', null);
+        const nextPending = this.store.getNextPendingBatch(runId);
+        const nextRunStatus = nextPending
+          ? (options.keepRunStatusRunning ? 'running' : 'created')
+          : 'completed';
+        this.store.updateRunStatus(runId, nextRunStatus, null);
+
+        const updatedDetail = this.store.getRunDetail(runId)!;
+        const updatedBatch = updatedDetail.batches.find(b => b.batchId === batch.batchId)!;
+        return { run: updatedDetail, batch: updatedBatch };
+      }
+
+      // Stage 1: Episodes & Discarded (resume from checkpoint if valid)
+      let episodesStage: EpisodesStageOutput | undefined;
+      let savedEpStage: { readonly episodes: MemoryEpisodeRecord[]; readonly discarded: MemoryDiscardedRecord[] } | undefined;
+
+      if (epCheckpoint && epCheckpoint.promptVersion === MEMORY_PROMPT_VERSION && epCheckpoint.inputHash === episodesInputHash) {
+        try {
+          const existingSaved = this.store.queryEpisodesAndDiscarded(runId, batch.batchId);
+          if (existingSaved.totalEpisodes > 0 || existingSaved.totalDiscarded > 0) {
+            episodesStage = normalizeAndVerifyEpisodes(
+              EpisodesStageOutputSchema.parse(JSON.parse(epCheckpoint.outputJson)),
+              validMsgIds,
+            );
+            savedEpStage = { episodes: existingSaved.episodes, discarded: existingSaved.discarded };
+          }
+        } catch {
+          episodesStage = undefined;
+          savedEpStage = undefined;
+        }
+      }
+
+      if (!episodesStage || !savedEpStage) {
+        this.store.clearBatchArtifacts(runId, batch.batchId);
+        if (chatAdapter) {
+          episodesStage = await this.runJsonStageWithRetries({
+            runId,
+            batchId: batch.batchId,
+            stage: 'episodes',
+            mode,
+            model: detail.run.model,
+            systemPrompt: epPrompt.systemPrompt,
+            userPrompt: epPrompt.userPrompt,
+            messages: epPrompt.messages,
+            promptCacheKey,
+            schema: EpisodesStageOutputSchema,
+            verify: parsed => normalizeAndVerifyEpisodes(parsed, validMsgIds),
+            chatAdapter,
+          });
+        } else {
+          const mockEp = runMockEpisodesStage(batch.batchId, batchMessages);
+          episodesStage = normalizeAndVerifyEpisodes(mockEp.output, validMsgIds);
+          this.store.saveTrace({
+            runId,
+            batchId: batch.batchId,
+            stage: 'episodes',
+            providerMode: 'mock',
+            model: detail.run.model,
+            promptVersion: MEMORY_PROMPT_VERSION,
+            systemPrompt: epPrompt.systemPrompt,
+            userPrompt: epPrompt.userPrompt,
+            rawResponse: mockEp.rawResponse,
+            parseStatus: 'ok',
+            retryCount: 0,
+            retries: [],
+            durationMs: mockEp.durationMs,
+            promptTokens: mockEp.promptTokens,
+            completionTokens: mockEp.completionTokens,
+            totalTokens: mockEp.totalTokens,
+            errorMessage: null,
+          });
+        }
+        savedEpStage = await persistEpisodesStage(episodesStage);
+        this.store.saveBatchCheckpoint({
           runId,
           batchId: batch.batchId,
           stage: 'episodes',
-          providerMode: 'mock',
-          model: detail.run.model,
           promptVersion: MEMORY_PROMPT_VERSION,
-          systemPrompt: epPrompt.systemPrompt,
-          userPrompt: epPrompt.userPrompt,
-          rawResponse: mockEp.rawResponse,
-          parseStatus: 'ok',
-          retryCount: 0,
-          retries: [],
-          durationMs: mockEp.durationMs,
-          promptTokens: mockEp.promptTokens,
-          completionTokens: mockEp.completionTokens,
-          totalTokens: mockEp.totalTokens,
-          errorMessage: null,
+          inputHash: episodesInputHash,
+          outputJson: JSON.stringify(episodesStage),
         });
       }
 
-      const episodeInputs: Array<Omit<MemoryEpisodeRecord, 'createdAt'>> = episodesStage.episodes.map(ep => {
-        const evMsgs = batchMessages.filter(m => ep.evidence_ids.includes(m.msg_id));
-        const fallbackStart = evMsgs[0]?.timestamp ?? batch.startTs;
-        const fallbackEnd = evMsgs[evMsgs.length - 1]?.timestamp ?? batch.endTs;
-        return {
-          id: `ep-${randomUUID().slice(0, 8)}`,
-          runId,
-          batchId: batch.batchId,
-          title: ep.title,
-          summary: ep.summary,
-          participants: ep.participants.length > 0
-            ? ep.participants
-            : [...new Set(evMsgs.map(m => m.sender_name))],
-          startTs: ep.start_ts ?? fallbackStart,
-          endTs: ep.end_ts ?? fallbackEnd,
-          importance: ep.importance,
-          evidenceIds: ep.evidence_ids,
-          reason: ep.reason,
-        };
-      });
+      // Prepare Stage 2 (Graph) and Stage 3 (Social) inputs from working set or snapshots
+      const existingGraph = getGraphState();
+      const socialSnapshot = getSocialState();
 
-      const discardedInputs: Array<Omit<MemoryDiscardedRecord, 'createdAt'>> = episodesStage.discarded.map(d => ({
-        id: `dis-${randomUUID().slice(0, 8)}`,
-        runId,
-        batchId: batch.batchId,
-        msgId: d.msg_id,
-        category: d.category,
-        evidenceIds: d.evidence_ids && d.evidence_ids.length > 0 ? d.evidence_ids : [d.msg_id],
-        reason: d.reason,
-      }));
-
-      const savedEpStage = this.store.saveEpisodesStage(runId, batch.batchId, episodeInputs, discardedInputs);
-
-      // Upsert episode vectors into embedded sqlite-vec store
-      if (savedEpStage.episodes.length > 0) {
-        const texts = savedEpStage.episodes.map(e => `${e.title}\n${e.summary}`);
-        const epVecs = await embeddingAdapter.embed(texts);
-        savedEpStage.episodes.forEach((ep, idx) => {
-          const vec = epVecs[idx];
-          if (vec) {
-            this.store.vectorIndex.upsert(runId, 'episode', ep.id, vec, `${ep.title}: ${ep.summary}`);
-          }
-        });
-      }
-
-      // Prepare Stage 2 (Graph) and Stage 3 (Social) inputs from current snapshots & vector recall
-      const existingGraph = this.store.queryGraph(runId);
-      const socialSnapshot = this.store.querySocial(runId);
-
-      // Vector recall for candidate existing entities based on current batch summary + participants
       const recallQuery = [
         ...savedEpStage.episodes.map(e => e.title),
         ...[...new Set(batchMessages.map(m => m.sender_name))],
@@ -645,10 +930,26 @@ export class MemoryConsolidationEngine {
         replyContextById,
       });
 
+      const graphInputHash = hashStageInput([batch.batchId, detail.run.model, MEMORY_PROMPT_VERSION, graphPrompt.userPrompt]);
+      const socialInputHash = hashStageInput([batch.batchId, detail.run.model, MEMORY_PROMPT_VERSION, socialPrompt.userPrompt]);
+      const graphCheckpoint = !forceRecompute ? this.store.getBatchCheckpoint(runId, batch.batchId, 'graph') : undefined;
+      const socialCheckpoint = !forceRecompute ? this.store.getBatchCheckpoint(runId, batch.batchId, 'social') : undefined;
+
       const [graphStage, socialStage] = await Promise.all([
         (async (): Promise<GraphStageOutput> => {
+          if (graphCheckpoint && graphCheckpoint.promptVersion === MEMORY_PROMPT_VERSION && graphCheckpoint.inputHash === graphInputHash) {
+            try {
+              return normalizeAndVerifyGraph(
+                GraphStageOutputSchema.parse(JSON.parse(graphCheckpoint.outputJson)),
+                validMsgIds,
+              );
+            } catch {
+              // Fall through to recompute
+            }
+          }
+          let out: GraphStageOutput;
           if (chatAdapter) {
-            return this.runJsonStageWithRetries({
+            out = await this.runJsonStageWithRetries({
               runId,
               batchId: batch.batchId,
               stage: 'graph',
@@ -662,33 +963,53 @@ export class MemoryConsolidationEngine {
               verify: parsed => normalizeAndVerifyGraph(parsed, validMsgIds),
               chatAdapter,
             });
+          } else {
+            const mockGraph = runMockGraphStage(batch.batchId, batchMessages, episodesStage);
+            out = normalizeAndVerifyGraph(mockGraph.output, validMsgIds);
+            this.store.saveTrace({
+              runId,
+              batchId: batch.batchId,
+              stage: 'graph',
+              providerMode: 'mock',
+              model: detail.run.model,
+              promptVersion: MEMORY_PROMPT_VERSION,
+              systemPrompt: graphPrompt.systemPrompt,
+              userPrompt: graphPrompt.userPrompt,
+              rawResponse: mockGraph.rawResponse,
+              parseStatus: 'ok',
+              retryCount: 0,
+              retries: [],
+              durationMs: mockGraph.durationMs,
+              promptTokens: mockGraph.promptTokens,
+              completionTokens: mockGraph.completionTokens,
+              totalTokens: mockGraph.totalTokens,
+              errorMessage: null,
+            });
           }
-          const mockGraph = runMockGraphStage(batch.batchId, batchMessages, episodesStage);
-          const verified = normalizeAndVerifyGraph(mockGraph.output, validMsgIds);
-          this.store.saveTrace({
+          this.store.saveBatchCheckpoint({
             runId,
             batchId: batch.batchId,
             stage: 'graph',
-            providerMode: 'mock',
-            model: detail.run.model,
             promptVersion: MEMORY_PROMPT_VERSION,
-            systemPrompt: graphPrompt.systemPrompt,
-            userPrompt: graphPrompt.userPrompt,
-            rawResponse: mockGraph.rawResponse,
-            parseStatus: 'ok',
-            retryCount: 0,
-            retries: [],
-            durationMs: mockGraph.durationMs,
-            promptTokens: mockGraph.promptTokens,
-            completionTokens: mockGraph.completionTokens,
-            totalTokens: mockGraph.totalTokens,
-            errorMessage: null,
+            inputHash: graphInputHash,
+            outputJson: JSON.stringify(out),
           });
-          return verified;
+          return out;
         })(),
         (async (): Promise<SocialStageOutput> => {
+          if (socialCheckpoint && socialCheckpoint.promptVersion === MEMORY_PROMPT_VERSION && socialCheckpoint.inputHash === socialInputHash) {
+            try {
+              return normalizeAndVerifySocial(
+                SocialStageOutputSchema.parse(JSON.parse(socialCheckpoint.outputJson)),
+                validMsgIds,
+              );
+            } catch {
+              // Fall through to recompute
+            }
+          }
+          let out: SocialStageOutput;
           if (chatAdapter) {
-            return this.runJsonStageWithRetries({
+            out = await this.runJsonStageWithRetries({
               runId,
               batchId: batch.batchId,
               stage: 'social',
@@ -702,119 +1023,54 @@ export class MemoryConsolidationEngine {
               verify: parsed => normalizeAndVerifySocial(parsed, validMsgIds),
               chatAdapter,
             });
+          } else {
+            const mockSocial = runMockSocialStage(
+              batch.batchId,
+              batchMessages,
+              socialSnapshot.profileSnapshots,
+              socialSnapshot.slangEntries,
+            );
+            out = normalizeAndVerifySocial(mockSocial.output, validMsgIds);
+            this.store.saveTrace({
+              runId,
+              batchId: batch.batchId,
+              stage: 'social',
+              providerMode: 'mock',
+              model: detail.run.model,
+              promptVersion: MEMORY_PROMPT_VERSION,
+              systemPrompt: socialPrompt.systemPrompt,
+              userPrompt: socialPrompt.userPrompt,
+              rawResponse: mockSocial.rawResponse,
+              parseStatus: 'ok',
+              retryCount: 0,
+              retries: [],
+              durationMs: mockSocial.durationMs,
+              promptTokens: mockSocial.promptTokens,
+              completionTokens: mockSocial.completionTokens,
+              totalTokens: mockSocial.totalTokens,
+              errorMessage: null,
+            });
           }
-          const mockSocial = runMockSocialStage(
-            batch.batchId,
-            batchMessages,
-            socialSnapshot.profileSnapshots,
-            socialSnapshot.slangEntries,
-          );
-          const verified = normalizeAndVerifySocial(mockSocial.output, validMsgIds);
-          this.store.saveTrace({
+          this.store.saveBatchCheckpoint({
             runId,
             batchId: batch.batchId,
             stage: 'social',
-            providerMode: 'mock',
-            model: detail.run.model,
             promptVersion: MEMORY_PROMPT_VERSION,
-            systemPrompt: socialPrompt.systemPrompt,
-            userPrompt: socialPrompt.userPrompt,
-            rawResponse: mockSocial.rawResponse,
-            parseStatus: 'ok',
-            retryCount: 0,
-            retries: [],
-            durationMs: mockSocial.durationMs,
-            promptTokens: mockSocial.promptTokens,
-            completionTokens: mockSocial.completionTokens,
-            totalTokens: mockSocial.totalTokens,
-            errorMessage: null,
+            inputHash: socialInputHash,
+            outputJson: JSON.stringify(out),
           });
-          return verified;
+          return out;
         })(),
       ]);
 
-      // Vector similarity lookup per newly extracted entity name for cross-batch dedup
-      const vectorCandidatesByName = new Map<string, VectorEntityCandidate[]>();
-      const entityTextVectorMemo = new Map<string, Float32Array>();
-      const entityEmbeddingText = (name: string, aliases: readonly string[], description: string) =>
-        `${name} ${aliases.join(' ')} ${description}`.trim().replace(/\s+/gu, ' ');
-
-      if (graphStage.entities.length > 0 && existingGraph.entities.length > 0) {
-        const queryTexts = graphStage.entities.map(e => entityEmbeddingText(e.canonical_name, e.aliases, e.description));
-        const vecs = await embeddingAdapter.embed(queryTexts);
-        graphStage.entities.forEach((ent, idx) => {
-          const qv = vecs[idx];
-          if (!qv) return;
-          entityTextVectorMemo.set(queryTexts[idx]!, qv);
-          const hits = this.store.vectorIndex.searchTopK(runId, 'entity', qv, 3, 0.72);
-          if (hits.length > 0) {
-            vectorCandidatesByName.set(
-              ent.canonical_name,
-              hits.map(h => ({ entityId: h.itemId, score: h.score })),
-            );
-          }
-        });
-      }
-
-      const mergedGraph = mergeGraphExtraction({
-        runId,
-        batchId: batch.batchId,
-        existingEntities: existingGraph.entities,
-        existingRelations: existingGraph.relations,
-        extracted: graphStage,
-        vectorCandidatesByName,
+      await commitGraphAndSocial({
+        existingGraph,
+        socialSnapshot,
+        graphStage,
+        socialStage,
       });
-      this.store.saveGraphStage(runId, mergedGraph.entities, mergedGraph.relations);
 
-      // Update entity vectors for touched entities, reusing Stage 2 dedup vectors whenever text matches.
-      const touchedEntities = mergedGraph.entities.filter(e => mergedGraph.touchedEntityIds.includes(e.entityId));
-      if (touchedEntities.length > 0) {
-        const entTexts = touchedEntities.map(e => entityEmbeddingText(e.canonicalName, e.aliases, e.description));
-        const missingIdx: number[] = [];
-        const missingTexts: string[] = [];
-        const resolvedVecs: Array<Float32Array | undefined> = entTexts.map((text, idx) => {
-          const memo = entityTextVectorMemo.get(text);
-          if (memo) return memo;
-          missingIdx.push(idx);
-          missingTexts.push(text);
-          return undefined;
-        });
-        if (missingTexts.length > 0) {
-          const computed = await embeddingAdapter.embed(missingTexts);
-          missingIdx.forEach((targetIdx, j) => {
-            resolvedVecs[targetIdx] = computed[j];
-          });
-        }
-        touchedEntities.forEach((ent, idx) => {
-          const vec = resolvedVecs[idx];
-          if (vec) {
-            this.store.vectorIndex.upsert(
-              runId,
-              'entity',
-              ent.entityId,
-              vec,
-              `${ent.canonicalName} [${ent.entityType}] ${ent.aliases.join('/')}`,
-            );
-          }
-        });
-      }
-
-      const mergedSocial = applySocialDiffs({
-        runId,
-        batchId: batch.batchId,
-        currentProfiles: socialSnapshot.profileSnapshots,
-        currentSlang: socialSnapshot.slangEntries,
-        extracted: socialStage,
-      });
-      this.store.saveSocialStage(
-        runId,
-        batch.batchId,
-        mergedSocial.profileDiffs,
-        mergedSocial.profileSnapshots,
-        mergedSocial.slangDiffs,
-        mergedSocial.slangEntries,
-      );
-
+      this.store.clearBatchCheckpoints(runId, batch.batchId);
       this.store.updateBatchStatus(runId, batch.batchId, 'completed', null);
       const nextPending = this.store.getNextPendingBatch(runId);
       const nextRunStatus = nextPending
@@ -858,8 +1114,10 @@ export class MemoryConsolidationEngine {
       };
     }
 
-    const adapter = options?.embeddingAdapter
-      ?? createGatewayEmbeddingAdapter(detail.run.mode === 'mock' ? undefined : options?.embeddingEndpoint);
+    const adapter = this.getCachedEmbeddingAdapter(detail.run.mode, detail.run.embeddingModel, {
+      embeddingEndpoint: options?.embeddingEndpoint,
+      embeddingAdapter: options?.embeddingAdapter,
+    });
     const [qVec] = await adapter.embed([cleanQuery]);
     if (!qVec) {
       return {
@@ -1002,8 +1260,14 @@ export class MemoryConsolidationEngine {
     const topK = Math.max(1, Math.min(20, Math.floor(input.topK ?? 6)));
     const minScore = Math.max(0, Math.min(0.95, input.minScore ?? 0.15));
 
-    const adapter = options?.embeddingAdapter
-      ?? createGatewayEmbeddingAdapter(useGatewayEmbedding ? options?.embeddingEndpoint : undefined);
+    const adapter = this.getCachedEmbeddingAdapter(
+      useGatewayEmbedding ? detail.run.mode : 'mock',
+      detail.run.embeddingModel,
+      {
+        embeddingEndpoint: useGatewayEmbedding ? options?.embeddingEndpoint : undefined,
+        embeddingAdapter: options?.embeddingAdapter,
+      },
+    );
     const [qVec] = await adapter.embed([cleanQuery]);
 
     const { entities: allEntities, relations: allRelations } = this.store.queryGraph(runId);
@@ -1224,8 +1488,11 @@ export class MemoryConsolidationEngine {
     let qVec: Float32Array | undefined;
     if (options?.embeddingAdapter || (detail.run.mode !== 'mock' && options?.embeddingEndpoint)) {
       try {
-        const adapter = options?.embeddingAdapter
-          ?? createGatewayEmbeddingAdapter(options.embeddingEndpoint, options.embeddingTimeoutMs ?? 1500);
+        const adapter = this.getCachedEmbeddingAdapter(detail.run.mode, detail.run.embeddingModel, {
+          embeddingEndpoint: options?.embeddingEndpoint,
+          embeddingAdapter: options?.embeddingAdapter,
+          embeddingTimeoutMs: options?.embeddingTimeoutMs ?? 1500,
+        });
         const [vec] = await adapter.embed([cleanQuery]);
         if (vec && vec.length > 0) {
           qVec = vec;

@@ -34,11 +34,19 @@ export {
   type MockStageCallResult,
 } from './mock-provider.js';
 export {
+  DEFAULT_EMBEDDING_L1_MAX,
+  buildEmbeddingCacheKey,
+  normalizeEmbeddingCacheText,
+  wrapEmbeddingAdapterWithCache,
+  type EmbeddingCacheWrapOptions,
+} from './embedding-cache.js';
+export {
   MemoryConsolidationEngine,
   createGatewayChatAdapter,
   createGatewayEmbeddingAdapter,
   type MemoryBatchExecutionResult,
   type MemoryChatCompletionAdapter,
+  type MemoryConsolidationWorkingSet,
   type MemoryEmbeddingAdapter,
   type MemoryEmbeddingEndpointConfig,
   type MemoryLlmEndpointConfig,
