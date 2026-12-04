@@ -57,7 +57,7 @@ export class ScheduledTaskStore {
     if (file !== ':memory:') mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
     try {
-      this.db.exec('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
       this.db.exec('BEGIN IMMEDIATE');
       const hasReminders = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reminders'").get());
       this.db.exec(`
@@ -104,11 +104,20 @@ export class ScheduledTaskStore {
     return row ? taskFromRow(row) : null;
   }
 
-  list(scopeId?: string, userId?: number): ScheduledTask[] {
+  list(scopeId?: string, userId?: number, limit = 200): ScheduledTask[] {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
     return this.db.prepare(`
       SELECT * FROM reminders WHERE (? IS NULL OR scope_id = ?) AND (? IS NULL OR user_id = ?)
-      ORDER BY created_at DESC, id DESC
-    `).all(scopeId ?? null, scopeId ?? null, userId ?? null, userId ?? null).map(taskFromRow);
+      ORDER BY created_at DESC, id DESC LIMIT ?
+    `).all(scopeId ?? null, scopeId ?? null, userId ?? null, userId ?? null, safeLimit).map(taskFromRow);
+  }
+
+  pruneTerminal(now = Date.now(), retentionMs = 30 * 24 * 60 * 60_000): number {
+    const res = this.db.prepare(`
+      DELETE FROM reminders
+      WHERE status IN ('sent', 'cancelled', 'expired', 'failed') AND updated_at < ?
+    `).run(now - retentionMs);
+    return Number(res.changes);
   }
 
   schedule(input: ScheduledTaskInput, now = Date.now()): ScheduledTask | null {

@@ -83,6 +83,7 @@ export class TokenUsageStore {
       this.db.exec(`
         PRAGMA busy_timeout = 3000;
         PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
         CREATE TABLE IF NOT EXISTS token_usage (
           event_key TEXT PRIMARY KEY,
           ts INTEGER NOT NULL,
@@ -513,14 +514,30 @@ const ZERO_CODEX_COUNTER: CodexCumulativeCounter = {
  * Codex writes cumulative `total_token_usage` snapshots (often emitting duplicates
  * between steps), so positive deltas yield exact token usage per inference call.
  */
-export function parseCodexRolloutContent(relKey: string, content: string): TokenUsageSample[] {
-  const samples: TokenUsageSample[] = [];
-  const lines = content.split(/\r?\n/u);
-  let currentModel = 'codex-unknown';
-  let prev = ZERO_CODEX_COUNTER;
+export interface CodexRolloutParseState {
+  readonly currentModel: string;
+  readonly prev: typeof ZERO_CODEX_COUNTER;
+  readonly lineOffset: number;
+  readonly remainder: string;
+}
 
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const raw = lines[idx]?.trim();
+export function parseCodexRolloutChunk(
+  relKey: string,
+  chunk: string,
+  initialState?: CodexRolloutParseState,
+  isEof = false,
+): { readonly samples: TokenUsageSample[]; readonly state: CodexRolloutParseState } {
+  const samples: TokenUsageSample[] = [];
+  const combined = (initialState?.remainder ?? '') + chunk;
+  const parts = combined.split(/\r?\n/u);
+  const remainder = isEof ? '' : (parts.pop() ?? '');
+  let currentModel = initialState?.currentModel ?? 'codex-unknown';
+  let prev = initialState?.prev ?? ZERO_CODEX_COUNTER;
+  const baseLine = initialState?.lineOffset ?? 0;
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const idx = baseLine + i;
+    const raw = parts[i]?.trim();
     if (!raw) continue;
 
     let obj: Record<string, unknown>;
@@ -598,7 +615,19 @@ export function parseCodexRolloutContent(relKey: string, content: string): Token
     };
   }
 
-  return samples;
+  return {
+    samples,
+    state: {
+      currentModel,
+      prev,
+      lineOffset: baseLine + parts.length,
+      remainder,
+    },
+  };
+}
+
+export function parseCodexRolloutContent(relKey: string, content: string): TokenUsageSample[] {
+  return parseCodexRolloutChunk(relKey, content, undefined, true).samples;
 }
 
 /**

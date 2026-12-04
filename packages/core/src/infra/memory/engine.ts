@@ -855,16 +855,23 @@ export class MemoryConsolidationEngine {
     };
   }
 
-  getEpisodesWithCoverage(runId: string, batchId?: string): {
+  getEpisodesWithCoverage(
+    runId: string,
+    batchId?: string,
+    options?: { readonly limit?: number; readonly offset?: number; readonly includeEvidence?: boolean },
+  ): {
     readonly totalBatchMessages: number;
     readonly coveredMessageIds: string[];
     readonly episodes: MemoryEpisodeRecord[];
     readonly discarded: MemoryDiscardedRecord[];
     readonly evidenceMessages: Record<string, MemoryRawMessage>;
+    readonly totalEpisodes: number;
+    readonly totalDiscarded: number;
+    readonly hasMore: boolean;
   } {
     const detail = this.store.getRunDetail(runId);
     if (!detail) throw new Error(`Run "${runId}" not found`);
-    const result = this.store.queryEpisodesAndDiscarded(runId, batchId);
+    const result = this.store.queryEpisodesAndDiscarded(runId, batchId, options);
 
     const totalBatchMessages = batchId
       ? (detail.batches.find(b => b.batchId === batchId)?.msgCount ?? 0)
@@ -878,13 +885,19 @@ export class MemoryConsolidationEngine {
       covered.add(dis.msgId);
     }
 
-    const evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...covered]);
+    const includeEvidence = options?.includeEvidence ?? true;
+    const evidenceMessages = includeEvidence
+      ? this.store.getMessagesByIds(detail.run.datasetId, [...covered])
+      : {};
     return {
       totalBatchMessages,
       coveredMessageIds: [...covered],
       episodes: result.episodes,
       discarded: result.discarded,
       evidenceMessages,
+      totalEpisodes: result.totalEpisodes,
+      totalDiscarded: result.totalDiscarded,
+      hasMore: result.hasMore,
     };
   }
 
@@ -1129,7 +1142,7 @@ export class MemoryConsolidationEngine {
     }
 
     const detail = this.store.getRunDetail(runId);
-    const social = detail ? this.store.querySocial(runId) : undefined;
+    const social = detail ? this.store.queryActiveSocial(runId) : undefined;
     if (
       !detail
       || !social
@@ -1201,7 +1214,7 @@ export class MemoryConsolidationEngine {
     if (episodeHits.length === 0 && detail.stats.episodeCount > 0) {
       const terms = extractLexicalTerms(cleanQuery);
       if (terms.length > 0) {
-        const allEpisodes = this.store.queryEpisodesAndDiscarded(runId).episodes;
+        const allEpisodes = this.store.queryEpisodesOnly(runId);
         episodeHits = allEpisodes
           .map(episode => {
             const haystack = `${episode.title} ${episode.summary} ${episode.participants.join(' ')}`;
@@ -1369,44 +1382,79 @@ export class MemoryConsolidationEngine {
       readonly entityType?: MemoryEntityType;
       readonly minConfidence?: number;
       readonly upToBatchId?: string;
+      readonly limit?: number;
+      readonly includeEvidence?: boolean;
     },
   ): {
     readonly entities: MemoryEntityRecord[];
     readonly relations: ReturnType<MemoryConsolidationStore['queryGraph']>['relations'];
     readonly evidenceMessages: Record<string, MemoryRawMessage>;
+    readonly totalEntities: number;
+    readonly totalRelations: number;
+    readonly truncated: boolean;
   } {
     const detail = this.store.getRunDetail(runId);
     if (!detail) throw new Error(`Run "${runId}" not found`);
-    const { entities, relations } = this.store.queryGraph(runId, filters);
-    const ids = new Set<string>();
-    for (const e of entities) {
-      for (const id of e.evidenceIds) ids.add(id);
+    const { entities, relations, totalEntities, totalRelations, truncated } = this.store.queryGraph(runId, filters);
+    const includeEvidence = filters?.includeEvidence ?? true;
+    let evidenceMessages: Record<string, MemoryRawMessage> = {};
+    if (includeEvidence) {
+      const ids = new Set<string>();
+      for (const e of entities) {
+        for (const id of e.evidenceIds) ids.add(id);
+      }
+      for (const r of relations) {
+        for (const id of r.evidenceIds) ids.add(id);
+      }
+      evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...ids]);
     }
-    for (const r of relations) {
-      for (const id of r.evidenceIds) ids.add(id);
-    }
-    const evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...ids]);
-    return { entities, relations, evidenceMessages };
+    return { entities, relations, evidenceMessages, totalEntities, totalRelations, truncated };
   }
 
-  getSocialWithEvidence(runId: string, batchId?: string) {
+  getSocialWithEvidence(
+    runId: string,
+    batchId?: string,
+    options?: { readonly includeEvidence?: boolean },
+  ) {
     const detail = this.store.getRunDetail(runId);
     if (!detail) throw new Error(`Run "${runId}" not found`);
     const social = this.store.querySocial(runId, batchId);
-    const ids = new Set<string>();
-    for (const d of social.profileDiffs) {
-      for (const id of d.evidenceIds) ids.add(id);
+    const includeEvidence = options?.includeEvidence ?? true;
+    let evidenceMessages: Record<string, MemoryRawMessage> = {};
+    if (includeEvidence) {
+      const ids = new Set<string>();
+      for (const d of social.profileDiffs) {
+        for (const id of d.evidenceIds) ids.add(id);
+      }
+      for (const s of social.profileSnapshots) {
+        for (const id of s.evidenceIds) ids.add(id);
+      }
+      for (const d of social.slangDiffs) {
+        for (const id of d.evidenceIds) ids.add(id);
+      }
+      for (const e of social.slangEntries) {
+        for (const id of e.evidenceIds) ids.add(id);
+      }
+      evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...ids]);
     }
-    for (const s of social.profileSnapshots) {
-      for (const id of s.evidenceIds) ids.add(id);
-    }
-    for (const d of social.slangDiffs) {
-      for (const id of d.evidenceIds) ids.add(id);
-    }
-    for (const e of social.slangEntries) {
-      for (const id of e.evidenceIds) ids.add(id);
-    }
-    const evidenceMessages = this.store.getMessagesByIds(detail.run.datasetId, [...ids]);
-    return { ...social, evidenceMessages };
+    return {
+      ...social,
+      evidenceMessages,
+      totalProfileSnapshots: social.profileSnapshots.length,
+      totalProfileDiffs: social.profileDiffs.length,
+      totalSlangEntries: social.slangEntries.length,
+      totalSlangDiffs: social.slangDiffs.length,
+    };
+  }
+
+  getEvidenceMessages(runId: string, msgIds: readonly string[]): Record<string, MemoryRawMessage> {
+    const detail = this.store.getRunDetail(runId);
+    if (!detail) return {};
+    const bounded = msgIds.map(id => id.trim()).filter(Boolean).slice(0, 100);
+    return this.store.getMessagesByIds(detail.run.datasetId, bounded);
+  }
+
+  getScopeHints(runId: string): { readonly entities: string[]; readonly slang: string[] } {
+    return this.store.getTopHints(runId, 8, 6);
   }
 }

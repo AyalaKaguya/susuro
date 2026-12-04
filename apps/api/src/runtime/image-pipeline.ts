@@ -125,6 +125,26 @@ export class ImagePipeline {
     return { status: row.status as ImageResult['status'], ...(row.result ? { text: String(row.result) } : {}) };
   }
 
+  getMany(scope: string, messages: readonly string[]): Map<string, ImageResult> {
+    const out = new Map<string, ImageResult>();
+    if (!this.db || messages.length === 0) return out;
+    const unique = [...new Set(messages)];
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        `SELECT message, status, result FROM image_jobs WHERE scope = ? AND message IN (${placeholders})`,
+      ).all(scope, ...chunk) as Array<{ message: string; status: ImageResult['status']; result: string | null }>;
+      for (const row of rows) {
+        out.set(String(row.message), {
+          status: row.status,
+          ...(row.result ? { text: String(row.result) } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
   /** Sources are kept with the job so the console can still retrieve an image when OneBot history is unavailable. */
   getInbound(scope: string, message: string): QQInbound | undefined {
     const row = this.db?.prepare('SELECT inbound FROM image_jobs WHERE scope = ? AND message = ?').get(scope, message);

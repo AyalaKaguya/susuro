@@ -33,6 +33,7 @@ export class MessageTrafficStore {
       this.db.exec(`
       PRAGMA busy_timeout = 3000;
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
       CREATE TABLE IF NOT EXISTS traffic (
         kind TEXT NOT NULL CHECK(kind IN ('inbound', 'outbound', 'blocked')),
         ts INTEGER NOT NULL,

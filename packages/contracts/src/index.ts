@@ -337,6 +337,8 @@ export interface GroupDetail extends GroupSummary {
   readonly members: readonly GroupMemberItem[];
   readonly digest: GroupConversationDigest;
   readonly timeline: readonly GroupTimelineItem[];
+  readonly hasMoreTimeline?: boolean;
+  readonly oldestTimelineTs?: number | null;
   readonly threads: readonly GroupThreadItem[];
   readonly session: GroupSessionStatus;
   readonly awarenessConfig?: Record<string, unknown>;

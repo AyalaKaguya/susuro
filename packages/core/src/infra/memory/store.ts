@@ -106,6 +106,9 @@ export class MemoryConsolidationStore {
       this.db.exec(`
         PRAGMA busy_timeout = 3000;
         PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -16000;
         PRAGMA foreign_keys = ON;
       `);
       this.initSchema();
@@ -193,6 +196,7 @@ export class MemoryConsolidationStore {
         PRIMARY KEY (run_id, batch_id)
       );
       CREATE INDEX IF NOT EXISTS idx_batches_order ON memory_batches(run_id, batch_index);
+      CREATE INDEX IF NOT EXISTS idx_batches_run_status_seq ON memory_batches(run_id, status, start_seq, end_seq);
 
       CREATE TABLE IF NOT EXISTS memory_episodes (
         id TEXT PRIMARY KEY,
@@ -476,8 +480,16 @@ export class MemoryConsolidationStore {
   deleteDataset(datasetId: string): boolean {
     const existing = this.getDataset(datasetId);
     if (!existing || existing.sourceType === 'builtin') return false;
-    const res = this.db.prepare('DELETE FROM memory_datasets WHERE dataset_id = ?').run(datasetId);
-    return Number(res.changes) > 0;
+    let deleted = false;
+    this.runInTransaction(() => {
+      const runRows = this.db.prepare('SELECT run_id FROM memory_runs WHERE dataset_id = ?').all(datasetId) as Array<{ run_id: string }>;
+      for (const row of runRows) {
+        this.vectorIndex.clearRun(String(row.run_id));
+      }
+      const res = this.db.prepare('DELETE FROM memory_datasets WHERE dataset_id = ?').run(datasetId);
+      deleted = Number(res.changes) > 0;
+    });
+    return deleted;
   }
 
   /**
@@ -510,34 +522,46 @@ export class MemoryConsolidationStore {
         this.db.prepare('UPDATE memory_datasets SET name = ? WHERE dataset_id = ?').run(input.name.trim(), input.datasetId);
       }
 
-      const existingIds = new Set(
-        (this.db.prepare('SELECT msg_id FROM memory_raw_messages WHERE dataset_id = ?').all(input.datasetId) as Array<{ msg_id: string }>)
-          .map(r => String(r.msg_id)),
-      );
-      const maxSeqRow = this.db.prepare(
-        'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM memory_raw_messages WHERE dataset_id = ?',
-      ).get(input.datasetId) as { max_seq: number };
-      let nextSeq = Number(maxSeqRow.max_seq);
+      if (sorted.length > 0) {
+        // Check existence only for incoming msg_ids instead of loading the entire dataset into memory.
+        const existingIds = new Set<string>();
+        const incomingUniqueIds = [...new Set(sorted.map(m => m.msg_id))];
+        for (let offset = 0; offset < incomingUniqueIds.length; offset += 400) {
+          const chunk = incomingUniqueIds.slice(offset, offset + 400);
+          const placeholders = chunk.map(() => '?').join(',');
+          const rows = this.db.prepare(
+            `SELECT msg_id FROM memory_raw_messages WHERE dataset_id = ? AND msg_id IN (${placeholders})`,
+          ).all(input.datasetId, ...chunk) as Array<{ msg_id: string }>;
+          for (const r of rows) existingIds.add(String(r.msg_id));
+        }
 
-      const insertMsg = this.db.prepare(`
-        INSERT OR IGNORE INTO memory_raw_messages (dataset_id, seq, msg_id, timestamp, sender_id, sender_name, content, reply_to)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      for (const m of sorted) {
-        if (existingIds.has(m.msg_id)) continue;
-        existingIds.add(m.msg_id);
-        nextSeq += 1;
-        insertMsg.run(
-          input.datasetId,
-          nextSeq,
-          m.msg_id,
-          m.timestamp,
-          m.sender_id,
-          m.sender_name,
-          m.content,
-          m.reply_to ?? null,
-        );
-        insertedCount += 1;
+        const maxSeqRow = this.db.prepare(
+          'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM memory_raw_messages WHERE dataset_id = ?',
+        ).get(input.datasetId) as { max_seq: number };
+        let nextSeq = Number(maxSeqRow.max_seq);
+
+        const insertMsg = this.db.prepare(`
+          INSERT OR IGNORE INTO memory_raw_messages (dataset_id, seq, msg_id, timestamp, sender_id, sender_name, content, reply_to)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        for (const m of sorted) {
+          if (existingIds.has(m.msg_id)) continue;
+          existingIds.add(m.msg_id);
+          nextSeq += 1;
+          const res = insertMsg.run(
+            input.datasetId,
+            nextSeq,
+            m.msg_id,
+            m.timestamp,
+            m.sender_id,
+            m.sender_name,
+            m.content,
+            m.reply_to ?? null,
+          );
+          if (Number(res.changes) > 0) {
+            insertedCount += 1;
+          }
+        }
       }
 
       if (insertedCount > 0 || !existingDs) {
@@ -781,6 +805,85 @@ export class MemoryConsolidationStore {
     });
   }
 
+  getRunMessagesPage(
+    runId: string,
+    options?: {
+      readonly batchId?: string;
+      readonly limit?: number;
+      readonly beforeSeq?: number;
+    },
+  ): {
+    readonly messages: Array<MemoryRawMessage & { readonly seq: number; readonly batchId?: string | null }>;
+    readonly total: number;
+    readonly hasMore: boolean;
+    readonly nextBeforeSeq: number | null;
+  } {
+    if (options?.batchId) {
+      const messages = this.getBatchMessages(runId, options.batchId);
+      return {
+        messages,
+        total: messages.length,
+        hasMore: false,
+        nextBeforeSeq: null,
+      };
+    }
+    const detail = this.getRunDetail(runId);
+    if (!detail) {
+      return { messages: [], total: 0, hasMore: false, nextBeforeSeq: null };
+    }
+    const safeLimit = Math.max(10, Math.min(500, Math.floor(options?.limit ?? 100)));
+    const beforeSeq = options?.beforeSeq !== undefined && Number.isFinite(options.beforeSeq) && options.beforeSeq > 0
+      ? Math.floor(options.beforeSeq)
+      : undefined;
+    const totalRow = this.db.prepare(
+      'SELECT COUNT(*) AS cnt FROM memory_raw_messages WHERE dataset_id = ?',
+    ).get(detail.run.datasetId) as { cnt: number };
+    const total = Number(totalRow.cnt);
+
+    const rows = (beforeSeq !== undefined
+      ? this.db.prepare(`
+          SELECT seq, msg_id, timestamp, sender_id, sender_name, content, reply_to
+          FROM memory_raw_messages
+          WHERE dataset_id = ? AND seq < ?
+          ORDER BY seq DESC
+          LIMIT ?
+        `).all(detail.run.datasetId, beforeSeq, safeLimit + 1)
+      : this.db.prepare(`
+          SELECT seq, msg_id, timestamp, sender_id, sender_name, content, reply_to
+          FROM memory_raw_messages
+          WHERE dataset_id = ?
+          ORDER BY seq DESC
+          LIMIT ?
+        `).all(detail.run.datasetId, safeLimit + 1)) as Record<string, unknown>[];
+
+    const hasMore = rows.length > safeLimit;
+    const pageRows = hasMore ? rows.slice(0, safeLimit) : rows;
+    pageRows.reverse();
+
+    const batches = detail.batches;
+    const messages = pageRows.map(r => {
+      const seq = Number(r.seq);
+      const ownerBatch = batches.find(b => seq >= b.startSeq && seq <= b.endSeq)?.batchId ?? null;
+      return {
+        seq,
+        msg_id: String(r.msg_id),
+        timestamp: Number(r.timestamp),
+        sender_id: String(r.sender_id),
+        sender_name: String(r.sender_name),
+        content: String(r.content),
+        reply_to: r.reply_to === null ? null : String(r.reply_to),
+        batchId: ownerBatch,
+      };
+    });
+
+    return {
+      messages,
+      total,
+      hasMore,
+      nextBeforeSeq: hasMore && messages.length > 0 ? messages[0]!.seq : null,
+    };
+  }
+
   getRunMessages(
     runId: string,
     batchId?: string,
@@ -840,26 +943,44 @@ export class MemoryConsolidationStore {
   getMessagesByIds(datasetId: string, msgIds: readonly string[]): Record<string, MemoryRawMessage> {
     if (msgIds.length === 0) return {};
     const unique = [...new Set(msgIds)];
-    const placeholders = unique.map(() => '?').join(',');
-    const rows = this.db.prepare(`
-      SELECT msg_id, timestamp, sender_id, sender_name, content, reply_to
-      FROM memory_raw_messages
-      WHERE dataset_id = ? AND msg_id IN (${placeholders})
-    `).all(datasetId, ...unique) as Record<string, unknown>[];
-
     const out: Record<string, MemoryRawMessage> = {};
-    for (const r of rows) {
-      const id = String(r.msg_id);
-      out[id] = {
-        msg_id: id,
-        timestamp: Number(r.timestamp),
-        sender_id: String(r.sender_id),
-        sender_name: String(r.sender_name),
-        content: String(r.content),
-        reply_to: r.reply_to === null ? null : String(r.reply_to),
-      };
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(`
+        SELECT msg_id, timestamp, sender_id, sender_name, content, reply_to
+        FROM memory_raw_messages
+        WHERE dataset_id = ? AND msg_id IN (${placeholders})
+      `).all(datasetId, ...chunk) as Record<string, unknown>[];
+
+      for (const r of rows) {
+        const id = String(r.msg_id);
+        out[id] = {
+          msg_id: id,
+          timestamp: Number(r.timestamp),
+          sender_id: String(r.sender_id),
+          sender_name: String(r.sender_name),
+          content: String(r.content),
+          reply_to: r.reply_to === null ? null : String(r.reply_to),
+        };
+      }
     }
     return out;
+  }
+
+  getAudioMessageIds(scopeId: string, msgIds: readonly string[]): Set<string> {
+    const found = new Set<string>();
+    if (msgIds.length === 0) return found;
+    const unique = [...new Set(msgIds)];
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        `SELECT msg_id FROM memory_audio_messages WHERE scope_id = ? AND msg_id IN (${placeholders})`,
+      ).all(scopeId, ...chunk) as Array<{ msg_id: string }>;
+      for (const r of rows) found.add(String(r.msg_id));
+    }
+    return found;
   }
 
   updateRawMessageContent(datasetId: string, msgId: string, content: string): boolean {
@@ -1302,17 +1423,27 @@ export class MemoryConsolidationStore {
     relations: readonly MemoryRelationRecord[],
   ): void {
     this.runInTransaction(() => {
-      this.db.prepare('DELETE FROM memory_entities WHERE run_id = ?').run(runId);
-      this.db.prepare('DELETE FROM memory_relations WHERE run_id = ?').run(runId);
-
-      const insEnt = this.db.prepare(`
+      const upsertEnt = this.db.prepare(`
         INSERT INTO memory_entities (
           run_id, entity_id, canonical_name, entity_type, aliases_json, description,
           first_batch_id, last_batch_id, mention_count, evidence_ids_json, reason, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, entity_id) DO UPDATE SET
+          canonical_name = excluded.canonical_name,
+          entity_type = excluded.entity_type,
+          aliases_json = excluded.aliases_json,
+          description = excluded.description,
+          first_batch_id = excluded.first_batch_id,
+          last_batch_id = excluded.last_batch_id,
+          mention_count = excluded.mention_count,
+          evidence_ids_json = excluded.evidence_ids_json,
+          reason = excluded.reason,
+          updated_at = excluded.updated_at
       `);
+      const nextEntityIds = new Set<string>();
       for (const e of entities) {
-        insEnt.run(
+        nextEntityIds.add(e.entityId);
+        upsertEnt.run(
           runId,
           e.entityId,
           e.canonicalName,
@@ -1327,15 +1458,34 @@ export class MemoryConsolidationStore {
           e.updatedAt,
         );
       }
+      const existingEntityIds = (this.db.prepare('SELECT entity_id FROM memory_entities WHERE run_id = ?').all(runId) as Array<{ entity_id: string }>)
+        .map(r => String(r.entity_id));
+      const delEnt = this.db.prepare('DELETE FROM memory_entities WHERE run_id = ? AND entity_id = ?');
+      for (const id of existingEntityIds) {
+        if (!nextEntityIds.has(id)) delEnt.run(runId, id);
+      }
 
-      const insRel = this.db.prepare(`
+      const upsertRel = this.db.prepare(`
         INSERT INTO memory_relations (
           run_id, relation_id, source_entity_id, predicate, target_entity_id,
           confidence, weight, first_batch_id, last_batch_id, evidence_ids_json, reason, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, relation_id) DO UPDATE SET
+          source_entity_id = excluded.source_entity_id,
+          predicate = excluded.predicate,
+          target_entity_id = excluded.target_entity_id,
+          confidence = excluded.confidence,
+          weight = excluded.weight,
+          first_batch_id = excluded.first_batch_id,
+          last_batch_id = excluded.last_batch_id,
+          evidence_ids_json = excluded.evidence_ids_json,
+          reason = excluded.reason,
+          updated_at = excluded.updated_at
       `);
+      const nextRelationIds = new Set<string>();
       for (const r of relations) {
-        insRel.run(
+        nextRelationIds.add(r.relationId);
+        upsertRel.run(
           runId,
           r.relationId,
           r.sourceEntityId,
@@ -1349,6 +1499,12 @@ export class MemoryConsolidationStore {
           r.reason,
           r.updatedAt,
         );
+      }
+      const existingRelIds = (this.db.prepare('SELECT relation_id FROM memory_relations WHERE run_id = ?').all(runId) as Array<{ relation_id: string }>)
+        .map(r => String(r.relation_id));
+      const delRel = this.db.prepare('DELETE FROM memory_relations WHERE run_id = ? AND relation_id = ?');
+      for (const id of existingRelIds) {
+        if (!nextRelationIds.has(id)) delRel.run(runId, id);
       }
     });
   }
@@ -1364,8 +1520,6 @@ export class MemoryConsolidationStore {
     this.runInTransaction(() => {
       this.db.prepare('DELETE FROM memory_profile_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
       this.db.prepare('DELETE FROM memory_slang_diffs WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
-      this.db.prepare('DELETE FROM memory_profile_snapshots WHERE run_id = ?').run(runId);
-      this.db.prepare('DELETE FROM memory_slang_entries WHERE run_id = ?').run(runId);
 
       const insPDiff = this.db.prepare(`
         INSERT INTO memory_profile_diffs (
@@ -1390,13 +1544,21 @@ export class MemoryConsolidationStore {
         );
       }
 
-      const insPSnap = this.db.prepare(`
+      const upsertPSnap = this.db.prepare(`
         INSERT INTO memory_profile_snapshots (
           run_id, person_id, person_name, field, value, last_batch_id, evidence_ids_json, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, person_id, field) DO UPDATE SET
+          person_name = excluded.person_name,
+          value = excluded.value,
+          last_batch_id = excluded.last_batch_id,
+          evidence_ids_json = excluded.evidence_ids_json,
+          updated_at = excluded.updated_at
       `);
+      const nextSnapKeys = new Set<string>();
       for (const s of profileSnapshots) {
-        insPSnap.run(
+        nextSnapKeys.add(`${s.personId}\0${s.field}`);
+        upsertPSnap.run(
           runId,
           s.personId,
           s.personName,
@@ -1406,6 +1568,14 @@ export class MemoryConsolidationStore {
           JSON.stringify(s.evidenceIds),
           s.updatedAt,
         );
+      }
+      const existingSnaps = this.db.prepare('SELECT person_id, field FROM memory_profile_snapshots WHERE run_id = ?')
+        .all(runId) as Array<{ person_id: string; field: string }>;
+      const delSnap = this.db.prepare('DELETE FROM memory_profile_snapshots WHERE run_id = ? AND person_id = ? AND field = ?');
+      for (const row of existingSnaps) {
+        if (!nextSnapKeys.has(`${row.person_id}\0${row.field}`)) {
+          delSnap.run(runId, row.person_id, row.field);
+        }
       }
 
       const insSDiff = this.db.prepare(`
@@ -1430,13 +1600,22 @@ export class MemoryConsolidationStore {
         );
       }
 
-      const insSEntry = this.db.prepare(`
+      const upsertSEntry = this.db.prepare(`
         INSERT INTO memory_slang_entries (
           run_id, term, meaning, examples_json, first_batch_id, last_batch_id, evidence_ids_json, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, term) DO UPDATE SET
+          meaning = excluded.meaning,
+          examples_json = excluded.examples_json,
+          first_batch_id = excluded.first_batch_id,
+          last_batch_id = excluded.last_batch_id,
+          evidence_ids_json = excluded.evidence_ids_json,
+          updated_at = excluded.updated_at
       `);
+      const nextTerms = new Set<string>();
       for (const e of slangEntries) {
-        insSEntry.run(
+        nextTerms.add(e.term);
+        upsertSEntry.run(
           runId,
           e.term,
           e.meaning,
@@ -1446,6 +1625,12 @@ export class MemoryConsolidationStore {
           JSON.stringify(e.evidenceIds),
           e.updatedAt,
         );
+      }
+      const existingTerms = (this.db.prepare('SELECT term FROM memory_slang_entries WHERE run_id = ?').all(runId) as Array<{ term: string }>)
+        .map(r => String(r.term));
+      const delTerm = this.db.prepare('DELETE FROM memory_slang_entries WHERE run_id = ? AND term = ?');
+      for (const term of existingTerms) {
+        if (!nextTerms.has(term)) delTerm.run(runId, term);
       }
     });
   }
@@ -1504,22 +1689,64 @@ export class MemoryConsolidationStore {
     };
   }
 
-  queryEpisodesAndDiscarded(runId: string, batchId?: string): {
-    readonly episodes: MemoryEpisodeRecord[];
-    readonly discarded: MemoryDiscardedRecord[];
-  } {
+  queryEpisodesOnly(runId: string, batchId?: string): MemoryEpisodeRecord[] {
     const epSql = `
       SELECT * FROM memory_episodes
       WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
       ORDER BY batch_id ASC, importance DESC, start_ts ASC
     `;
+    const epRows = (batchId ? this.db.prepare(epSql).all(runId, batchId) : this.db.prepare(epSql).all(runId)) as Record<string, unknown>[];
+    return epRows.map(r => this.mapEpisodeRow(r));
+  }
+
+  queryEpisodesAndDiscarded(
+    runId: string,
+    batchId?: string,
+    options?: { readonly limit?: number; readonly offset?: number },
+  ): {
+    readonly episodes: MemoryEpisodeRecord[];
+    readonly discarded: MemoryDiscardedRecord[];
+    readonly totalEpisodes: number;
+    readonly totalDiscarded: number;
+    readonly hasMore: boolean;
+  } {
+    const epCountRow = (batchId
+      ? this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_episodes WHERE run_id = ? AND batch_id = ?').get(runId, batchId)
+      : this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_episodes WHERE run_id = ?').get(runId)) as { cnt: number };
+    const disCountRow = (batchId
+      ? this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_discarded WHERE run_id = ? AND batch_id = ?').get(runId, batchId)
+      : this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_discarded WHERE run_id = ?').get(runId)) as { cnt: number };
+    const totalEpisodes = Number(epCountRow.cnt);
+    const totalDiscarded = Number(disCountRow.cnt);
+
+    const hasPaging = options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0;
+    const limit = hasPaging ? Math.max(1, Math.min(500, Math.floor(options!.limit!))) : undefined;
+    const offset = hasPaging ? Math.max(0, Math.floor(options?.offset ?? 0)) : 0;
+
+    const epSql = `
+      SELECT * FROM memory_episodes
+      WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
+      ORDER BY batch_id DESC, importance DESC, start_ts DESC
+      ${limit !== undefined ? 'LIMIT ? OFFSET ?' : ''}
+    `;
     const disSql = `
       SELECT * FROM memory_discarded
       WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
-      ORDER BY batch_id ASC, msg_id ASC
+      ORDER BY batch_id DESC, msg_id DESC
+      ${limit !== undefined ? 'LIMIT ? OFFSET ?' : ''}
     `;
-    const epRows = (batchId ? this.db.prepare(epSql).all(runId, batchId) : this.db.prepare(epSql).all(runId)) as Record<string, unknown>[];
-    const disRows = (batchId ? this.db.prepare(disSql).all(runId, batchId) : this.db.prepare(disSql).all(runId)) as Record<string, unknown>[];
+    const epParams = [
+      runId,
+      ...(batchId ? [batchId] : []),
+      ...(limit !== undefined ? [limit, offset] : []),
+    ];
+    const disParams = [
+      runId,
+      ...(batchId ? [batchId] : []),
+      ...(limit !== undefined ? [limit, offset] : []),
+    ];
+    const epRows = this.db.prepare(epSql).all(...epParams) as Record<string, unknown>[];
+    const disRows = this.db.prepare(disSql).all(...disParams) as Record<string, unknown>[];
 
     return {
       episodes: epRows.map(r => this.mapEpisodeRow(r)),
@@ -1533,6 +1760,9 @@ export class MemoryConsolidationStore {
         reason: String(r.reason),
         createdAt: String(r.created_at),
       })),
+      totalEpisodes,
+      totalDiscarded,
+      hasMore: limit !== undefined && (offset + epRows.length < totalEpisodes || offset + disRows.length < totalDiscarded),
     };
   }
 
@@ -1569,8 +1799,15 @@ export class MemoryConsolidationStore {
       readonly entityType?: MemoryEntityType;
       readonly minConfidence?: number;
       readonly upToBatchId?: string;
+      readonly limit?: number;
     },
-  ): { readonly entities: MemoryEntityRecord[]; readonly relations: MemoryRelationRecord[] } {
+  ): {
+    readonly entities: MemoryEntityRecord[];
+    readonly relations: MemoryRelationRecord[];
+    readonly totalEntities: number;
+    readonly totalRelations: number;
+    readonly truncated: boolean;
+  } {
     const entityRows = this.db.prepare(`
       SELECT * FROM memory_entities WHERE run_id = ? ORDER BY mention_count DESC, canonical_name ASC
     `).all(runId) as Record<string, unknown>[];
@@ -1608,10 +1845,10 @@ export class MemoryConsolidationStore {
       );
     }
 
-    const allowedIds = new Set(entities.map(e => e.entityId));
+    const totalEntities = entities.length;
     const minConfidence = filters?.minConfidence ?? 0;
 
-    let relations: MemoryRelationRecord[] = relationRows
+    let allFilteredRelations: MemoryRelationRecord[] = relationRows
       .map(r => ({
         relationId: String(r.relation_id),
         runId: String(r.run_id),
@@ -1626,13 +1863,95 @@ export class MemoryConsolidationStore {
         reason: String(r.reason),
         updatedAt: String(r.updated_at),
       }))
-      .filter(rel => allowedIds.has(rel.sourceEntityId) && allowedIds.has(rel.targetEntityId) && rel.confidence >= minConfidence);
+      .filter(rel => rel.confidence >= minConfidence);
 
     if (filters?.upToBatchId) {
-      relations = relations.filter(rel => rel.firstBatchId <= filters.upToBatchId!);
+      allFilteredRelations = allFilteredRelations.filter(rel => rel.firstBatchId <= filters.upToBatchId!);
     }
 
-    return { entities, relations };
+    const fullAllowedIds = new Set(entities.map(e => e.entityId));
+    const fullRelations = allFilteredRelations.filter(
+      rel => fullAllowedIds.has(rel.sourceEntityId) && fullAllowedIds.has(rel.targetEntityId),
+    );
+    const totalRelations = fullRelations.length;
+
+    let truncated = false;
+    const limit = filters?.limit !== undefined && Number.isFinite(filters.limit) && filters.limit > 0
+      ? Math.max(10, Math.min(2000, Math.floor(filters.limit)))
+      : undefined;
+
+    if (limit !== undefined && entities.length > limit) {
+      const degree = new Map<string, number>();
+      for (const rel of fullRelations) {
+        degree.set(rel.sourceEntityId, (degree.get(rel.sourceEntityId) ?? 0) + 1);
+        degree.set(rel.targetEntityId, (degree.get(rel.targetEntityId) ?? 0) + 1);
+      }
+      entities = [...entities]
+        .sort((a, b) => (b.mentionCount * 2 + (degree.get(b.entityId) ?? 0)) - (a.mentionCount * 2 + (degree.get(a.entityId) ?? 0))
+          || b.mentionCount - a.mentionCount
+          || a.canonicalName.localeCompare(b.canonicalName))
+        .slice(0, limit);
+      truncated = true;
+    }
+
+    const allowedIds = truncated ? new Set(entities.map(e => e.entityId)) : fullAllowedIds;
+    const relations = truncated
+      ? fullRelations.filter(rel => allowedIds.has(rel.sourceEntityId) && allowedIds.has(rel.targetEntityId))
+      : fullRelations;
+
+    return { entities, relations, totalEntities, totalRelations, truncated };
+  }
+
+  getSocialCounts(runId: string): { readonly profileCount: number; readonly slangCount: number } {
+    const p = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_profile_snapshots WHERE run_id = ?').get(runId) as { cnt: number };
+    const s = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_slang_entries WHERE run_id = ?').get(runId) as { cnt: number };
+    return { profileCount: Number(p.cnt), slangCount: Number(s.cnt) };
+  }
+
+  getTopHints(runId: string, entityLimit = 8, slangLimit = 6): {
+    readonly entities: string[];
+    readonly slang: string[];
+  } {
+    const eRows = this.db.prepare(
+      'SELECT canonical_name FROM memory_entities WHERE run_id = ? ORDER BY mention_count DESC, canonical_name ASC LIMIT ?',
+    ).all(runId, Math.max(1, Math.min(30, entityLimit))) as Array<{ canonical_name: string }>;
+    const sRows = this.db.prepare(
+      'SELECT term FROM memory_slang_entries WHERE run_id = ? ORDER BY last_batch_id DESC, term ASC LIMIT ?',
+    ).all(runId, Math.max(1, Math.min(30, slangLimit))) as Array<{ term: string }>;
+    return {
+      entities: eRows.map(r => String(r.canonical_name)),
+      slang: sRows.map(r => String(r.term)),
+    };
+  }
+
+  queryActiveSocial(runId: string): {
+    readonly profileSnapshots: MemoryProfileSnapshotRecord[];
+    readonly slangEntries: MemorySlangEntryRecord[];
+  } {
+    const psRows = this.db.prepare('SELECT * FROM memory_profile_snapshots WHERE run_id = ? ORDER BY person_name ASC, field ASC').all(runId) as Record<string, unknown>[];
+    const seRows = this.db.prepare('SELECT * FROM memory_slang_entries WHERE run_id = ? ORDER BY last_batch_id DESC, term ASC').all(runId) as Record<string, unknown>[];
+    return {
+      profileSnapshots: psRows.map(r => ({
+        runId: String(r.run_id),
+        personId: String(r.person_id),
+        personName: String(r.person_name),
+        field: String(r.field),
+        value: String(r.value),
+        lastBatchId: String(r.last_batch_id),
+        evidenceIds: parseJsonArray(r.evidence_ids_json),
+        updatedAt: String(r.updated_at),
+      })),
+      slangEntries: seRows.map(r => ({
+        runId: String(r.run_id),
+        term: String(r.term),
+        meaning: String(r.meaning),
+        examples: parseJsonArray(r.examples_json),
+        firstBatchId: String(r.first_batch_id),
+        lastBatchId: String(r.last_batch_id),
+        evidenceIds: parseJsonArray(r.evidence_ids_json),
+        updatedAt: String(r.updated_at),
+      })),
+    };
   }
 
   getEntitiesByIds(runId: string, ids: readonly string[]): MemoryEntityRecord[] {
@@ -1728,7 +2047,21 @@ export class MemoryConsolidationStore {
     };
   }
 
-  listTraces(runId: string, batchId?: string): MemoryTraceSummary[] {
+  countTraces(runId: string, batchId?: string): number {
+    const row = (batchId
+      ? this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_traces WHERE run_id = ? AND batch_id = ?').get(runId, batchId)
+      : this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_traces WHERE run_id = ?').get(runId)) as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  listTraces(
+    runId: string,
+    batchId?: string,
+    options?: { readonly limit?: number; readonly offset?: number },
+  ): MemoryTraceSummary[] {
+    const hasPaging = options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0;
+    const limit = hasPaging ? Math.max(1, Math.min(500, Math.floor(options!.limit!))) : undefined;
+    const offset = hasPaging ? Math.max(0, Math.floor(options?.offset ?? 0)) : 0;
     const sql = `
       SELECT trace_id, run_id, batch_id, stage, provider_mode, model, prompt_version,
              parse_status, retry_count, duration_ms, prompt_tokens, completion_tokens,
@@ -1736,8 +2069,14 @@ export class MemoryConsolidationStore {
       FROM memory_traces
       WHERE run_id = ? ${batchId ? 'AND batch_id = ?' : ''}
       ORDER BY created_at DESC
+      ${limit !== undefined ? 'LIMIT ? OFFSET ?' : ''}
     `;
-    const rows = (batchId ? this.db.prepare(sql).all(runId, batchId) : this.db.prepare(sql).all(runId)) as Record<string, unknown>[];
+    const params = [
+      runId,
+      ...(batchId ? [batchId] : []),
+      ...(limit !== undefined ? [limit, offset] : []),
+    ];
+    const rows = this.db.prepare(sql).all(...params) as Record<string, unknown>[];
     return rows.map(r => ({
       traceId: String(r.trace_id),
       runId: String(r.run_id),

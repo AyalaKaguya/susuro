@@ -95,6 +95,24 @@ export interface MemoryScopeMessagesResponse {
   readonly scopeId: string;
   readonly batchId?: string | null;
   readonly messages: readonly (MemoryRawMessage & { readonly seq: number; readonly batchId?: string | null })[];
+  readonly total?: number;
+  readonly hasMore?: boolean;
+  readonly nextBeforeSeq?: number | null;
+}
+
+export interface MemoryEvidenceRequest {
+  readonly msgIds: readonly string[];
+}
+
+export interface MemoryEvidenceResponse {
+  readonly scopeId: string;
+  readonly messages: Readonly<Record<string, MemoryRawMessage>>;
+}
+
+export interface MemoryHintsResponse {
+  readonly scopeId: string;
+  readonly entities: readonly string[];
+  readonly slang: readonly string[];
 }
 
 export interface MemoryAudioMessage {
@@ -161,6 +179,9 @@ export interface MemoryEpisodesResponse {
   readonly episodes: readonly MemoryEpisodeRecord[];
   readonly discarded: readonly MemoryDiscardedRecord[];
   readonly evidenceMessages: Readonly<Record<string, MemoryRawMessage>>;
+  readonly totalEpisodes?: number;
+  readonly totalDiscarded?: number;
+  readonly hasMore?: boolean;
 }
 
 export interface MemoryEntityRecord {
@@ -198,6 +219,9 @@ export interface MemoryGraphResponse {
   readonly entities: readonly MemoryEntityRecord[];
   readonly relations: readonly MemoryRelationRecord[];
   readonly evidenceMessages: Readonly<Record<string, MemoryRawMessage>>;
+  readonly totalEntities?: number;
+  readonly totalRelations?: number;
+  readonly truncated?: boolean;
 }
 
 export interface MemoryProfileDiffRecord {
@@ -259,6 +283,10 @@ export interface MemorySocialResponse {
   readonly slangDiffs: readonly MemorySlangDiffRecord[];
   readonly slangEntries: readonly MemorySlangEntryRecord[];
   readonly evidenceMessages: Readonly<Record<string, MemoryRawMessage>>;
+  readonly totalProfileSnapshots?: number;
+  readonly totalProfileDiffs?: number;
+  readonly totalSlangEntries?: number;
+  readonly totalSlangDiffs?: number;
 }
 
 export interface MemoryTraceRetryEntry {
@@ -296,6 +324,8 @@ export interface MemoryTracesResponse {
   readonly scopeId: string;
   readonly batchId?: string | null;
   readonly traces: readonly MemoryTraceSummary[];
+  readonly total?: number;
+  readonly hasMore?: boolean;
 }
 
 export interface MemoryVectorEpisodeHit {

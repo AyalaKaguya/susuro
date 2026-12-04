@@ -13,6 +13,8 @@ import {
 import type {
   FirewallStageBadge,
   MemoryAudioMessage,
+  MemoryEvidenceResponse,
+  MemoryHintsResponse,
   MemoryImageMessage,
   MemoryEpisodesResponse,
   MemoryGraphResponse,
@@ -170,7 +172,16 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private unsubscribeAudio?: () => void;
   private unsubscribeImages?: () => void;
   private closing = false;
+  private cachedEndpoints?: {
+    readonly expiresAt: number;
+    readonly value: {
+      readonly status: MemoryModelStatus;
+      readonly llmEndpoint?: MemoryLlmEndpointConfig;
+      readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
+    };
+  };
   private readonly onConfigChange = () => {
+    this.cachedEndpoints = undefined;
     void this.scanAutoConsolidateScopes().catch(() => {});
   };
 
@@ -310,6 +321,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     readonly llmEndpoint?: MemoryLlmEndpointConfig;
     readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
   }> {
+    const now = Date.now();
+    if (this.cachedEndpoints && this.cachedEndpoints.expiresAt > now) {
+      return this.cachedEndpoints.value;
+    }
     const gatewayCfg = this.runtime.getGatewayModelsConfig();
     const resolvedLlm = await resolveGatewayRoleEndpoint(gatewayCfg, 'memory').catch(() => undefined);
     const resolvedEmb = await resolveGatewayRoleEndpoint(gatewayCfg, 'bert').catch(() => undefined);
@@ -331,7 +346,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       vectorBackend,
     };
 
-    return {
+    const result = {
       status,
       ...(ready
         ? {
@@ -352,6 +367,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
           }
         : {}),
     };
+    this.cachedEndpoints = { expiresAt: now + 5_000, value: result };
+    return result;
   }
 
   async getModelStatus(): Promise<MemoryModelStatus> {
@@ -773,8 +790,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       if (msg) collected.set(msg.msg_id, msg);
     });
 
-    const messages = [...collected.values()]
-      .filter(message => !store.getAudioMessage(scopeId, message.msg_id))
+    const collectedList = [...collected.values()];
+    const audioMsgIds = store.getAudioMessageIds(scopeId, collectedList.map(m => m.msg_id));
+    const messages = collectedList
+      .filter(message => !audioMsgIds.has(message.msg_id))
       .sort((a, b) => a.timestamp - b.timestamp);
     store.upsertDatasetMessages({
       datasetId: runId,
@@ -806,7 +825,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const runId = this.runIdForScope(scopeId);
     const ds = store.getDataset(runId);
     const detail = store.getRunDetail(runId);
-    const social = store.querySocial(runId);
+    const socialCounts = detail ? store.getSocialCounts(runId) : { profileCount: 0, slangCount: 0 };
     const totalMessages = ds?.messageCount ?? 0;
     const pendingMessages = ds ? store.getPendingMessageCount(runId, runId) : 0;
     const consolidatedMessages = Math.max(0, totalMessages - pendingMessages);
@@ -831,8 +850,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       discardedCount: detail?.stats.discardedCount ?? 0,
       entityCount: detail?.stats.entityCount ?? 0,
       relationCount: detail?.stats.relationCount ?? 0,
-      profileCount: social.profileSnapshots.length,
-      slangCount: social.slangEntries.length,
+      profileCount: socialCounts.profileCount,
+      slangCount: socialCounts.slangCount,
       updatedAt: detail?.run.updatedAt ?? null,
     };
   }
@@ -1061,12 +1080,15 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   }
 
   async listScopes(): Promise<MemoryScopeListResponse> {
+    const store = this.requireStore();
     const modelStatus = await this.getModelStatus();
-    const ids = await this.discoverScopeIds();
-    const scopes: MemoryScopeSummary[] = [];
-    for (const id of ids) {
-      scopes.push(await this.syncScopeMessages(id, modelStatus));
+    const ids = new Set<string>(await this.discoverScopeIds());
+    for (const ds of store.listDatasets()) {
+      if (ds.sourceType === 'live_scope' && ds.sourceRef) {
+        ids.add(ds.sourceRef);
+      }
     }
+    const scopes = [...ids].map(id => this.buildScopeSummary(id));
     scopes.sort((a, b) => {
       const aHas = a.totalMessages > 0 ? 0 : 1;
       const bHas = b.totalMessages > 0 ? 0 : 1;
@@ -1078,22 +1100,23 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
   async getScopeDetail(scopeId: string): Promise<MemoryScopeDetailResponse> {
     const modelStatus = await this.getModelStatus();
-    const scope = await this.syncScopeMessages(scopeId, modelStatus);
+    const scope = this.buildScopeSummary(scopeId);
     const runId = this.runIdForScope(scopeId);
-    const detail = this.requireStore().getRunDetail(runId)!;
+    const detail = this.requireStore().getRunDetail(runId);
     return {
       scope,
       modelStatus,
-      batches: detail.batches,
+      batches: detail?.batches ?? [],
       settings: {
-        windowStrategy: detail.run.windowStrategy,
-        windowSize: detail.run.windowSize,
-        silenceGapMs: detail.run.silenceGapMs,
+        windowStrategy: detail?.run.windowStrategy ?? DEFAULT_WINDOW_STRATEGY,
+        windowSize: detail?.run.windowSize ?? DEFAULT_WINDOW_SIZE,
+        silenceGapMs: detail?.run.silenceGapMs ?? DEFAULT_SILENCE_GAP_MS,
       },
     };
   }
 
   async syncScope(scopeId: string): Promise<MemoryScopeDetailResponse> {
+    await this.syncScopeMessages(scopeId);
     const detail = await this.getScopeDetail(scopeId);
     this.runtime.emitMemoryEvent(`Synced real messages for scope ${scopeId}`, { scopeId });
     return detail;
@@ -1317,93 +1340,216 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     return this.getScopeDetail(scopeId);
   }
 
-  async getScopeMessages(scopeId: string, batchId?: string): Promise<MemoryScopeMessagesResponse> {
-    await this.syncScopeMessages(scopeId);
+  getScopeMessages(
+    scopeId: string,
+    query?: { readonly batchId?: string; readonly limit?: number; readonly beforeSeq?: number },
+  ): MemoryScopeMessagesResponse {
     const runId = this.runIdForScope(scopeId);
-    const messages = this.requireStore().getRunMessages(runId, batchId?.trim() || undefined, 500);
+    const batchId = query?.batchId?.trim() || undefined;
+    const page = this.requireStore().getRunMessagesPage(runId, {
+      batchId,
+      limit: query?.limit ?? 100,
+      beforeSeq: query?.beforeSeq,
+    });
     return {
       scopeId,
-      batchId: batchId?.trim() || null,
-      messages,
+      batchId: batchId ?? null,
+      messages: page.messages,
+      total: page.total,
+      hasMore: page.hasMore,
+      nextBeforeSeq: page.nextBeforeSeq,
     };
+  }
+
+  getScopeEvidence(scopeId: string, msgIds: readonly string[]): MemoryEvidenceResponse {
+    const runId = this.runIdForScope(scopeId);
+    const messages = this.requireEngine().getEvidenceMessages(runId, Array.isArray(msgIds) ? msgIds : []);
+    return { scopeId, messages };
+  }
+
+  getScopeHints(scopeId: string): MemoryHintsResponse {
+    const runId = this.runIdForScope(scopeId);
+    const hints = this.requireEngine().getScopeHints(runId);
+    return { scopeId, ...hints };
   }
 
   listScopeAudio(scopeId: string, query: string): MemoryScopeAudioResponse {
     return { scopeId, messages: this.getAudioMessages(scopeId, query, 100) };
   }
 
-  async getScopeEpisodes(scopeId: string, batchId?: string): Promise<MemoryEpisodesResponse> {
-    await this.getScopeDetail(scopeId);
-    const data = this.requireEngine().getEpisodesWithCoverage(this.runIdForScope(scopeId), batchId?.trim() || undefined);
+  getScopeEpisodes(
+    scopeId: string,
+    query?: {
+      readonly batchId?: string;
+      readonly limit?: number;
+      readonly offset?: number;
+      readonly includeEvidence?: boolean;
+    },
+  ): MemoryEpisodesResponse {
+    const runId = this.runIdForScope(scopeId);
+    const batchId = query?.batchId?.trim() || undefined;
+    if (!this.requireStore().getRunDetail(runId)) {
+      return {
+        scopeId,
+        batchId: batchId ?? null,
+        totalBatchMessages: 0,
+        coveredMessageIds: [],
+        episodes: [],
+        discarded: [],
+        evidenceMessages: {},
+        totalEpisodes: 0,
+        totalDiscarded: 0,
+        hasMore: false,
+      };
+    }
+    const data = this.requireEngine().getEpisodesWithCoverage(runId, batchId, {
+      limit: query?.limit,
+      offset: query?.offset,
+      includeEvidence: query?.includeEvidence ?? false,
+    });
     return {
       scopeId,
-      batchId: batchId?.trim() || null,
+      batchId: batchId ?? null,
       ...data,
     };
   }
 
-  async getScopeGraph(
+  getScopeGraph(
     scopeId: string,
     query: {
       readonly q?: string;
       readonly entityType?: string;
       readonly minConfidence?: number;
       readonly upToBatchId?: string;
+      readonly limit?: number;
+      readonly includeEvidence?: boolean;
     },
-  ): Promise<MemoryGraphResponse> {
-    await this.getScopeDetail(scopeId);
+  ): MemoryGraphResponse {
+    const runId = this.runIdForScope(scopeId);
+    if (!this.requireStore().getRunDetail(runId)) {
+      return {
+        scopeId,
+        entities: [],
+        relations: [],
+        evidenceMessages: {},
+        totalEntities: 0,
+        totalRelations: 0,
+        truncated: false,
+      };
+    }
     let parsedType: MemoryEntityType | undefined;
     if (query.entityType?.trim()) {
       const res = MemoryEntityTypeSchema.safeParse(query.entityType.trim());
       if (res.success) parsedType = res.data;
     }
-    const graph = this.requireEngine().getGraphWithEvidence(this.runIdForScope(scopeId), {
+    const graph = this.requireEngine().getGraphWithEvidence(runId, {
       q: query.q,
       entityType: parsedType,
       minConfidence: query.minConfidence,
       upToBatchId: query.upToBatchId?.trim() || undefined,
+      limit: query.limit,
+      includeEvidence: query.includeEvidence ?? false,
     });
     return { scopeId, ...graph };
   }
 
-  async getScopeSocial(scopeId: string, batchId?: string): Promise<MemorySocialResponse> {
-    await this.getScopeDetail(scopeId);
-    const social = this.requireEngine().getSocialWithEvidence(this.runIdForScope(scopeId), batchId?.trim() || undefined);
+  getScopeSocial(
+    scopeId: string,
+    query?: { readonly batchId?: string; readonly includeEvidence?: boolean },
+  ): MemorySocialResponse {
+    const runId = this.runIdForScope(scopeId);
+    const batchId = query?.batchId?.trim() || undefined;
+    if (!this.requireStore().getRunDetail(runId)) {
+      return {
+        scopeId,
+        batchId: batchId ?? null,
+        profileDiffs: [],
+        profileSnapshots: [],
+        slangDiffs: [],
+        slangEntries: [],
+        evidenceMessages: {},
+        totalProfileSnapshots: 0,
+        totalProfileDiffs: 0,
+        totalSlangEntries: 0,
+        totalSlangDiffs: 0,
+      };
+    }
+    const social = this.requireEngine().getSocialWithEvidence(runId, batchId, {
+      includeEvidence: query?.includeEvidence ?? false,
+    });
     return {
       scopeId,
-      batchId: batchId?.trim() || null,
+      batchId: batchId ?? null,
       ...social,
     };
   }
 
-  async listScopeTraces(scopeId: string, batchId?: string): Promise<MemoryTracesResponse> {
-    await this.getScopeDetail(scopeId);
+  listScopeTraces(
+    scopeId: string,
+    query?: { readonly batchId?: string; readonly limit?: number; readonly offset?: number },
+  ): MemoryTracesResponse {
+    const runId = this.runIdForScope(scopeId);
+    const batchId = query?.batchId?.trim() || undefined;
+    const store = this.requireStore();
+    if (!store.getRunDetail(runId)) {
+      return { scopeId, batchId: batchId ?? null, traces: [], total: 0, hasMore: false };
+    }
+    const total = store.countTraces(runId, batchId);
+    const limit = query?.limit !== undefined && Number.isFinite(query.limit) && query.limit > 0
+      ? Math.max(1, Math.min(200, Math.floor(query.limit)))
+      : 100;
+    const offset = query?.offset !== undefined && Number.isFinite(query.offset) && query.offset >= 0
+      ? Math.floor(query.offset)
+      : 0;
+    const traces = store.listTraces(runId, batchId, { limit, offset });
     return {
       scopeId,
-      batchId: batchId?.trim() || null,
-      traces: this.requireStore().listTraces(this.runIdForScope(scopeId), batchId?.trim() || undefined),
+      batchId: batchId ?? null,
+      traces,
+      total,
+      hasMore: offset + traces.length < total,
     };
   }
 
-  async getScopeTraceDetail(scopeId: string, traceId: string): Promise<MemoryTraceDetail> {
-    await this.getScopeDetail(scopeId);
+  getScopeTraceDetail(scopeId: string, traceId: string): MemoryTraceDetail {
     const trace = this.requireStore().getTraceDetail(this.runIdForScope(scopeId), traceId);
     if (!trace) throw new NotFoundException(`Trace "${traceId}" 不存在`);
     return trace;
   }
 
   async recallTestScope(scopeId: string, body: MemoryRecallTestRequest): Promise<MemoryRecallTestResponse> {
-    await this.getScopeDetail(scopeId);
+    const runId = this.runIdForScope(scopeId);
     const { embeddingEndpoint } = await this.resolveGatewayEndpoints();
     const input = body ?? { query: '' };
-    const result = await this.requireEngine().recallTest(this.runIdForScope(scopeId), input, {
-      embeddingEndpoint,
-    });
     const topK = Math.max(1, Math.min(20, Math.floor(input.topK ?? 6)));
     const audioMessages = this.getAudioMessages(scopeId, input.query, topK, true);
     const audioSection = this.formatAudioRecall(scopeId, audioMessages, 1200);
     const imageMessages = input.query.trim() ? this.runtime.images.listMemoryImages(scopeId, input.query, topK).filter(item => item.status === 'ready') : [];
     const imageSection = this.formatImageRecall(scopeId, imageMessages, 1200);
+    if (!this.requireStore().getRunDetail(runId)) {
+      const preview = [audioSection, imageSection].filter(Boolean).join('\n\n');
+      return {
+        scopeId,
+        query: input.query ?? '',
+        durationMs: 0,
+        vectorBackend: this.requireStore().vectorIndex.backend,
+        embeddingMode: 'local-fallback',
+        audioMessages,
+        imageMessages,
+        episodes: [],
+        entities: [],
+        relations: [],
+        neighborEntities: [],
+        profiles: [],
+        slang: [],
+        evidenceMessages: {},
+        promptContextPreview: preview,
+        estimatedTokens: Math.ceil(preview.length / 3),
+      };
+    }
+    const result = await this.requireEngine().recallTest(runId, input, {
+      embeddingEndpoint,
+    });
     return {
       ...result,
       audioMessages,

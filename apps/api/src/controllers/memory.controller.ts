@@ -10,6 +10,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type {
+  MemoryEvidenceRequest,
   MemoryRecallTestRequest,
   MemoryScopeConsolidateRequest,
 } from '@susuro/contracts';
@@ -59,8 +60,30 @@ export class MemoryController {
   }
 
   @Get('scopes/:scopeId/messages')
-  getMessages(@Param('scopeId') scopeId: string, @Query('batchId') batchId?: string) {
-    return this.memoryLab.getScopeMessages(scopeId, batchId);
+  getMessages(
+    @Param('scopeId') scopeId: string,
+    @Query('batchId') batchId?: string,
+    @Query('limit') limit?: string,
+    @Query('beforeSeq') beforeSeq?: string,
+  ) {
+    const parsedLimit = limit !== undefined && limit !== '' ? Number(limit) : undefined;
+    const parsedBefore = beforeSeq !== undefined && beforeSeq !== '' ? Number(beforeSeq) : undefined;
+    return this.memoryLab.getScopeMessages(scopeId, {
+      batchId,
+      limit: parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      beforeSeq: parsedBefore !== undefined && Number.isFinite(parsedBefore) ? parsedBefore : undefined,
+    });
+  }
+
+  @Post('scopes/:scopeId/evidence')
+  @HttpCode(200)
+  getEvidence(@Param('scopeId') scopeId: string, @Body() body: MemoryEvidenceRequest) {
+    return this.memoryLab.getScopeEvidence(scopeId, body?.msgIds ?? []);
+  }
+
+  @Get('scopes/:scopeId/hints')
+  getHints(@Param('scopeId') scopeId: string) {
+    return this.memoryLab.getScopeHints(scopeId);
   }
 
   @Get('scopes/:scopeId/audio')
@@ -74,8 +97,21 @@ export class MemoryController {
   }
 
   @Get('scopes/:scopeId/episodes')
-  getEpisodes(@Param('scopeId') scopeId: string, @Query('batchId') batchId?: string) {
-    return this.memoryLab.getScopeEpisodes(scopeId, batchId);
+  getEpisodes(
+    @Param('scopeId') scopeId: string,
+    @Query('batchId') batchId?: string,
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+    @Query('includeEvidence') includeEvidence?: string,
+  ) {
+    const parsedLimit = limit !== undefined && limit !== '' ? Number(limit) : undefined;
+    const parsedOffset = offset !== undefined && offset !== '' ? Number(offset) : undefined;
+    return this.memoryLab.getScopeEpisodes(scopeId, {
+      batchId,
+      limit: parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      offset: parsedOffset !== undefined && Number.isFinite(parsedOffset) ? parsedOffset : undefined,
+      includeEvidence: includeEvidence === '1' || includeEvidence === 'true',
+    });
   }
 
   @Get('scopes/:scopeId/graph')
@@ -85,24 +121,47 @@ export class MemoryController {
     @Query('entityType') entityType?: string,
     @Query('minConfidence') minConfidence?: string,
     @Query('upToBatchId') upToBatchId?: string,
+    @Query('limit') limit?: string,
+    @Query('includeEvidence') includeEvidence?: string,
   ) {
     const minConf = minConfidence !== undefined && minConfidence !== '' ? Number(minConfidence) : undefined;
+    const parsedLimit = limit !== undefined && limit !== '' ? Number(limit) : undefined;
     return this.memoryLab.getScopeGraph(scopeId, {
       q,
       entityType,
       minConfidence: Number.isFinite(minConf) ? minConf : undefined,
       upToBatchId,
+      limit: parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      includeEvidence: includeEvidence === '1' || includeEvidence === 'true',
     });
   }
 
   @Get('scopes/:scopeId/social')
-  getSocial(@Param('scopeId') scopeId: string, @Query('batchId') batchId?: string) {
-    return this.memoryLab.getScopeSocial(scopeId, batchId);
+  getSocial(
+    @Param('scopeId') scopeId: string,
+    @Query('batchId') batchId?: string,
+    @Query('includeEvidence') includeEvidence?: string,
+  ) {
+    return this.memoryLab.getScopeSocial(scopeId, {
+      batchId,
+      includeEvidence: includeEvidence === '1' || includeEvidence === 'true',
+    });
   }
 
   @Get('scopes/:scopeId/traces')
-  listTraces(@Param('scopeId') scopeId: string, @Query('batchId') batchId?: string) {
-    return this.memoryLab.listScopeTraces(scopeId, batchId);
+  listTraces(
+    @Param('scopeId') scopeId: string,
+    @Query('batchId') batchId?: string,
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+  ) {
+    const parsedLimit = limit !== undefined && limit !== '' ? Number(limit) : undefined;
+    const parsedOffset = offset !== undefined && offset !== '' ? Number(offset) : undefined;
+    return this.memoryLab.listScopeTraces(scopeId, {
+      batchId,
+      limit: parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      offset: parsedOffset !== undefined && Number.isFinite(parsedOffset) ? parsedOffset : undefined,
+    });
   }
 
   @Get('scopes/:scopeId/traces/:traceId')

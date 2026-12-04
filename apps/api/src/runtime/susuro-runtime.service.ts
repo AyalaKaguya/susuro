@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -185,10 +185,15 @@ function resolveRepoRoot(): string {
 }
 
 async function measureDir(dir: string): Promise<{ totalBytes: number; fileCount: number }> {
-  if (!existsSync(dir)) return { totalBytes: 0, fileCount: 0 };
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { totalBytes: 0, fileCount: 0 };
+    throw error;
+  }
   let totalBytes = 0;
   let fileCount = 0;
-  const entries = await readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     const stat = await lstat(fullPath);
@@ -239,6 +244,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   private inboundCoalesceTimer?: NodeJS.Timeout;
   private configMutation: Promise<void> = Promise.resolve();
   private rosterSyncPromise?: Promise<void>;
+  private sandboxCache?: { readonly expiresAt: number; readonly value: { config: ReturnType<ConfigService['get']>['sandbox']; items: Array<Record<string, unknown>> } };
   private readonly detachObservers: Array<() => void> = [];
   private memoryPipelineBadgesProvider?: (scopeId: string) => {
     readonly badges: FirewallStageBadge[];
@@ -1175,20 +1181,12 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async listGroups() {
+  listGroups() {
     const cfg = this.configService.get();
     const scopes = [
       ...cfg.qq.groupIds.map(id => String(id)),
       ...Object.keys(cfg.groups).filter(k => !cfg.qq.groupIds.includes(Number(k))),
     ];
-    await Promise.all(
-      scopes.map(async scopeId => {
-        if (this.onebotState === 'open' && /^\d+$/.test(scopeId)) {
-          await this.awareness.roster.ensureFresh(scopeId, false).catch(() => {});
-        }
-        await this.awareness.hydrateGroupHistory(scopeId, 40).catch(() => {});
-      }),
-    );
     return scopes.map(scopeId => this.buildGroupSummary(scopeId));
   }
 
@@ -1229,12 +1227,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async getGroupDetail(scopeId: string, timelineLimit = 80) {
-    if (this.onebotState === 'open' && /^\d+$/.test(scopeId)) {
-      await this.awareness.roster.ensureFresh(scopeId, false).catch(() => {});
-    }
-    await this.awareness.hydrateGroupHistory(scopeId, Math.max(40, timelineLimit)).catch(() => {});
-
+  getGroupDetail(scopeId: string, timelineLimit = 80, beforeTs?: number) {
     const effective = this.configService.getEffectiveGroupConfig(scopeId);
     const cfg = this.configService.get();
     const summary = this.buildGroupSummary(scopeId);
@@ -1276,16 +1269,35 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       })
       .sort((a, b) => a.userId - b.userId);
 
-    const timeline = this.awareness.getTimeline(scopeId, timelineLimit).map(item => {
+    const allTimeline = this.awareness.getTimeline(scopeId, 200);
+    const filteredTimeline = beforeTs !== undefined && Number.isFinite(beforeTs)
+      ? allTimeline.filter(item => item.ts < beforeTs)
+      : allTimeline;
+    const hasMoreTimeline = filteredTimeline.length > timelineLimit;
+    const pageTimeline = filteredTimeline.slice(-timelineLimit);
+    const oldestTimelineTs = pageTimeline.length > 0 ? pageTimeline[0]!.ts : null;
+
+    const imageMsgIds: string[] = [];
+    const audioMsgIds: string[] = [];
+    const flags = pageTimeline.map(item => {
       const hasImages = item.imageCount > 0 || /\[(?:图片|商城表情)\]/u.test(item.text);
       const mayHaveAudio = /\[(?:语音|音频|文件:|合并转发)/u.test(item.text) || !item.text.trim();
-      const showMedia = !item.recalled && item.messageId && (item.kind === 'message' || item.kind === 'bot_reply');
+      const showMedia = Boolean(!item.recalled && item.messageId && (item.kind === 'message' || item.kind === 'bot_reply'));
+      if (showMedia && hasImages && item.messageId) imageMsgIds.push(item.messageId);
+      if (showMedia && mayHaveAudio && item.messageId) audioMsgIds.push(item.messageId);
+      return { hasImages, mayHaveAudio, showMedia };
+    });
+    const imageMap = this.images.getMany(scopeId, imageMsgIds);
+    const audioMap = this.audio.getMany(scopeId, audioMsgIds);
+
+    const timeline = pageTimeline.map((item, idx) => {
+      const { hasImages, mayHaveAudio, showMedia } = flags[idx]!;
       return {
         ...item,
         ...(showMedia && (hasImages || mayHaveAudio) ? {
           mediaRecognition: {
-            image: hasImages ? this.images.get(scopeId, item.messageId!) : undefined,
-            audio: mayHaveAudio ? this.audio.get(scopeId, item.messageId!) : [],
+            image: hasImages && item.messageId ? imageMap.get(item.messageId) : undefined,
+            audio: mayHaveAudio && item.messageId ? (audioMap.get(item.messageId) ?? []) : [],
           },
         } : {}),
         permissionRole: this.permission.resolveRole({
@@ -1333,6 +1345,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       members,
       digest,
       timeline,
+      hasMoreTimeline,
+      oldestTimelineTs,
       threads,
       session,
       extensions,
@@ -2207,11 +2221,21 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
 
   async listSandboxes() {
     const cfg = this.configService.get().sandbox;
-    if (!existsSync(cfg.rootDir)) {
-      return { config: cfg, items: [] };
+    const now = Date.now();
+    if (this.sandboxCache && this.sandboxCache.expiresAt > now) {
+      return this.sandboxCache.value;
     }
 
-    const entries = await readdir(cfg.rootDir, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await readdir(cfg.rootDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { config: cfg, items: [] };
+      }
+      throw error;
+    }
+
     const items = [];
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
@@ -2241,7 +2265,9 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
-    return { config: cfg, items };
+    const result = { config: cfg, items };
+    this.sandboxCache = { expiresAt: now + 15_000, value: result };
+    return result;
   }
 
   async cleanupSandboxTmp(scopeId: string) {
@@ -2249,16 +2275,23 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException('scopeId is required');
     }
     const removed = await this.sandbox.workspaces.cleanupTmp(scopeId, 0);
+    this.sandboxCache = undefined;
     return { scopeId, removed };
   }
 
   async readAuditLogs(query: { date?: string; kind?: string; limit?: number }) {
     const auditDir = this.configService.get().permissions.auditDir;
-    if (!existsSync(auditDir)) {
-      return { auditDir, availableDates: [], selectedDate: null, events: [] };
+    let dirNames: string[];
+    try {
+      dirNames = await readdir(auditDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { auditDir, availableDates: [], selectedDate: null, events: [] };
+      }
+      throw error;
     }
 
-    const files = (await readdir(auditDir))
+    const files = dirNames
       .filter(name => /^\d{4}-\d{2}-\d{2}\.jsonl$/u.test(name))
       .sort()
       .reverse();
@@ -2272,28 +2305,52 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       return { auditDir, availableDates, selectedDate: null, events: [] };
     }
 
-    const raw = await readFile(path.join(auditDir, `${selectedDate}.jsonl`), 'utf8');
     const limit = Math.max(1, Math.min(500, Number(query.limit ?? 100)));
     const events: Record<string, unknown>[] = [];
-
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        if (query.kind && parsed.kind !== query.kind) continue;
-        events.push(parsed);
-      } catch {
-        // Skip malformed lines.
+    const filePath = path.join(auditDir, `${selectedDate}.jsonl`);
+    const fh = await open(filePath, 'r');
+    try {
+      const { size } = await fh.stat();
+      const chunkSize = 64 * 1024;
+      let position = size;
+      let trailing = '';
+      while (position > 0 && events.length < limit) {
+        const readSize = Math.min(chunkSize, position);
+        position -= readSize;
+        const buf = Buffer.allocUnsafe(readSize);
+        const { bytesRead } = await fh.read(buf, 0, readSize, position);
+        const text = buf.subarray(0, bytesRead).toString('utf8') + trailing;
+        const lines = text.split('\n');
+        trailing = position > 0 ? (lines.shift() ?? '') : '';
+        for (let i = lines.length - 1; i >= 0 && events.length < limit; i -= 1) {
+          const trimmed = lines[i]!.trim();
+          if (!trimmed) continue;
+          try {
+            const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+            if (query.kind && parsed.kind !== query.kind) continue;
+            events.push(parsed);
+          } catch {
+            // Skip malformed lines.
+          }
+        }
       }
+      if (trailing.trim() && events.length < limit) {
+        try {
+          const parsed = JSON.parse(trailing.trim()) as Record<string, unknown>;
+          if (!query.kind || parsed.kind === query.kind) events.push(parsed);
+        } catch {
+          // Skip malformed trailing line.
+        }
+      }
+    } finally {
+      await fh.close();
     }
 
-    events.reverse();
     return {
       auditDir,
       availableDates,
       selectedDate,
-      events: events.slice(0, limit),
+      events,
     };
   }
 }

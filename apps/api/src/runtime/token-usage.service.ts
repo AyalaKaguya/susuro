@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   Inject,
@@ -11,18 +11,22 @@ import type { TokenUsageResponse } from '@susuro/contracts';
 import { setGatewayEmbeddingUsageListener } from '@susuro/core';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
 import {
-  parseCodexRolloutContent,
+  parseCodexRolloutChunk,
   readMemoryTraceSamples,
   TokenUsageStore,
+  type CodexRolloutParseState,
   type TokenUsageQueryOptions,
   type TokenUsageSample,
 } from './token-usage-store.js';
 
 const SYNC_THROTTLE_MS = 2_000;
+const BACKGROUND_SYNC_INTERVAL_MS = 30_000;
 
 interface FileCursor {
   readonly mtimeMs: number;
   readonly size: number;
+  readonly byteOffset: number;
+  readonly parseState: CodexRolloutParseState;
 }
 
 async function listJsonlFiles(dir: string, out: string[] = []): Promise<string[]> {
@@ -52,6 +56,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
   private memoryLastRowId = 0;
   private lastSyncAt = 0;
   private syncPromise?: Promise<void>;
+  private syncTimer?: NodeJS.Timeout;
   private unsubscribeVisionUsage?: () => void;
   private closing = false;
 
@@ -96,10 +101,18 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
     void this.syncSources(true).catch(() => {
       process.stderr.write('[susuro:tokens] initial token usage sync failed\n');
     });
+    this.syncTimer = setInterval(() => {
+      void this.syncSources(false).catch(() => {});
+    }, BACKGROUND_SYNC_INTERVAL_MS);
+    this.syncTimer.unref();
   }
 
   async onModuleDestroy(): Promise<void> {
     this.closing = true;
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = undefined;
+    }
     setGatewayEmbeddingUsageListener(undefined);
     this.unsubscribeVisionUsage?.();
     this.unsubscribeVisionUsage = undefined;
@@ -153,6 +166,10 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
     const batch: TokenUsageSample[] = [];
     const sessionsDir = this.resolveCodexSessionsDir();
     const files = await listJsonlFiles(sessionsDir);
+    const seenFiles = new Set(files);
+    for (const tracked of this.codexFileState.keys()) {
+      if (!seenFiles.has(tracked)) this.codexFileState.delete(tracked);
+    }
     const updatedFiles: Array<[string, FileCursor]> = [];
 
     for (const file of files) {
@@ -160,6 +177,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
       try {
         st = await stat(file);
       } catch {
+        this.codexFileState.delete(file);
         continue;
       }
       const prev = this.codexFileState.get(file);
@@ -167,10 +185,31 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
         continue;
       }
       try {
-        const content = await readFile(file, 'utf8');
+        const incremental = prev && st.size > prev.byteOffset;
+        const startOffset = incremental ? prev.byteOffset : 0;
+        const readLength = st.size - startOffset;
+        if (readLength <= 0) continue;
+        const fh = await open(file, 'r');
+        let chunk = '';
+        try {
+          const buf = Buffer.allocUnsafe(readLength);
+          const { bytesRead } = await fh.read(buf, 0, readLength, startOffset);
+          chunk = buf.subarray(0, bytesRead).toString('utf8');
+        } finally {
+          await fh.close();
+        }
         const relKey = path.relative(sessionsDir, file).replace(/\\/gu, '/');
-        batch.push(...parseCodexRolloutContent(relKey, content));
-        updatedFiles.push([file, { mtimeMs: st.mtimeMs, size: st.size }]);
+        const parsed = parseCodexRolloutChunk(relKey, chunk, incremental ? prev.parseState : undefined, false);
+        batch.push(...parsed.samples);
+        updatedFiles.push([
+          file,
+          {
+            mtimeMs: st.mtimeMs,
+            size: st.size,
+            byteOffset: startOffset + Buffer.byteLength(chunk, 'utf8'),
+            parseState: parsed.state,
+          },
+        ]);
       } catch {
         // Ignore transient read error if a file is mid-rotation.
       }
@@ -215,11 +254,11 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
     this.runtime.images.acknowledgeUsage(events.map(event => event.id));
   }
 
-  async getUsage(options: TokenUsageQueryOptions = {}): Promise<TokenUsageResponse> {
+  getUsage(options: TokenUsageQueryOptions = {}): TokenUsageResponse {
     if (!this.store) {
       throw new Error('Token usage store is not initialized');
     }
-    await this.syncSources();
+    // Pure read-only query; sources are synced asynchronously on the background timer.
     return this.store.query(options);
   }
 }

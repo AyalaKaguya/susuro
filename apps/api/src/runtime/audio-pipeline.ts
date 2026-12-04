@@ -189,6 +189,32 @@ export class AudioPipeline {
     })) ?? [];
   }
 
+  getMany(scope: string, messages: readonly string[]): Map<string, AudioEntry[]> {
+    const out = new Map<string, AudioEntry[]>();
+    if (!this.db || messages.length === 0) return out;
+    const unique = [...new Set(messages)];
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(`
+        SELECT message, segment, status, result FROM audio_jobs
+        WHERE scope = ? AND message IN (${placeholders})
+        ORDER BY message, segment
+      `).all(scope, ...chunk) as Array<Pick<JobRow, 'message' | 'segment' | 'status' | 'result'>>;
+      for (const row of rows) {
+        const key = String(row.message);
+        const list = out.get(key) ?? [];
+        list.push({
+          segmentIndex: row.segment,
+          status: row.status,
+          ...(row.result ? JSON.parse(row.result) as Pick<AudioEntry, 'text' | 'tags' | 'durationMs'> : {}),
+        });
+        out.set(key, list);
+      }
+    }
+    return out;
+  }
+
   subscribe(listener: (inbound: QQInbound) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);

@@ -17,6 +17,7 @@ export class ScheduledTaskService implements OnModuleInit, OnModuleDestroy {
     this.closing = false;
     this.store = new ScheduledTaskStore(path.join(this.runtime.rootDir, '.run', 'scheduled-tasks.sqlite'));
     this.store.recoverInterrupted();
+    this.store.pruneTerminal();
     this.runtime.bridge.setScheduledTaskHooks({
       enabled: scopeId => this.agentEnabled(scopeId),
       list: (scopeId, userId) => this.canAct(scopeId, userId) ? this.store?.list(scopeId, userId) ?? [] : [],

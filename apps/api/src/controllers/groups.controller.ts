@@ -28,10 +28,19 @@ export class GroupsController {
   }
 
   @Get(':scopeId')
-  async getGroup(@Param('scopeId') scopeId: string, @Query('limit') limit?: string) {
+  getGroup(
+    @Param('scopeId') scopeId: string,
+    @Query('limit') limit?: string,
+    @Query('beforeTs') beforeTs?: string,
+  ) {
     const raw = limit ? Number(limit) : 80;
     const clamped = Number.isFinite(raw) ? Math.max(10, Math.min(200, Math.floor(raw))) : 80;
-    return await this.runtime.getGroupDetail(scopeId, clamped);
+    const parsedBefore = beforeTs !== undefined && beforeTs !== '' ? Number(beforeTs) : undefined;
+    return this.runtime.getGroupDetail(
+      scopeId,
+      clamped,
+      parsedBefore !== undefined && Number.isFinite(parsedBefore) ? parsedBefore : undefined,
+    );
   }
 
   @Get(':scopeId/messages/:messageId/media')
