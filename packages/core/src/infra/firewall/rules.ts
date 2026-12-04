@@ -7,7 +7,7 @@ export interface NamedRegexRule {
 }
 
 export function redactKnownIdentities(text: string, ids: ReadonlySet<string>): string {
-  return text.replace(/(?<!\d)-?\d+(?!\d)|(?<![\w:.-])[a-zA-Z][\w:-]*(?![\w:.-])/gu, token => {
+  return text.replace(/(?<!\d)-?\d+(?!\d)|(?<![\w-])[a-zA-Z][\w:-]*(?![\w-])/gu, token => {
     if (ids.has(token) || (token.startsWith('-') && ids.has(token.slice(1)))) return '[已隐藏编号]';
     // A word token can contain a number after a prefix, e.g. QQ:123456.
     if (/^[a-zA-Z]/u.test(token)) {

@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { OpaqueIdMapper } from '../../bridge/opaque-ids.js';
 import { normalizeEntityKey } from './graph-merger.js';
-import { isIdentityAlias, normalizePersonName } from './identities.js';
+import { entityEmbeddingText, isIdentityAlias, normalizePersonName } from './identities.js';
+import { archivedPersonNames, planGraphIdentityCleanup, type IdentityCleanupOptions, type IdentityCleanupRunReport } from './identity-cleanup.js';
 import {
   personWindowStart, summarizePersonMessages,
   type ArchiveSearchOptions, type ArchiveSearchResult, type PersonDossier, type PersonDossierOptions,
@@ -43,7 +45,7 @@ import type {
   MemoryTraceSummary,
   MemoryWindowStrategy,
 } from './types.js';
-import { SqliteVectorIndex } from './vector-index.js';
+import { localDeterministicEmbed, SqliteVectorIndex } from './vector-index.js';
 
 export interface MemoryPendingSummary {
   readonly pendingMessages: number;
@@ -306,6 +308,7 @@ export class MemoryConsolidationStore {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_episodes_run_batch ON memory_episodes(run_id, batch_id);
+      CREATE INDEX IF NOT EXISTS idx_episodes_run_importance ON memory_episodes(run_id, importance DESC, end_ts DESC, id);
 
       CREATE TABLE IF NOT EXISTS memory_discarded (
         id TEXT PRIMARY KEY,
@@ -572,7 +575,7 @@ export class MemoryConsolidationStore {
       SELECT ep.* FROM memory_episodes ep
       WHERE ep.run_id = ? ${opts.afterTs !== undefined ? 'AND ep.end_ts >= ?' : ''} AND EXISTS (
         SELECT 1 FROM json_each(ep.evidence_ids_json) evidence
-        JOIN memory_raw_messages m ON m.dataset_id = ? AND m.msg_id = evidence.value
+        CROSS JOIN memory_raw_messages m ON m.dataset_id = ? AND m.msg_id = evidence.value
         WHERE m.sender_id = ? ${opts.afterTs !== undefined ? 'AND m.timestamp >= ?' : ''}
       ) ORDER BY ep.importance DESC, ep.end_ts DESC, ep.id LIMIT ?
     `).all(runId, ...(opts.afterTs !== undefined ? [opts.afterTs] : []), this.archiveDatasetId(runId), userId,
@@ -584,12 +587,15 @@ export class MemoryConsolidationStore {
       ORDER BY mention_count DESC, entity_id
     `).all(runId, userId).map(mapEntityRow) : [];
     const personIds = new Set(personEntities.map(entity => entity.entityId));
+    const boundIds = [...personIds];
+    const placeholders = boundIds.map(() => '?').join(',');
     const relationRows = personIds.size ? this.db.prepare(`
-      SELECT DISTINCT r.* FROM memory_entities e
-      JOIN memory_relations r ON r.run_id = e.run_id AND (r.source_entity_id = e.entity_id OR r.target_entity_id = e.entity_id)
-      WHERE e.run_id = ? AND e.external_id = ? AND e.entity_type = 'Person' AND r.confidence >= 0.65
-      ORDER BY r.confidence DESC, r.weight DESC, r.relation_id
-    `).all(runId, userId).map(mapRelationRow) : [];
+      SELECT * FROM memory_relations WHERE run_id = ? AND source_entity_id IN (${placeholders}) AND confidence >= 0.65
+      UNION
+      SELECT * FROM memory_relations WHERE run_id = ? AND target_entity_id IN (${placeholders}) AND confidence >= 0.65
+      ORDER BY confidence DESC, weight DESC, relation_id
+    `)
+      .all(runId, ...boundIds, runId, ...boundIds).map(mapRelationRow) : [];
     const otherId = (relation: MemoryRelationRecord) => personIds.has(relation.sourceEntityId) ? relation.targetEntityId : relation.sourceEntityId;
     const neighborIds = [...new Set(relationRows.map(otherId))];
     const targetNames = new Set(personEntities.flatMap(entity => [entity.canonicalName, ...entity.aliases])
@@ -621,7 +627,7 @@ export class MemoryConsolidationStore {
     })), userId);
   }
 
-  listPersonIdentityHints(runId: string): PersonIdentityHint[] {
+  listPersonIdentityHints(runId: string, userId?: string): PersonIdentityHint[] {
     const grouped = new Map<string, {
       names: Set<string>; aliases: Set<string>; archiveMessageCount: number; lastMessageAt: number | null; profileCount: number;
     }>();
@@ -634,10 +640,12 @@ export class MemoryConsolidationStore {
       const name = normalizePersonName(raw);
       if (name && name !== '成员' && name !== '未知成员' && !isIdentityAlias(name)) names.add(name);
     };
+    const exact = userId === undefined ? [] : [userId];
     const rawNames = this.db.prepare(`
       SELECT sender_id, sender_name, count(*) AS count, max(timestamp) AS last_at
-      FROM memory_raw_messages WHERE dataset_id = ? GROUP BY sender_id, sender_name ORDER BY last_at DESC, sender_name
-    `).all(this.archiveDatasetId(runId));
+      FROM memory_raw_messages WHERE dataset_id = ? ${exact.length ? 'AND sender_id = ?' : ''}
+      GROUP BY sender_id, sender_name ORDER BY last_at DESC, sender_name
+    `).all(this.archiveDatasetId(runId), ...exact);
     for (const row of rawNames) {
       const hint = get(String(row.sender_id));
       addName(hint.names, String(row.sender_name));
@@ -646,16 +654,18 @@ export class MemoryConsolidationStore {
     }
     for (const row of this.db.prepare(`
       SELECT person_id, person_name, count(*) AS count, max(updated_at) AS last_update
-      FROM memory_profile_snapshots WHERE run_id = ? GROUP BY person_id, person_name ORDER BY last_update DESC, person_name
-    `).all(runId)) {
+      FROM memory_profile_snapshots WHERE run_id = ? ${exact.length ? 'AND person_id = ?' : ''}
+      GROUP BY person_id, person_name ORDER BY last_update DESC, person_name
+    `).all(runId, ...exact)) {
       const hint = get(String(row.person_id));
       hint.profileCount += Number(row.count);
       addName(hint.names, String(row.person_name));
     }
     for (const row of this.db.prepare(`
       SELECT external_id, canonical_name, aliases_json FROM memory_entities
-      WHERE run_id = ? AND entity_type = 'Person' AND external_id IS NOT NULL ORDER BY mention_count DESC, entity_id
-    `).all(runId)) {
+      WHERE run_id = ? AND entity_type = 'Person' AND external_id IS NOT NULL ${exact.length ? 'AND external_id = ?' : ''}
+      ORDER BY mention_count DESC, entity_id
+    `).all(runId, ...exact)) {
       const hint = get(String(row.external_id));
       for (const name of [String(row.canonical_name), ...parseJsonArray(row.aliases_json)]) addName(hint.aliases, name);
     }
@@ -666,6 +676,125 @@ export class MemoryConsolidationStore {
 
   close(): void {
     this.db.close();
+  }
+
+  async sanitizeMemoryIdentities(options: IdentityCleanupOptions = {}): Promise<IdentityCleanupRunReport[]> {
+    const dataVersion = () => Number(this.db.prepare('PRAGMA data_version').get()?.data_version);
+    const totalChanges = () => Number(this.db.prepare('SELECT total_changes() AS count').get()?.count);
+    const startingVersion = dataVersion();
+    const startingChanges = totalChanges();
+    const runs = this.listRuns();
+    if (options.runId && !runs.some(run => run.runId === options.runId)) throw new Error('Memory run was not found');
+    const groups = runs.flatMap(run => /^scope:[1-9]\d*$/u.test(run.runId) ? [run.runId.slice(6)] : []);
+    const now = new Date().toISOString();
+    const plans = runs.filter(run => !options.runId || run.runId === options.runId).map(run => {
+      const { runId } = run;
+      const messages = this.getDatasetMessages(run.datasetId);
+      const names = archivedPersonNames(messages);
+      const entities = this.db.prepare('SELECT * FROM memory_entities WHERE run_id = ? ORDER BY entity_id').all(runId).map(mapEntityRow);
+      const relations = this.db.prepare('SELECT * FROM memory_relations WHERE run_id = ? ORDER BY relation_id').all(runId).map(mapRelationRow);
+      const profileSnapshots = this.db.prepare('SELECT * FROM memory_profile_snapshots WHERE run_id = ?').all(runId).map(mapProfileSnapshot);
+      const hasArchivedConflicts = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'memory_identity_cleanup_archive'").get();
+      const previousConflicts = hasArchivedConflicts ? this.db.prepare(`
+        SELECT payload_json FROM memory_identity_cleanup_archive WHERE run_id = ? AND kind = 'entity'
+      `).all(runId).flatMap(row => {
+        const payload = JSON.parse(String(row.payload_json)) as { original?: MemoryEntityRecord; unassignedIds?: string[] };
+        return payload.original && payload.unassignedIds ? [payload.original] : [];
+      }) : [];
+      const graph = planGraphIdentityCleanup({ entities, relations, messages, namesByUser: names, profileSnapshots, previousConflicts, now });
+      const nameFix = (row: Record<string, unknown>) => {
+        const old = String(row.person_name);
+        const cleaned = normalizePersonName(old);
+        return (cleaned && !isIdentityAlias(cleaned) ? cleaned : undefined) ?? names.get(String(row.person_id))?.[0] ?? '成员';
+      };
+      const profiles = profileSnapshots.flatMap(row => {
+        const name = nameFix({ person_name: row.personName, person_id: row.personId });
+        return name !== row.personName ? [{ personId: row.personId, field: row.field, name }] : [];
+      });
+      const diffs = this.db.prepare('SELECT id, person_id, person_name FROM memory_profile_diffs WHERE run_id = ?').all(runId)
+        .flatMap(row => {
+          const name = nameFix(row);
+          return name !== row.person_name ? [{ id: String(row.id), name }] : [];
+        });
+      const vectors = this.db.prepare("SELECT item_id, dims FROM memory_vectors WHERE run_id = ? AND kind = 'entity'").all(runId);
+      const dimensions = new Map<number, number>();
+      const indexed = new Set(vectors.map(row => String(row.item_id)));
+      for (const row of vectors) {
+        const dims = Number(row.dims);
+        dimensions.set(dims, (dimensions.get(dims) ?? 0) + 1);
+      }
+      const expectedDims = [...dimensions].sort((a, b) => b[1] - a[1])[0]?.[0];
+      const changed = new Set(graph.vectorEntities.map(row => row.entityId));
+      const oldById = new Map(entities.map(row => [row.entityId, row]));
+      const reindex = graph.entities.filter(row => changed.has(row.entityId) || (!indexed.has(row.entityId) && oldById.get(row.entityId) !== row));
+      const dropVectors = graph.removedEntityIds.filter(id => indexed.has(id));
+      const mapper = new OpaqueIdMapper(runId.replace(/^scope:/u, ''), 0);
+      mapper.registerSensitiveGroupIds(groups);
+      mapper.registerSensitiveUserIds(messages.map(row => row.sender_id));
+      mapper.registerSensitiveMessageIds(messages.flatMap(row => row.reply_to ? [row.msg_id, row.reply_to] : [row.msg_id]));
+      const report: IdentityCleanupRunReport = {
+        runId, ...graph.report,
+        profileNames: profiles.length, profileDiffNames: diffs.length,
+        vectorsRebuilt: reindex.length, vectorsRemoved: dropVectors.length,
+        personEntitiesBefore: entities.filter(row => row.entityType === 'Person').length,
+        personEntitiesAfter: graph.entities.filter(row => row.entityType === 'Person').length,
+      };
+      return { run, profiles, diffs, graph, reindex, expectedDims, dropVectors, mapper, report,
+        graphChanged: graph.entities.some(row => oldById.get(row.entityId) !== row) || graph.removedEntityIds.length > 0 };
+    });
+    const report = plans.map(plan => plan.report);
+    const changedPlans = plans.filter(plan => plan.graphChanged || plan.profiles.length || plan.diffs.length);
+    if (options.dryRun || !changedPlans.length) return report;
+
+    const results = await Promise.all(changedPlans.map(async plan => {
+      const model = plan.run.embeddingModel ?? 'local-bigram-128d';
+      const texts = plan.reindex.map(row => plan.mapper.sanitizeText(entityEmbeddingText(row.canonicalName, row.aliases, row.description)));
+      const vectors: Float32Array[] = [];
+      for (let offset = 0; offset < texts.length; offset += 8) {
+        const inputs = texts.slice(offset, offset + 8);
+        const batch = model === 'local-bigram-128d' || plan.run.mode === 'mock'
+          ? inputs.map(value => localDeterministicEmbed(value, plan.expectedDims ?? 128))
+          : await options.embed?.({ model, texts: inputs });
+        if (!batch || batch.length !== inputs.length || batch.some(vec => !vec.length
+          || vec.length !== (plan.expectedDims ?? batch[0]!.length) || !vec.every(Number.isFinite))) {
+          throw new Error(`Identity cleanup requires valid ${model} vectors matching the run index`);
+        }
+        vectors.push(...batch);
+      }
+      return { plan, vectors };
+    }));
+
+    this.runInTransaction(() => {
+      if (dataVersion() !== startingVersion || totalChanges() !== startingChanges) {
+        throw new Error('Memory changed while cleanup was preparing. Stop writers and rerun the dry-run.');
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS memory_identity_cleanup_archive (
+          run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('entity', 'relation')),
+          item_id TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          archived_at TEXT NOT NULL,
+          PRIMARY KEY (run_id, kind, item_id)
+        );
+      `);
+      const updateSnapshot = this.db.prepare('UPDATE memory_profile_snapshots SET person_name = ? WHERE run_id = ? AND person_id = ? AND field = ?');
+      const updateDiff = this.db.prepare('UPDATE memory_profile_diffs SET person_name = ? WHERE run_id = ? AND id = ?');
+      const archive = this.db.prepare('INSERT OR IGNORE INTO memory_identity_cleanup_archive VALUES (?, ?, ?, ?, ?)');
+      for (const { plan, vectors } of results) {
+        const { runId } = plan.run;
+        for (const row of plan.profiles) updateSnapshot.run(row.name, runId, row.personId, row.field);
+        for (const row of plan.diffs) updateDiff.run(row.name, runId, row.id);
+        if (plan.graphChanged) this.writeGraphStage(runId, plan.graph.entities, plan.graph.relations);
+        for (const row of plan.graph.archived) archive.run(runId, row.kind, row.id, JSON.stringify(row.payload), now);
+        for (const entityId of plan.dropVectors) this.vectorIndex.deleteItem(runId, 'entity', entityId);
+        for (const [index, row] of plan.reindex.entries()) {
+          const preview = plan.mapper.sanitizeText(`${row.canonicalName} [${row.entityType}] ${row.aliases.join('/')}`);
+          this.vectorIndex.upsert(runId, 'entity', row.entityId, vectors[index]!, preview);
+        }
+      }
+    });
+    return report;
   }
 
   private runInTransaction<T>(fn: () => T): T {
@@ -1750,93 +1879,99 @@ export class MemoryConsolidationStore {
     entities: readonly MemoryEntityRecord[],
     relations: readonly MemoryRelationRecord[],
   ): void {
-    this.runInTransaction(() => {
-      const upsertEnt = this.db.prepare(`
-        INSERT INTO memory_entities (
-          run_id, entity_id, canonical_name, entity_type, external_id, aliases_json, description,
-          first_batch_id, last_batch_id, mention_count, evidence_ids_json, reason, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(run_id, entity_id) DO UPDATE SET
-          canonical_name = excluded.canonical_name,
-          entity_type = excluded.entity_type,
-          external_id = excluded.external_id,
-          aliases_json = excluded.aliases_json,
-          description = excluded.description,
-          first_batch_id = excluded.first_batch_id,
-          last_batch_id = excluded.last_batch_id,
-          mention_count = excluded.mention_count,
-          evidence_ids_json = excluded.evidence_ids_json,
-          reason = excluded.reason,
-          updated_at = excluded.updated_at
-      `);
-      const nextEntityIds = new Set<string>();
-      for (const e of entities) {
-        nextEntityIds.add(e.entityId);
-        upsertEnt.run(
-          runId,
-          e.entityId,
-          e.canonicalName,
-          e.entityType,
-          e.externalId ?? null,
-          JSON.stringify(e.aliases),
-          e.description,
-          e.firstBatchId,
-          e.lastBatchId,
-          e.mentionCount,
-          JSON.stringify(e.evidenceIds),
-          e.reason,
-          e.updatedAt,
-        );
-      }
-      const existingEntityIds = (this.db.prepare('SELECT entity_id FROM memory_entities WHERE run_id = ?').all(runId) as Array<{ entity_id: string }>)
-        .map(r => String(r.entity_id));
-      const delEnt = this.db.prepare('DELETE FROM memory_entities WHERE run_id = ? AND entity_id = ?');
-      for (const id of existingEntityIds) {
-        if (!nextEntityIds.has(id)) delEnt.run(runId, id);
-      }
+    this.runInTransaction(() => this.writeGraphStage(runId, entities, relations));
+  }
 
-      const upsertRel = this.db.prepare(`
-        INSERT INTO memory_relations (
-          run_id, relation_id, source_entity_id, predicate, target_entity_id,
-          confidence, weight, first_batch_id, last_batch_id, evidence_ids_json, reason, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(run_id, relation_id) DO UPDATE SET
-          source_entity_id = excluded.source_entity_id,
-          predicate = excluded.predicate,
-          target_entity_id = excluded.target_entity_id,
-          confidence = excluded.confidence,
-          weight = excluded.weight,
-          first_batch_id = excluded.first_batch_id,
-          last_batch_id = excluded.last_batch_id,
-          evidence_ids_json = excluded.evidence_ids_json,
-          reason = excluded.reason,
-          updated_at = excluded.updated_at
-      `);
-      const nextRelationIds = new Set<string>();
-      for (const r of relations) {
-        nextRelationIds.add(r.relationId);
-        upsertRel.run(
-          runId,
-          r.relationId,
-          r.sourceEntityId,
-          r.predicate,
-          r.targetEntityId,
-          r.confidence,
-          r.weight,
-          r.firstBatchId,
-          r.lastBatchId,
-          JSON.stringify(r.evidenceIds),
-          r.reason,
-          r.updatedAt,
-        );
-      }
-      const existingRelIds = (this.db.prepare('SELECT relation_id FROM memory_relations WHERE run_id = ?').all(runId) as Array<{ relation_id: string }>)
-        .map(r => String(r.relation_id));
-      const delRel = this.db.prepare('DELETE FROM memory_relations WHERE run_id = ? AND relation_id = ?');
-      for (const id of existingRelIds) {
-        if (!nextRelationIds.has(id)) delRel.run(runId, id);
-      }
-    });
+  private writeGraphStage(
+    runId: string,
+    entities: readonly MemoryEntityRecord[],
+    relations: readonly MemoryRelationRecord[],
+  ): void {
+    const upsertEnt = this.db.prepare(`
+      INSERT INTO memory_entities (
+        run_id, entity_id, canonical_name, entity_type, external_id, aliases_json, description,
+        first_batch_id, last_batch_id, mention_count, evidence_ids_json, reason, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id, entity_id) DO UPDATE SET
+        canonical_name = excluded.canonical_name,
+        entity_type = excluded.entity_type,
+        external_id = excluded.external_id,
+        aliases_json = excluded.aliases_json,
+        description = excluded.description,
+        first_batch_id = excluded.first_batch_id,
+        last_batch_id = excluded.last_batch_id,
+        mention_count = excluded.mention_count,
+        evidence_ids_json = excluded.evidence_ids_json,
+        reason = excluded.reason,
+        updated_at = excluded.updated_at
+    `);
+    const nextEntityIds = new Set<string>();
+    for (const e of entities) {
+      nextEntityIds.add(e.entityId);
+      upsertEnt.run(
+        runId,
+        e.entityId,
+        e.canonicalName,
+        e.entityType,
+        e.externalId ?? null,
+        JSON.stringify(e.aliases),
+        e.description,
+        e.firstBatchId,
+        e.lastBatchId,
+        e.mentionCount,
+        JSON.stringify(e.evidenceIds),
+        e.reason,
+        e.updatedAt,
+      );
+    }
+    const existingEntityIds = (this.db.prepare('SELECT entity_id FROM memory_entities WHERE run_id = ?').all(runId) as Array<{ entity_id: string }>)
+      .map(r => String(r.entity_id));
+    const delEnt = this.db.prepare('DELETE FROM memory_entities WHERE run_id = ? AND entity_id = ?');
+    for (const id of existingEntityIds) {
+      if (!nextEntityIds.has(id)) delEnt.run(runId, id);
+    }
+
+    const upsertRel = this.db.prepare(`
+      INSERT INTO memory_relations (
+        run_id, relation_id, source_entity_id, predicate, target_entity_id,
+        confidence, weight, first_batch_id, last_batch_id, evidence_ids_json, reason, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(run_id, relation_id) DO UPDATE SET
+        source_entity_id = excluded.source_entity_id,
+        predicate = excluded.predicate,
+        target_entity_id = excluded.target_entity_id,
+        confidence = excluded.confidence,
+        weight = excluded.weight,
+        first_batch_id = excluded.first_batch_id,
+        last_batch_id = excluded.last_batch_id,
+        evidence_ids_json = excluded.evidence_ids_json,
+        reason = excluded.reason,
+        updated_at = excluded.updated_at
+    `);
+    const nextRelationIds = new Set<string>();
+    for (const r of relations) {
+      nextRelationIds.add(r.relationId);
+      upsertRel.run(
+        runId,
+        r.relationId,
+        r.sourceEntityId,
+        r.predicate,
+        r.targetEntityId,
+        r.confidence,
+        r.weight,
+        r.firstBatchId,
+        r.lastBatchId,
+        JSON.stringify(r.evidenceIds),
+        r.reason,
+        r.updatedAt,
+      );
+    }
+    const existingRelIds = (this.db.prepare('SELECT relation_id FROM memory_relations WHERE run_id = ?').all(runId) as Array<{ relation_id: string }>)
+      .map(r => String(r.relation_id));
+    const delRel = this.db.prepare('DELETE FROM memory_relations WHERE run_id = ? AND relation_id = ?');
+    for (const id of existingRelIds) {
+      if (!nextRelationIds.has(id)) delRel.run(runId, id);
+    }
   }
 
   saveSocialStage(

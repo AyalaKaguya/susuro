@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { ONEBOT_MAX_MESSAGE_SEGMENTS, type QQInbound } from '@susuro/core';
+import { ONEBOT_MAX_MESSAGE_SEGMENTS, OpaqueIdMapper, type QQInbound } from '@susuro/core';
 import type { AudioEntry } from './audio-pipeline.js';
 import { MemoryLabService } from './memory-lab.service.js';
 import type { SusuroRuntimeService } from './susuro-runtime.service.js';
@@ -16,6 +16,7 @@ test('late audio enters memory under its original message and failed audio stays
   const imageResults = new Map<string, { status: 'ready'; text: string }>();
   let imageMemoryRegistrations = 0;
   const scopeId = '123';
+  const mapper = new OpaqueIdMapper(scopeId, 24);
   const runtime = {
     rootDir,
     audio: {
@@ -51,10 +52,7 @@ test('late audio enters memory under its original message and failed audio stays
       setMemoryRecallProvider: () => {},
       contextStore: {
         isMessageRecalled: () => false,
-        getMapper: () => ({
-          toMsgRef: (id: string) => `test-ref-${id}`,
-          sanitizeText: (text: string) => text,
-        }),
+        getMapper: () => mapper,
       },
     },
     configService: {
@@ -112,7 +110,7 @@ test('late audio enters memory under its original message and failed audio stays
     assert.equal(first[0]?.msg_id, '1');
     assert.match(first[0]?.content ?? '', /测试群音频/);
     assert.equal(memory.listScopeAudio(scopeId, '背景音乐').messages[0]?.message.sender_name, '测试成员');
-    assert.match((await memory.recallForConversation({ scopeId, query: '测试群音频' }))?.formattedSection ?? '', /test-ref-1/);
+    assert.match((await memory.recallForConversation({ scopeId, query: '测试群音频' }))?.formattedSection ?? '', /\bm1\b/u);
 
     const failed = { ...inbound, messageId: '2' };
     await memory.ingestHistoricalAudio(failed);

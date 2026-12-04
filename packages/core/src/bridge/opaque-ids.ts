@@ -35,6 +35,7 @@ class BoundedBiMap<K, V> {
 export interface OpaqueUserPersistence {
   getOrCreateOpaqueUserRef(scopeId: string, userId: string): string;
   resolveOpaqueUserId(scopeId: string, userRef: string): string | undefined;
+  listOpaqueUsers?(scopeId: string): readonly { readonly userId: string; readonly userRef: string }[];
 }
 
 /**
@@ -58,11 +59,11 @@ export class OpaqueIdMapper {
     readonly botId: number,
     options?: { readonly persistence?: OpaqueUserPersistence; readonly messageCapacity?: number },
   ) {
-    this.persistence = options?.persistence;
     this.messages = new BoundedBiMap(options?.messageCapacity ?? 2000);
     if (botId > 0) this.registerSensitiveUserIds([botId]);
     if (scopeId.startsWith('private:')) this.registerSensitiveUserIds([scopeId.slice(8)]);
     else this.registerSensitiveGroupIds([scopeId.replace(/^scope:/u, '')]);
+    this.setUserPersistence(options?.persistence);
   }
 
   setUserPersistence(persistence?: OpaqueUserPersistence): void {
@@ -70,6 +71,10 @@ export class OpaqueIdMapper {
     this.persistence = persistence;
     this.users = new BoundedBiMap(5000);
     this.userSeq = 0;
+    for (const { userId, userRef } of persistence?.listOpaqueUsers?.(this.scopeId) ?? []) {
+      this.registerSensitiveUserIds([userId]);
+      this.users.set(userId, userRef);
+    }
   }
 
   registerSensitiveUserIds(ids: Iterable<string | number>): void {
@@ -108,7 +113,14 @@ export class OpaqueIdMapper {
     const normalized = ref.trim();
     if (normalized === 'bot' && this.botId > 0) return String(this.botId);
     if (!/^u[1-9]\d*$/u.test(normalized)) return undefined;
-    return this.users.getByValue(normalized) ?? this.persistence?.resolveOpaqueUserId(this.scopeId, normalized);
+    const cached = this.users.getByValue(normalized);
+    if (cached) return cached;
+    const stored = this.persistence?.resolveOpaqueUserId(this.scopeId, normalized);
+    if (stored) {
+      this.registerSensitiveUserIds([stored]);
+      this.users.set(stored, normalized);
+    }
+    return stored;
   }
 
   resolveUserId(ref: string): number | undefined {
@@ -190,7 +202,7 @@ export class OpaqueIdMapper {
     });
     // Imported and derived message IDs may contain letters. Check complete tokens and
     // prefer an already issued handle when its spelling coincides with a source ID.
-    out = out.replace(/(?<![\w:.-])[a-zA-Z0-9_-]+(?:(?:[:.])[a-zA-Z0-9_-]+)*(?![\w:.-])/gu, id =>
+    out = out.replace(/(?<![\w-])[a-zA-Z0-9_-]+(?:[:.][a-zA-Z0-9_-]+)*(?![\w-])/gu, id =>
       this.sensitiveMessages.has(id) && !/^-?\d+$/u.test(id) && !this.resolveMessageId(id)
         ? this.toMsgRef(id) : id);
 

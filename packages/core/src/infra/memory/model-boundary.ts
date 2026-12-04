@@ -26,7 +26,7 @@ export class MemoryModelBoundary {
     this.realMessages = new Map(all.map(row => [row.msg_id, row]));
     // Allocate batch evidence handles in message order, then allocate quote handles.
     for (const row of [...messages, ...Object.values(replies)]) this.mapper.toMsgRef(row.msg_id);
-    for (const row of all) {
+    for (const row of [...messages, ...Object.values(replies)]) {
       this.userRef(row.sender_id);
       if (row.reply_to) this.mapper.toMsgRef(row.reply_to);
     }
@@ -45,7 +45,8 @@ export class MemoryModelBoundary {
   text = (text: string): string => this.mapper.sanitizeText(text);
 
   private name(name: string): string {
-    return normalizePersonName(this.text(normalizePersonName(name))) || '成员';
+    const cleaned = normalizePersonName(this.text(normalizePersonName(name)));
+    return cleaned && !isIdentityAlias(cleaned) ? cleaned : '成员';
   }
 
   private userRef(realId: string): string {

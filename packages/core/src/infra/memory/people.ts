@@ -130,7 +130,7 @@ export function summarizePersonMessages(rows: readonly {
   const divide = (n: number, by: number) => by ? Math.round(n / by * 10000) / 10000 : 0;
   const countRatio = (count: number) => ({ count, ratio: divide(count, total) });
   const rankedPhrases = [...phrases].filter(([, count]) => count > 1)
-    .sort(([a, ac], [b, bc]) => bc - ac || b.length - a.length || a.localeCompare(b, 'zh'));
+    .sort(([a, ac], [b, bc]) => bc - ac || b.length - a.length || (a < b ? -1 : 1));
   const frequentPhrases: Array<{ phrase: string; count: number }> = [];
   for (const [phrase, count] of rankedPhrases) {
     if (frequentPhrases.some(selected => selected.count === count && selected.phrase.startsWith(phrase))) continue;

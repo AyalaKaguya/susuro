@@ -165,6 +165,10 @@ export class SqliteVectorIndex {
     this.deleteRunStmt.run(runId);
   }
 
+  deleteItem(runId: string, kind: VectorKind, itemId: string): void {
+    this.db.prepare('DELETE FROM memory_vectors WHERE run_id = ? AND kind = ? AND item_id = ?').run(runId, kind, itemId);
+  }
+
   searchTopK(
     runId: string,
     kind: VectorKind,

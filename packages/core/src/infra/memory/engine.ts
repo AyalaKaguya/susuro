@@ -3,7 +3,7 @@ import type { z } from 'zod';
 import { OpaqueIdMapper } from '../../bridge/opaque-ids.js';
 import { gatewayChatCompletion, gatewayCreateEmbeddings, type GatewayChatMessage } from '../gateway/client.js';
 import { wrapEmbeddingAdapterWithCache } from './embedding-cache.js';
-import { isIdentityAlias, normalizePersonName } from './identities.js';
+import { entityEmbeddingText, isIdentityAlias, normalizePersonName } from './identities.js';
 import { MemoryModelBoundary } from './model-boundary.js';
 import type { MemoryRecallFocus } from './people.js';
 import { mergeGraphExtraction, type VectorEntityCandidate } from './graph-merger.js';
@@ -627,9 +627,6 @@ export class MemoryConsolidationEngine {
     this.store.updateBatchStatus(runId, batch.batchId, 'running', null);
 
     try {
-      const entityEmbeddingText = (name: string, aliases: readonly string[], description: string) =>
-        `${name} ${aliases.join(' ')} ${description}`.trim().replace(/\s+/gu, ' ');
-
       const getGraphState = () => (
         useWorkingSet
           ? { entities: options.workingSet!.entities, relations: options.workingSet!.relations }

@@ -221,6 +221,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     this.runtime.bridge.setChatIdentityHooks?.({
       getOrCreateOpaqueUserRef: (scopeId, userId) => store.getOrCreateOpaqueUserRef(scopeId, userId),
       resolveOpaqueUserId: (scopeId, userRef) => store.resolveOpaqueUserId(scopeId, userRef),
+      listOpaqueUsers: scopeId => store.listOpaqueUsers(scopeId),
       knownIds: scopeId => {
         let ids = this.archivedIdentityCache.get(scopeId);
         if (!ids) {
@@ -389,7 +390,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const runId = this.runIdForScope(scopeId);
     const afterTs = personWindowStart(options.windowDays);
     return {
-      identity: this.getPersonIdentityHints(scopeId).find(hint => hint.userId === userId),
+      identity: this.identityHintCache.get(scopeId)?.find(hint => hint.userId === userId)
+        ?? store.listPersonIdentityHints(runId, userId)[0],
       dossier: store.queryPersonDossier(runId, userId, {
         episodeLimit: options.includeEpisodes ? 8 : 0,
         relationLimit: options.includeRelations ? 16 : 0,

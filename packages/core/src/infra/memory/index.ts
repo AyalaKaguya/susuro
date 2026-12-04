@@ -1,4 +1,5 @@
 export * from './types.js';
+export type { IdentityCleanupOptions, IdentityCleanupRunReport } from './identity-cleanup.js';
 export {
   personWindowStart,
   type ArchiveSearchOptions, type ArchiveSearchResult, type MemoryRecallFocus,
