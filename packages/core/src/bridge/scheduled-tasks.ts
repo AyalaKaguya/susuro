@@ -9,7 +9,6 @@ export interface ScheduleTaskInput {
   readonly id?: string;
   readonly title: string;
   readonly dueAt: number;
-  readonly claimToken?: string;
 }
 
 export interface ScheduledTaskHooks {
@@ -20,15 +19,12 @@ export interface ScheduledTaskHooks {
 }
 
 export interface ScheduledTaskWake {
-  readonly kind: 'candidate' | 'due';
   readonly id: string;
   readonly scopeId: string;
   readonly userId: number;
   readonly title: string;
   readonly dueAt: number | null;
   readonly expiresAt?: number;
-  readonly evidence?: string;
-  readonly claimToken?: string;
 }
 
-export type ScheduledTaskWakeResult = 'sent' | 'handled' | 'skipped' | 'unavailable' | 'uncertain';
+export type ScheduledTaskWakeResult = 'sent' | 'skipped' | 'unavailable' | 'uncertain';

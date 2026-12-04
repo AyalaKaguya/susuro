@@ -3,7 +3,7 @@ import { faceIdToName } from './qq-faces.js';
 
 export type RecordData = Record<string, unknown>;
 export type QQSegment = { type: string; data: RecordData };
-export type QQSendSegment = { type: 'text' | 'at' | 'reply' | 'face' | 'image'; data: Record<string, string> };
+export type QQSendSegment = { type: 'text' | 'at' | 'reply' | 'face' | 'image' | 'record'; data: Record<string, string> };
 
 export type QQSenderRole = 'owner' | 'admin' | 'member';
 

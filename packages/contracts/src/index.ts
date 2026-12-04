@@ -109,6 +109,7 @@ export interface GatewayModelConfig {
   readonly memory?: GatewayModelSelection;
   readonly vision?: GatewayModelSelection;
   readonly asr?: { readonly base_url: string };
+  readonly tts?: { readonly base_url: string; readonly model: string; readonly voice: string };
   readonly providers?: Readonly<Record<string, GatewayModelProvider>>;
 }
 

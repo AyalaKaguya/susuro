@@ -182,7 +182,7 @@ function FirewallStageContent() {
             ) : currentDescriptor.stageId === 'memory_ingest' ? (
               <div className="space-y-4">
                 <p className="text-sm text-muted-foreground">
-                  位于「07 协议匹配」之后、「09 群聊特定提示词 / 10 输入重写」之前。通过准入与内容安全检查的群聊消息可在重写前入库。可分别控制记忆摄取、主动召回、梳理后发现待办，以及主 Agent 的后台唤醒和群内任务工具。
+                  位于「07 协议匹配」之后、「09 群聊特定提示词 / 10 输入重写」之前。通过准入与内容安全检查的群聊消息可在重写前入库。可分别控制记忆摄取、自动梳理、主动召回和用户请求的定时提醒。
                 </p>
                 <FirewallStageEditor
                   key={`${effectiveScope}:memory_ingest`}

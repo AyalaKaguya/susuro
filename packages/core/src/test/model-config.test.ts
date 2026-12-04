@@ -273,6 +273,29 @@ test('audio transcription accepts a local HTTP origin in the gateway model confi
   }
 });
 
+test('speech synthesis settings survive TOML parsing and reject invalid endpoints and identities', () => {
+  const tts = {
+    base_url: 'http://127.0.0.1:18085',
+    model: 'Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice',
+    voice: 'susuro',
+  };
+  const asr = { base_url: 'http://127.0.0.1:18082' };
+  const parsed = GatewayModelTomlSchema.parse({ asr, tts });
+  const roundTrip = TomlConfigSchema.parse(parse(stringify({ gateway_models: parsed })));
+  assert.deepEqual(roundTrip.gateway_models?.tts, tts);
+  assert.deepEqual(roundTrip.gateway_models?.asr, asr);
+  for (const invalid of [
+    { ...tts, base_url: 'http://192.0.2.1:18085' },
+    { ...tts, base_url: 'http://127.0.0.1:18085/v1' },
+    { ...tts, base_url: 'http://user:password@localhost:18085' },
+    { ...tts, model: '' },
+    { ...tts, voice: '' },
+    { ...tts, voice: 'susuro/other' },
+  ]) {
+    assert.equal(GatewayModelTomlSchema.safeParse({ tts: invalid }).success, false);
+  }
+});
+
 test('vision model settings use the configured provider and persist through TOML', async () => {
   const vision = { provider: 'fixture', model: 'vision-model' };
   const parsed = GatewayModelTomlSchema.parse({

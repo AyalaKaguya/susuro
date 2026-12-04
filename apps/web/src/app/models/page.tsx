@@ -59,9 +59,14 @@ function configPayload(draft: GatewayModelConfig): string {
     models[role.id] = { provider: selection.provider, model };
   }
   const asrUrl = draft.asr?.base_url.trim();
+  const tts = draft.tts;
+  if (tts && (!tts.base_url.trim() || !tts.model.trim() || !tts.voice.trim())) {
+    throw new Error('请填写语音合成服务地址、模型标识和音色名称。');
+  }
   return JSON.stringify({
     ...models,
     ...(asrUrl ? { asr: { base_url: asrUrl } } : {}),
+    ...(tts ? { tts: { base_url: tts.base_url.trim(), model: tts.model.trim(), voice: tts.voice.trim() } } : {}),
     ...(Object.keys(providers).length ? { providers } : {}),
   });
 }
@@ -83,6 +88,11 @@ function ModelPreview({ settings }: { readonly settings: GatewayModelSettingsRes
       <div className="rounded-lg border p-3">
         <dt className="font-medium">音频理解（ASR）</dt>
         <dd className="mt-1 break-all text-muted-foreground">{settings.config.asr?.base_url ?? '未配置'}</dd>
+      </div>
+      <div className="rounded-lg border p-3">
+        <dt className="font-medium">语音合成（TTS）</dt>
+        <dd className="mt-1 break-all text-muted-foreground">{settings.config.tts?.model ?? '未配置'}</dd>
+        {settings.config.tts ? <dd className="mt-1 break-all">{settings.config.tts.voice} · {settings.config.tts.base_url}</dd> : null}
       </div>
     </dl>
   );
@@ -306,6 +316,43 @@ function ModelsContent() {
               <p className="text-sm text-muted-foreground">
                 填写提供 POST /transcribe 的本机 HTTP 地址，用于 QQ 语音和音频附件转写。留空可关闭。
               </p>
+            </fieldset>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle>语音合成（TTS）</CardTitle>
+            <Badge variant={settings.config.tts ? 'secondary' : 'outline'}>
+              {settings.config.tts ? '已保存' : '未配置'}
+            </Badge>
+          </CardHeader>
+          <CardContent>
+            <fieldset disabled={busy} className="space-y-3">
+              <TextField
+                label="TTS 服务地址"
+                value={values.tts?.base_url ?? ''}
+                placeholder="http://127.0.0.1:18085"
+                onChange={base_url => change({ tts: base_url
+                  ? { model: '', voice: '', ...values.tts, base_url }
+                  : undefined })}
+              />
+              {values.tts ? (
+                <>
+                  <TextField
+                    label="TTS 模型标识"
+                    value={values.tts.model}
+                    placeholder="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+                    onChange={model => change({ tts: { ...values.tts!, model } })}
+                  />
+                  <TextField
+                    label="音色名称"
+                    value={values.tts.voice}
+                    placeholder="susuro"
+                    onChange={voice => change({ tts: { ...values.tts!, voice } })}
+                  />
+                </>
+              ) : null}
+              <p className="text-sm text-muted-foreground">填写提供 /v1/audio/speech 的本机 HTTP 服务。清空地址可关闭语音回复。</p>
             </fieldset>
           </CardContent>
         </Card>

@@ -6,7 +6,6 @@ import { test } from 'node:test';
 import { ONEBOT_MAX_MESSAGE_SEGMENTS, type QQInbound } from '@susuro/core';
 import type { AudioEntry } from './audio-pipeline.js';
 import { MemoryLabService } from './memory-lab.service.js';
-import type { ScheduledTaskService } from './scheduled-task.service.js';
 import type { SusuroRuntimeService } from './susuro-runtime.service.js';
 
 test('late audio enters memory under its original message and failed audio stays out of consolidation', async () => {
@@ -79,7 +78,7 @@ test('late audio enters memory under its original message and failed audio stays
     setMemoryPipelineBadgesProvider: () => {},
     emitMemoryEvent: () => {},
   } as unknown as SusuroRuntimeService;
-  const memory = new MemoryLabService(runtime, {} as ScheduledTaskService);
+  const memory = new MemoryLabService(runtime);
   const inbound: QQInbound = {
     kind: 'message',
     groupId: scopeId,

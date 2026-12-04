@@ -36,6 +36,9 @@ export interface WorkspaceAuditRecord {
 }
 
 export interface ChatMcpOutboundCallbacks {
+  canSendVoice?: (scopeId: string) => boolean;
+  sendVoice?: (params: { readonly scopeId: string; readonly text: string; readonly targetUserId?: number; readonly canSend: () => boolean }) =>
+    Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }>;
   getAudioHooks?: () => ChatAudioHooks | undefined;
   getImageHooks?: () => ChatImageHooks | undefined;
   canAccessAudio?: (scopeId: string, actor: ActorIdentity | undefined, download: boolean) => boolean;
@@ -175,6 +178,18 @@ const OUTBOUND_ANNOTATIONS: ToolAnnotations = {
   openWorldHint: false,
 };
 
+const VOICE_REPLY_TOOL: ToolDefinition = {
+  name: 'send_voice_reply',
+  description: '仅在当前会话的日常对话中，可发送自然简短的语音回复。朗读文字请控制在 20 字以下，包含标点；复杂说明和非日常话题请使用文字。可连续多次调用，语音会按调用顺序排队发送。',
+  annotations: OUTBOUND_ANNOTATIONS,
+  inputSchema: {
+    type: 'object',
+    required: ['text'],
+    properties: { text: { type: 'string', minLength: 1, description: '自然口语，请控制在 20 字以下' } },
+    additionalProperties: false,
+  },
+};
+
 const WORKSPACE_WRITE_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
@@ -204,19 +219,19 @@ const RECALL_MEMORY_TOOL: ToolDefinition = {
 const SCHEDULED_TASK_TOOLS: readonly ToolDefinition[] = [
   {
     name: 'list_scheduled_tasks',
-    description: '查看本群内当前发言者自己的提醒和候选任务。',
+    description: '查看本群内当前发言者自己要求设置的提醒。',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'schedule_task',
-    description: '为本群内当前发言者设置提醒，或按任务 ID 修改自身候选及待执行任务。',
+    description: '仅当本轮当前发言者明确要求设置或修改提醒时，为其设置提醒，或按任务 ID 修改自身待执行提醒。不要根据历史记忆、推测或普通聊天主动创建提醒。',
     annotations: WORKSPACE_WRITE_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       required: ['title', 'due_at'],
       properties: {
-        id: { type: 'string', description: '要安排或改期的任务 ID，可省略以创建新提醒' },
+        id: { type: 'string', description: '要改期的任务 ID，可省略以创建新提醒' },
         title: { type: 'string', minLength: 1, maxLength: 160 },
         due_at: { type: 'string', description: '带明确时区的 ISO 8601 提醒时间，例如 2027-01-02T19:45:00+08:00' },
       },
@@ -225,7 +240,7 @@ const SCHEDULED_TASK_TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: 'cancel_scheduled_task',
-    description: '取消本群内当前发言者自己的提醒或候选任务。',
+    description: '取消本群内当前发言者自己的提醒。',
     annotations: { ...WORKSPACE_WRITE_ANNOTATIONS, idempotentHint: true },
     inputSchema: {
       type: 'object',
@@ -456,7 +471,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'send_message',
-    description: `向当前会话发送消息（send_message / send_forward_bundle / send_file 是唯一对群聊/私聊发言的渠道；不调用发消息工具则代表本轮选择不回复、保持沉默）。规则：1) 优先简洁口语回话，单条 send_message 纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝；确需长回复时请拆成多条短句分次调用 send_message，或改用 send_forward_bundle 回复容器；2) 严禁使用任何 Markdown 符号，工具会自动清理并提示；3) 除非群友明确要求，否则不要主动发送链接。日常聊天默认不要填写 reply_to_msg_ref。`,
+    description: `向当前会话发送消息（send_message / send_voice_reply / send_forward_bundle / send_file 是发言渠道；不调用发消息工具则代表本轮选择不回复、保持沉默）。规则：1) 优先简洁口语回话，单条 send_message 纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝；确需长回复时请拆成多条短句分次调用 send_message，或改用 send_forward_bundle 回复容器；2) 严禁使用任何 Markdown 符号，工具会自动清理并提示；3) 除非群友明确要求，否则不要主动发送链接。日常聊天默认不要填写 reply_to_msg_ref。`,
     annotations: OUTBOUND_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -991,13 +1006,11 @@ export class ChatMcpServer {
   }
 
   private listTools(session: SessionState): readonly ToolDefinition[] {
-    if (session.scheduled?.event.kind === 'due') {
-      return TOOL_DEFINITIONS.filter(tool => tool.name === 'send_message');
-    }
+    if (session.scheduled) return TOOL_DEFINITIONS.filter(tool => tool.name === 'send_message');
     const scheduled = this.scheduledTaskHooks(session.scopeId) ? SCHEDULED_TASK_TOOLS : [];
-    if (session.scheduled) return scheduled;
     return [
       ...TOOL_DEFINITIONS,
+      ...(this.callbacks.sendVoice && this.callbacks.canSendVoice?.(session.scopeId) ? [VOICE_REPLY_TOOL] : []),
       ...(this.callbacks.getAudioHooks?.() ? AUDIO_TOOLS : []),
       ...(this.callbacks.getImageHooks?.() ? [IMAGE_TOOL] : []),
       ...(this.canRecallMemory(session.scopeId) ? [RECALL_MEMORY_TOOL] : []),
@@ -1021,10 +1034,9 @@ export class ChatMcpServer {
   }
 
   private async callScheduledTaskTool(session: SessionState, name: string, args: Record<string, unknown>): Promise<ToolContentBlock[]> {
-    const { scopeId, actor, scheduled } = session;
+    const { scopeId, actor } = session;
     const hooks = this.scheduledTaskHooks(scopeId);
-    if (!hooks || !actor || actor.scopeId !== scopeId || !Number.isSafeInteger(actor.userId) || actor.userId <= 0
-        || (scheduled && !scheduled.canRun())) {
+    if (!hooks || !actor || actor.scopeId !== scopeId || !Number.isSafeInteger(actor.userId) || actor.userId <= 0) {
       throw new Error('当前群聊或发言者未启用定时任务');
     }
     const id = asStr(args.id);
@@ -1036,6 +1048,10 @@ export class ChatMcpServer {
       if (!id || Object.keys(args).some(key => key !== 'id')) throw new Error('取消定时任务须指定任务 ID');
       result = this.projectScheduledTask(scopeId, await hooks.cancel(scopeId, actor.userId, id));
     } else {
+      if (!session.triggerInbound || session.triggerInbound.kind !== 'message'
+          || session.triggerInbound.groupId !== scopeId || session.triggerInbound.userId !== actor.userId) {
+        throw new Error('只能在当前发言者的聊天轮次设置提醒');
+      }
       const title = asStr(args.title);
       const date = asStr(args.due_at);
       const dueAt = parseScheduledTime(date);
@@ -1044,9 +1060,8 @@ export class ChatMcpServer {
           || Object.keys(args).some(key => key !== 'title' && key !== 'due_at' && key !== 'id')) {
         throw new Error('须给出 1 到 160 字标题和带时区的未来 ISO 8601 提醒时间');
       }
-      if (scheduled && id !== scheduled.event.id) throw new Error('候选判断仅能安排此轮候选任务');
       result = this.projectScheduledTask(scopeId, await hooks.schedule(scopeId, actor.userId, {
-        id, title, dueAt, claimToken: scheduled?.event.claimToken,
+        id, title, dueAt,
       }));
     }
     if (result === null) throw new Error('任务不存在，或当前状态不支持此操作');
@@ -1055,7 +1070,7 @@ export class ChatMcpServer {
 
   private async sendScheduledMessage(session: SessionState, args: Record<string, unknown>): Promise<ToolContentBlock[]> {
     const { scheduled, scopeId } = session;
-    if (scheduled?.event.kind !== 'due' || !scheduled.canRun()
+    if (!scheduled || !scheduled.canRun()
         || scheduled.sending || scheduled.outcome) {
       throw new Error('此定时任务当前不可发送');
     }
@@ -1099,15 +1114,13 @@ export class ChatMcpServer {
     name: string,
     args: Record<string, unknown>,
   ): Promise<ToolContentBlock[]> {
-    if (session.scheduled?.event.kind === 'due') {
+    if (session.scheduled) {
       if (name !== 'send_message') throw new Error('定时提醒轮次仅允许发送一条提醒');
       return this.sendScheduledMessage(session, args);
     }
     if (SCHEDULED_TASK_TOOLS.some(tool => tool.name === name)) {
       return this.callScheduledTaskTool(session, name, args);
     }
-    if (session.scheduled) throw new Error('候选判断轮次仅允许使用定时任务工具');
-
     const scopeId = session.scopeId;
     const mapper = this.contextStore.getMapper(scopeId);
 
@@ -1127,6 +1140,28 @@ export class ChatMcpServer {
         return [{ type: 'text', text: JSON.stringify(result ? {
           status: result.status, ...(result.text ? { description: mapper.sanitizeText(result.text) } : {}),
         } : { status: 'unavailable' }) }];
+      }
+      case 'send_voice_reply': {
+        if (!this.callbacks.sendVoice || !this.callbacks.canSendVoice?.(scopeId)) {
+          throw new Error('当前会话未启用语音合成');
+        }
+        if (Object.keys(args).some(key => key !== 'text') || typeof args.text !== 'string') {
+          throw new Error('语音回复仅接受文字');
+        }
+        const text = stripMarkdownFormatting(args.text).text.trim();
+        if (!text) throw new Error('语音回复文字不能为空');
+        const result = await this.callbacks.sendVoice({
+          scopeId,
+          text,
+          targetUserId: session.triggerInbound?.userId ?? session.actor?.userId,
+          canSend: () => this.sessions.get(session.token) === session && Boolean(this.callbacks.canSendVoice?.(scopeId)),
+        });
+        if (!result.sent) throw new Error(result.reason ?? '语音回复发送失败');
+        session.turnSentCount += 1;
+        return [{ type: 'text', text: JSON.stringify({
+          sent: true,
+          ...(result.messageId ? { msg_ref: mapper.toMsgRef(result.messageId) } : {}),
+        }) }];
       }
       case 'get_chat_audio':
       case 'download_chat_audio': {

@@ -14,7 +14,6 @@ import { useCachedApiState } from '@/lib/use-cached-api-state';
 import { useLiveSync } from '@/lib/use-live-sync';
 
 const STATUS_LABELS = {
-  candidate: '待判断',
   pending: '待执行',
   running: '执行中',
   sent: '已通知',
@@ -31,10 +30,8 @@ interface ScheduledTask {
   readonly userId: string | number;
   readonly title: string;
   readonly dueAt: number | null;
-  readonly suggestedDueAt: number | null;
   readonly status: TaskStatus;
   readonly updatedAt: number;
-  readonly evidence?: string | null;
 }
 
 interface ScheduledTasksResponse {
@@ -132,12 +129,6 @@ export default function ScheduledTasksPage() {
               render: row => (
                 <div className="max-w-sm whitespace-normal break-words">
                   {row.title}
-                  {row.evidence ? (
-                    <details className="mt-1 text-xs font-normal text-muted-foreground">
-                      <summary className="cursor-pointer">查看依据</summary>
-                      <p className="mt-1 whitespace-pre-wrap">{row.evidence}</p>
-                    </details>
-                  ) : null}
                 </div>
               ),
             },
@@ -171,9 +162,7 @@ export default function ScheduledTasksPage() {
             {
               key: 'dueAt',
               label: '执行时间',
-              render: row => row.status === 'candidate'
-                ? row.suggestedDueAt == null ? '待确认时间' : `建议 ${dateFormat.format(row.suggestedDueAt)}`
-                : row.dueAt !== null ? dateFormat.format(row.dueAt) : '未安排',
+              render: row => row.dueAt !== null ? dateFormat.format(row.dueAt) : '未安排',
             },
             {
               key: 'updatedAt',
@@ -183,7 +172,7 @@ export default function ScheduledTasksPage() {
             {
               key: 'actions',
               label: '操作',
-              render: row => row.status === 'candidate' || row.status === 'pending' ? (
+              render: row => row.status === 'pending' || row.status === 'running' ? (
                 <Button
                   type="button"
                   variant="outline"

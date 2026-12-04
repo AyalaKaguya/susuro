@@ -146,7 +146,6 @@ function firewallConfigToTomlMap(fw?: Partial<FirewallConfig>): Record<string, u
     memory_ingest_enabled: fw.memoryIngestEnabled,
     memory_auto_consolidate: fw.memoryAutoConsolidate,
     memory_recall_enabled: fw.memoryRecallEnabled,
-    scheduled_task_discovery_enabled: fw.scheduledTaskDiscoveryEnabled,
     scheduled_task_agent_enabled: fw.scheduledTaskAgentEnabled,
     group_prompt_enabled: fw.groupPromptEnabled,
     group_prompt: fw.groupPrompt,
@@ -799,6 +798,9 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (!result.success) {
       if (result.error.issues.some(issue => issue.path[0] === 'asr')) {
         throw new UnprocessableEntityException('音频转写需要本机 HTTP 服务地址，例如 http://127.0.0.1:18082');
+      }
+      if (result.error.issues.some(issue => issue.path[0] === 'tts')) {
+        throw new UnprocessableEntityException('语音合成配置无效，请检查本机 HTTP 服务地址、模型标识和音色名称');
       }
       throw new UnprocessableEntityException('网关模型配置无效，请检查模型和 Provider');
     }
@@ -1721,8 +1723,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         'memory_ingest',
         '记忆',
         'inbound',
-        inboundActive && (fw.memoryIngestEnabled || fw.memoryRecallEnabled || fw.scheduledTaskDiscoveryEnabled || fw.scheduledTaskAgentEnabled),
-        ['memory_ingest_enabled', 'memory_auto_consolidate', 'memory_recall_enabled', 'scheduled_task_discovery_enabled', 'scheduled_task_agent_enabled'],
+        inboundActive && (fw.memoryIngestEnabled || fw.memoryRecallEnabled || fw.scheduledTaskAgentEnabled),
+        ['memory_ingest_enabled', 'memory_auto_consolidate', 'memory_recall_enabled', 'scheduled_task_agent_enabled'],
         (() => {
           const statBadges = this.memoryPipelineBadgesProvider?.(scopeId).badges ?? [];
           const modeBadge: FirewallStageBadge = fw.memoryIngestEnabled && fw.memoryRecallEnabled
@@ -1744,8 +1746,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
           };
           return [
             modeBadge, recallBadge, autoBadge,
-            { label: '待办发现', value: fw.scheduledTaskDiscoveryEnabled ? '开启' : '关闭' },
-            { label: '任务 Agent', value: fw.scheduledTaskAgentEnabled ? '开启' : '关闭' },
+            { label: '用户提醒', value: fw.scheduledTaskAgentEnabled ? '开启' : '关闭' },
             ...statBadges,
           ];
         })(),

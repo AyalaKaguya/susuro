@@ -50,7 +50,6 @@ import {
   type QQInbound,
   type QQInboundAudio,
 } from '@susuro/core';
-import { ScheduledTaskService } from './scheduled-task.service.js';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
 
 interface AwarenessDiskEntry {
@@ -175,8 +174,6 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   constructor(
     @Inject(SusuroRuntimeService)
     private readonly runtime: SusuroRuntimeService,
-    @Inject(ScheduledTaskService)
-    private readonly scheduledTasks: ScheduledTaskService,
   ) {}
 
   async onModuleInit(): Promise<void> {
@@ -1076,14 +1073,6 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     return detail;
   }
 
-  private queueScheduledTaskDiscovery(scopeId: string, runId: string, batchId: string): void {
-    try {
-      this.scheduledTasks.onBatchCompleted(scopeId, batchId, () => this.requireStore().getBatchMessages(runId, batchId));
-    } catch {
-      this.runtime.emitScheduledTaskEvent('无法登记待办发现任务', { scopeId, batchId });
-    }
-  }
-
   async consolidateScope(
     scopeId: string,
     body: MemoryScopeConsolidateRequest,
@@ -1163,7 +1152,6 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         embeddingEndpoint,
         replyContextById,
       });
-      this.queueScheduledTaskDiscovery(scopeId, runId, result.batch.batchId);
       this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
         scopeId,
         batchId: result.batch.batchId,
@@ -1204,7 +1192,6 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
             keepRunStatusRunning: true,
             replyContextById,
           });
-          this.queueScheduledTaskDiscovery(scopeId, runId, result.batch.batchId);
           this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
             scopeId,
             batchId: result.batch.batchId,

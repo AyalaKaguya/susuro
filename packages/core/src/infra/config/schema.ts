@@ -91,12 +91,20 @@ const GatewayModelSelectionSchema = z.object({
   model: z.string().trim().min(1).max(256).regex(/^[\w./:@-]+$/u),
 }).strict();
 
-const GatewayAsrSchema = z.object({
-  base_url: AcpBaseUrlSchema.refine(value => {
+const LocalAudioServiceUrlSchema = AcpBaseUrlSchema.refine(value => {
     const url = URL.parse(value);
     return url?.protocol === 'http:' && url.pathname === '/'
       && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
-  }, 'Use a loopback HTTP origin for audio transcription'),
+}, 'Use a loopback HTTP origin for the audio service');
+
+const GatewayAsrSchema = z.object({
+  base_url: LocalAudioServiceUrlSchema,
+}).strict();
+
+const GatewayTtsSchema = z.object({
+  base_url: LocalAudioServiceUrlSchema,
+  model: z.string().trim().min(1).max(256).regex(/^[\w./:@-]+$/u),
+  voice: z.string().trim().min(1).max(128).regex(/^[\w.-]+$/u),
 }).strict();
 
 export const GatewayModelTomlSchema = z.object({
@@ -105,6 +113,7 @@ export const GatewayModelTomlSchema = z.object({
   memory: GatewayModelSelectionSchema.optional(),
   vision: GatewayModelSelectionSchema.optional(),
   asr: GatewayAsrSchema.optional(),
+  tts: GatewayTtsSchema.optional(),
   providers: z.record(GatewayProviderIdSchema, GatewayProviderSchema).optional(),
 }).strict().superRefine((config, context) => {
   for (const role of ['decision', 'bert', 'memory', 'vision'] as const) {
@@ -273,6 +282,7 @@ const FirewallTomlSchema = z.object({
   memory_ingest_enabled: z.boolean().optional(),
   memory_auto_consolidate: z.boolean().optional(),
   memory_recall_enabled: z.boolean().optional(),
+  // Accepted for existing configurations; no runtime behavior is associated with this field.
   scheduled_task_discovery_enabled: z.boolean().optional(),
   scheduled_task_agent_enabled: z.boolean().optional(),
   group_prompt_enabled: z.boolean().optional(),
@@ -480,7 +490,6 @@ export interface FirewallConfig {
   readonly memoryIngestEnabled: boolean;
   readonly memoryAutoConsolidate: boolean;
   readonly memoryRecallEnabled: boolean;
-  readonly scheduledTaskDiscoveryEnabled: boolean;
   readonly scheduledTaskAgentEnabled: boolean;
   readonly groupPromptEnabled: boolean;
   readonly groupPrompt: string;

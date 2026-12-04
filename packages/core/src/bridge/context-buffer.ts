@@ -8,6 +8,7 @@ import type { OpaqueIdMapper } from './opaque-ids.js';
 const REPLY_STYLE_GUIDANCE = [
   '[回复规则]',
   '1. 优先简洁口语回话：单条 send_message 正文不得超过 100 字；若内容较多，优先压缩精简，其次拆成多条短句分次发送，或使用 send_forward_bundle 创建合并转发回复容器。',
+  '日常对话中，如提供 send_voice_reply 工具，可以用语音简短回复；语音文字请控制在 20 字以下，包含标点。复杂说明使用文字。',
   '2. 严禁使用任何 Markdown 符号（如 **粗体**、*斜体*、# 标题、`代码块`、[文本](链接)、无序列表 -/*、引用 >、表格 | 等），一律输出自然纯文本。',
   '3. 严禁主动发送链接/URL：除非群友明确主动要求提供链接、来源网址或访问地址，否则不要附带任何链接。',
   '4. 像真人群友一样说话：口语短句直奔重点，拒绝“首先/其次/综上所述/希望帮到你”等 AI 客服腔与多余客套，先给结论再按需展开。',
@@ -445,7 +446,7 @@ export class ContextBuffer {
       sections.push(`[后台执行期间的会话新消息]\n${missedLines}`);
     }
 
-    sections.push('请基于上述后台任务结果决定是否调用 send_message / send_forward_bundle / send_file 回复群聊；若无需继续发言，直接结束本轮不要调用发消息工具即可。不要向群聊复述内部任务编号（如 T1）或内部异步处理状态，直接自然回复结果即可。');
+    sections.push('请基于上述后台任务结果决定是否调用 send_message / send_voice_reply / send_forward_bundle / send_file 回复群聊；若无需继续发言，直接结束本轮不要调用发消息工具即可。不要向群聊复述内部任务编号（如 T1）或内部异步处理状态，直接自然回复结果即可。');
     return sections.join('\n\n');
   }
 }

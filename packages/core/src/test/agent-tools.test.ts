@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -215,6 +216,154 @@ async function callMcpHttp(
   }
 }
 
+test('voice replies work in groups and private chat, pass long text, and enforce the outbound firewall', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'susuro-voice-reply-'));
+  const configPath = path.join(directory, 'susuro.toml');
+  const requests: string[] = [];
+  const wav = Buffer.alloc(44);
+  wav.write('RIFF', 0);
+  wav.write('WAVE', 8);
+  const tts = createServer(async (request, response) => {
+    const parts: Buffer[] = [];
+    for await (const part of request) parts.push(part as Buffer);
+    const body = JSON.parse(Buffer.concat(parts).toString()) as { input: string; voice: string };
+    requests.push(body.input);
+    assert.equal(body.voice, 'susuro');
+    response.writeHead(200, { 'Content-Type': 'audio/wav' }).end(wav);
+  });
+  await new Promise<void>(resolve => tts.listen(0, '127.0.0.1', resolve));
+  const address = tts.address();
+  assert.ok(address && typeof address === 'object');
+  await writeFile(configPath, `[gateway_models.tts]\nbase_url = "http://127.0.0.1:${address.port}"\nmodel = "model"\nvoice = "susuro"\n[firewall]\noutbound_deny_patterns = ["禁止"]\n`);
+  const config = new ConfigService({ baseDir: directory, configPath, env: {
+    ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005', QQ_GROUP_IDS: '100000001',
+  } });
+  const onebot = new MockOneBot();
+  const permission = new PermissionEngine(config);
+  const bridge = new AcpBridge(config, onebot as unknown as OneBotClient, {
+    async createSession() { return { sessionId: 'voice-test' }; },
+    async promptSession() { return { outputText: '', stopReason: 'end_turn', toolCalls: [] }; },
+    async cancelSession() {}, async closeSession() {}, async stop() {},
+  }, new AwarenessEngine(config, onebot as unknown as OneBotClient), permission,
+  new SandboxManager(() => config.get().sandbox));
+  const sendVoice = (bridge as unknown as { sendVoiceReply: (params: {
+    scopeId: string; text: string; canSend: () => boolean;
+  }) => Promise<{ sent: boolean; reason?: string }> }).sendVoiceReply.bind(bridge);
+  const server = new ChatMcpServer(new ChatContextStore({ botId: 100000005 }), {
+    canSendVoice: scope => /^(?:private:)?\d+$/u.test(scope) && Boolean(config.get().gatewayModels.tts),
+    sendVoice,
+    async sendSegments() { return { sent: false }; },
+    async sendForwardBundle() { return { sent: false }; },
+    async sendFile() { return { sent: false }; },
+  });
+  await server.start();
+  try {
+    const invoke = (scope: string) => {
+      const decl = server.getMcpDeclaration(server.registerSession(scope));
+      const headers = Object.fromEntries(decl.headers.map(h => [h.name, h.value]));
+      return async (method: string, params: Record<string, unknown> = {}) => {
+        const reply = await callMcpHttp(decl.url, headers, method, params, server);
+        return reply.body.result as { tools?: { name: string }[]; isError?: boolean };
+      };
+    };
+    const group = invoke('100000001');
+    const privateChat = invoke('private:20001');
+    assert.ok((await group('tools/list')).tools?.some(t => t.name === 'send_voice_reply'));
+    assert.equal((await privateChat('tools/list')).tools?.some(t => t.name === 'send_voice_reply'), true);
+    for (const args of [{ text: '禁止' }, { text: '好', scopeId: '100000002' }]) {
+      assert.equal((await group('tools/call', { name: 'send_voice_reply', arguments: args })).isError, true);
+    }
+    assert.equal(requests.length, 0);
+    assert.equal((await privateChat('tools/call', { name: 'send_voice_reply', arguments: { text: '好'.repeat(21) } })).isError, false);
+    assert.equal((await group('tools/call', { name: 'send_voice_reply', arguments: { text: '早点休息呀' } })).isError, false);
+    assert.deepEqual(requests, ['好'.repeat(21), '早点休息呀']);
+    assert.equal(onebot.sent.length, 2);
+    const privateAction = onebot.sent[0]?.action;
+    assert.equal(privateAction?.action, 'send_private_msg');
+    if (privateAction?.action === 'send_private_msg') assert.equal(privateAction.params.user_id, 20001);
+    const action = onebot.sent[1]?.action;
+    assert.equal(action?.action, 'send_group_msg');
+    if (action?.action === 'send_group_msg') {
+      assert.deepEqual(action.params.message, [{ type: 'record', data: { file: `base64://${wav.toString('base64')}` } }]);
+    }
+    await writeFile(configPath, '');
+    assert.equal(config.reload().ok, true);
+    assert.equal((await group('tools/list')).tools?.some(t => t.name === 'send_voice_reply'), false);
+    assert.equal((await group('tools/call', { name: 'send_voice_reply', arguments: { text: '再见' } })).isError, true);
+    assert.equal(onebot.sent.length, 2);
+  } finally {
+    await server.stop();
+    await permission.audit.flush();
+    await new Promise<void>(resolve => tts.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('voice replies queue per conversation, continue after failures and allow other conversations', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'susuro-voice-queue-'));
+  const configPath = path.join(directory, 'susuro.toml');
+  const requests: string[] = [];
+  let releaseFirst!: () => void;
+  const firstStarted = new Promise<void>(resolve => { releaseFirst = resolve; });
+  let finishFirst!: () => void;
+  const firstGate = new Promise<void>(resolve => { finishFirst = resolve; });
+  const wav = Buffer.alloc(44);
+  wav.write('RIFF', 0);
+  wav.write('WAVE', 8);
+  const tts = createServer(async (request, response) => {
+    const parts: Buffer[] = [];
+    for await (const part of request) parts.push(part as Buffer);
+    const { input } = JSON.parse(Buffer.concat(parts).toString()) as { input: string };
+    requests.push(input);
+    if (input === '第一条') {
+      releaseFirst();
+      await firstGate;
+    }
+    if (input === '失败') {
+      response.writeHead(500).end();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'audio/wav' }).end(wav);
+  });
+  await new Promise<void>(resolve => tts.listen(0, '127.0.0.1', resolve));
+  const address = tts.address();
+  assert.ok(address && typeof address === 'object');
+  await writeFile(configPath, `[gateway_models.tts]\nbase_url = "http://127.0.0.1:${address.port}"\nmodel = "model"\nvoice = "susuro"\n`);
+  const config = new ConfigService({ baseDir: directory, configPath, env: {
+    ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005', QQ_GROUP_IDS: '100000001,100000002',
+  } });
+  const onebot = new MockOneBot();
+  const permission = new PermissionEngine(config);
+  const bridge = new AcpBridge(config, onebot as unknown as OneBotClient, {
+    async createSession() { return { sessionId: 'voice-queue-test' }; },
+    async promptSession() { return { outputText: '', stopReason: 'end_turn', toolCalls: [] }; },
+    async cancelSession() {}, async closeSession() {}, async stop() {},
+  }, new AwarenessEngine(config, onebot as unknown as OneBotClient), permission,
+  new SandboxManager(() => config.get().sandbox));
+  const send = (bridge as unknown as { sendVoiceReply: (params: {
+    scopeId: string; text: string; canSend: () => boolean;
+  }) => Promise<{ sent: boolean }> }).sendVoiceReply.bind(bridge);
+  const sendTo = (scopeId: string, text: string) => send({ scopeId, text, canSend: () => true });
+  try {
+    const first = sendTo('100000001', '第一条');
+    await firstStarted;
+    const failed = sendTo('100000001', '失败');
+    const third = sendTo('100000001', '第三条');
+    assert.equal((await sendTo('100000002', '另一群')).sent, true);
+    assert.deepEqual(requests, ['第一条', '另一群']);
+    finishFirst();
+    assert.equal((await first).sent, true);
+    assert.equal((await failed).sent, false);
+    assert.equal((await third).sent, true);
+    assert.deepEqual(requests, ['第一条', '另一群', '失败', '第三条']);
+    assert.deepEqual(onebot.sent.map(item => item.scopeId), ['100000002', '100000001', '100000001']);
+  } finally {
+    finishFirst();
+    await permission.audit.flush();
+    await new Promise<void>(resolve => tts.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test('image description lookup stays in the current session and supports waiting', async () => {
   const store = new ChatContextStore({ botId: 1 });
@@ -1690,4 +1839,69 @@ sandbox_level = "workspace-ro"
     await perm?.audit.flush();
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('user-requested reminders use scoped tools and due sessions can only deliver one reminder', async () => {
+  const scopeId = '100000001';
+  const userId = 20001;
+  let enabled = true;
+  const scheduled: Array<{ scopeId: string; userId: number; title: string; dueAt: number }> = [];
+  const deliveries: Array<{ scopeId: string; targetUserId?: number; segments: readonly unknown[] }> = [];
+  const server = new ChatMcpServer(new ChatContextStore({ botId: 100000005 }), {
+    getScheduledTaskHooks: () => ({
+      enabled: () => enabled,
+      list: () => [],
+      schedule: (scope, user, input) => {
+        scheduled.push({ scopeId: scope, userId: user, title: input.title, dueAt: input.dueAt });
+        return { id: 'reminder-1', title: input.title, dueAt: input.dueAt, status: 'pending' };
+      },
+      cancel: () => null,
+    }),
+    async sendSegments(params) { deliveries.push(params); return { sent: true }; },
+    async sendForwardBundle() { return { sent: false }; },
+    async sendFile() { return { sent: false }; },
+  });
+  await server.start();
+  try {
+    const token = server.registerSession(scopeId);
+    const declaration = server.getMcpDeclaration(token);
+    const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
+    const invoke = async (method: string, params: Record<string, unknown> = {}) => {
+      const response = await callMcpHttp(declaration.url, headers, method, params, server);
+      return response.body.result as { tools?: { name: string }[]; isError?: boolean };
+    };
+    assert.ok((await invoke('tools/list')).tools?.some(tool => tool.name === 'schedule_task'));
+    const args = { title: '开会', due_at: new Date(Date.now() + 60_000).toISOString() };
+    server.beginTurn(token, { actor: { scopeId, userId } });
+    assert.equal((await invoke('tools/call', { name: 'schedule_task', arguments: args })).isError, true);
+    const inbound: QQInbound = {
+      ...parseMessageContent('一分钟后提醒我开会', 100000005), kind: 'message', groupId: scopeId,
+      userId, botId: 100000005, ts: Date.now(), messageId: '1', trust: 'NORMAL',
+    };
+    server.beginTurn(token, { actor: { scopeId, userId }, triggerInbound: inbound });
+    assert.equal((await invoke('tools/call', { name: 'schedule_task', arguments: args })).isError, false);
+    assert.equal(scheduled.length, 1);
+    assert.deepEqual({ scopeId: scheduled[0]?.scopeId, userId: scheduled[0]?.userId }, { scopeId, userId });
+    enabled = false;
+    assert.equal((await invoke('tools/call', { name: 'schedule_task', arguments: args })).isError, true);
+    assert.equal(scheduled.length, 1);
+    enabled = true;
+
+    const dueToken = server.registerScheduledSession({ scopeId, userId }, {
+      id: 'reminder-1', scopeId, userId, title: '开会', dueAt: Date.now(),
+    }, () => true);
+    const due = server.getMcpDeclaration(dueToken);
+    const dueHeaders = Object.fromEntries(due.headers.map(header => [header.name, header.value]));
+    const dueCall = async (name: string, args: Record<string, unknown>) => {
+      const response = await callMcpHttp(due.url, dueHeaders, 'tools/call', { name, arguments: args }, server);
+      return response.body.result as { isError?: boolean };
+    };
+    assert.equal((await dueCall('schedule_task', args)).isError, true);
+    const message = { segments: [{ type: 'text', text: '该开会了' }] };
+    assert.equal((await dueCall('send_message', message)).isError, false);
+    assert.equal((await dueCall('send_message', message)).isError, true);
+    assert.equal(deliveries.length, 1);
+    assert.equal(deliveries[0]?.targetUserId, userId);
+    assert.deepEqual(deliveries[0]?.segments[0], { type: 'at', data: { qq: String(userId) } });
+  } finally { await server.stop(); }
 });

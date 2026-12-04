@@ -14,8 +14,8 @@ import { numericId, parseMessageContent, positiveId } from '../onebot/protocol.j
 import type { ChatAudioHooks, ChatImageHooks } from './audio.js';
 import { ChatContextStore } from './chat-context-store.js';
 import { ChatMcpServer } from './chat-mcp-server.js';
-import { countVisibleChars } from './reply-format.js';
 import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
+import { countVisibleChars } from './reply-format.js';
 import {
   ConversationLoop,
   type InboundTurnMeta,
@@ -28,6 +28,13 @@ const PENDING_REACTION_EMOJI_ID = '481';
 const TYPING_CHARS_PER_SECOND = 8;
 const TEXT_SEND_PAUSE_MS = 3000;
 const MAX_PENDING_AUDIO_WAKES = 500;
+
+function isSameTtsConfig(
+  first: { readonly base_url: string; readonly model: string; readonly voice: string },
+  second: { readonly base_url: string; readonly model: string; readonly voice: string } | undefined,
+): boolean {
+  return first.base_url === second?.base_url && first.model === second.model && first.voice === second.voice;
+}
 
 function splitMessageChunks(text: string, maxChars: number): string[] {
   const normalized = text.trim();
@@ -64,6 +71,7 @@ export class AcpBridge {
   private readonly fileUploadHandler: (upload: QQObservedFileUpload) => void;
   private readonly firewall: FirewallEngine;
   private readonly textSendQueues = new Map<string, Promise<void>>();
+  private readonly voiceSendQueues = new Map<string, Promise<void>>();
   private sendLifetime = new AbortController();
   private memoryRecallProvider?: MemoryRecallProvider;
   private scheduledTaskHooks?: ScheduledTaskHooks;
@@ -94,6 +102,10 @@ export class AcpBridge {
       sandbox,
     });
     this.chatMcp = new ChatMcpServer(this.contextStore, {
+      canSendVoice: scopeId => Boolean(this.resolveOneBotTarget(scopeId))
+        && Boolean(this.configService.get().gatewayModels.tts)
+        && !this.sendLifetime.signal.aborted,
+      sendVoice: params => this.sendVoiceReply(params),
       getAudioHooks: () => this.audioHooks,
       getImageHooks: () => this.imageHooks,
       canAccessAudio: (scopeId, actor, download) => {
@@ -176,6 +188,7 @@ export class AcpBridge {
   async stop(): Promise<void> {
     this.sendLifetime.abort();
     this.textSendQueues.clear();
+    this.voiceSendQueues.clear();
     this.pendingAudioWakes.clear();
     this.onebot.off('inbound', this.inboundHandler);
     this.onebot.off('file_upload', this.fileUploadHandler);
@@ -257,7 +270,7 @@ export class AcpBridge {
           || (event.expiresAt !== undefined && Date.now() >= event.expiresAt) || !canDeliver()) return false;
       const role = this.awareness.roster.getMember(scopeId, userId)?.role;
       const permissions = this.permission.resolvePermissions({ scopeId, userId, qqRole: role });
-      return permissions.canTrigger && permissions.canProactiveTarget;
+      return permissions.canTrigger;
     };
     if (!canRun()) return 'unavailable';
     return this.getOrCreateLoop(scopeId).enqueueScheduledTask(event, { scopeId, userId }, canRun);
@@ -563,6 +576,80 @@ export class AcpBridge {
       return { sent: true, messageId: receipt.messageId };
     }
     return { sent: false, reason: `onebot_${receipt.outcome}` };
+  }
+
+  private async sendVoiceReply(params: {
+    readonly scopeId: string;
+    readonly text: string;
+    readonly targetUserId?: number;
+    readonly canSend: () => boolean;
+  }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }> {
+    const signal = this.sendLifetime.signal;
+    const previous = this.voiceSendQueues.get(params.scopeId) ?? Promise.resolve();
+    const sending = previous.then(() => this.deliverVoiceReply(params, signal));
+    const tail = sending.then(() => undefined, () => undefined);
+    this.voiceSendQueues.set(params.scopeId, tail);
+    try {
+      return await sending;
+    } finally {
+      if (this.voiceSendQueues.get(params.scopeId) === tail) this.voiceSendQueues.delete(params.scopeId);
+    }
+  }
+
+  private async deliverVoiceReply(params: {
+    readonly scopeId: string;
+    readonly text: string;
+    readonly targetUserId?: number;
+    readonly canSend: () => boolean;
+  }, signal: AbortSignal): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }> {
+    const target = this.resolveOneBotTarget(params.scopeId);
+    const config = this.configService.get().gatewayModels.tts;
+    if (!target || !config || signal.aborted || !params.canSend()) {
+      return { sent: false, reason: '语音合成未配置或当前会话不支持语音回复' };
+    }
+    const request = { scopeId: params.scopeId, action: target.isPrivate ? 'send_private_msg' as const : 'send_group_msg' as const, text: params.text };
+    const preview = this.firewall.inspectOutbound({ ...request, dryRun: true });
+    if (!preview.allowed) return { sent: false, reason: `firewall_${preview.reason}` };
+    const text = preview.text.trim();
+    if (!text) return { sent: false, reason: '防火墙处理后的语音文字为空' };
+    let audio: Buffer;
+    try {
+      const response = await fetch(new URL('/v1/audio/speech', config.base_url), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: config.model, voice: config.voice, input: text, language: 'Chinese', response_format: 'wav' }),
+        redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
+      });
+      if (!response.ok || !response.body) return { sent: false, reason: '语音合成服务请求失败' };
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      for await (const chunk of response.body) {
+        bytes += chunk.byteLength;
+        if (bytes > 4 * 1024 * 1024) return { sent: false, reason: '合成音频过大' };
+        chunks.push(Buffer.from(chunk));
+      }
+      audio = Buffer.concat(chunks, bytes);
+      if (audio.length < 44 || audio.toString('ascii', 0, 4) !== 'RIFF' || audio.toString('ascii', 8, 12) !== 'WAVE') {
+        return { sent: false, reason: '语音合成服务返回的音频无效' };
+      }
+    } catch {
+      return { sent: false, reason: '语音合成服务不可用' };
+    }
+    if (signal.aborted || !params.canSend() || !isSameTtsConfig(config, this.configService.get().gatewayModels.tts)) {
+      return { sent: false, reason: '语音配置已更改或服务正在停止' };
+    }
+    const verdict = this.firewall.inspectOutbound(request);
+    if (!verdict.allowed || verdict.text.trim() !== text) {
+      return { sent: false, reason: `firewall_${verdict.reason}` };
+    }
+    const message: QQSendSegment[] = [{ type: 'record', data: { file: `base64://${audio.toString('base64')}` } }];
+    const receipt = await this.onebot.send(params.scopeId, target.isPrivate
+      ? { action: 'send_private_msg', params: { user_id: target.userId, message } }
+      : { action: 'send_group_msg', params: { group_id: target.groupId, message } }, signal);
+    if (receipt.outcome !== 'confirmed') return { sent: false, reason: `onebot_${receipt.outcome}` };
+    this.recordBotMessageEverywhere(params.scopeId, `[语音] ${text}`, receipt.messageId, undefined, params.targetUserId ?? 0);
+    return { sent: true, messageId: receipt.messageId };
   }
 
   private async sendForwardBundle(params: {

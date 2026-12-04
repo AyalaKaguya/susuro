@@ -47,6 +47,11 @@ request_timeout_ms = 120000
 # 本机音频理解服务也可在控制台「模型」配置。
 # [gateway_models.asr]
 # base_url = "http://127.0.0.1:18082"
+#
+# [gateway_models.tts]
+# base_url = "http://127.0.0.1:18085"
+# model = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+# voice = "susuro"
 
 [bridge]
 context_max_messages = 20
@@ -144,7 +149,6 @@ enabled = true
 inbound_enabled = true
 outbound_enabled = true
 # 可由 [groups."<群号>".firewall] 单独开启。
-scheduled_task_discovery_enabled = false
 scheduled_task_agent_enabled = false
 blocked_groups = []
 blocked_users = []

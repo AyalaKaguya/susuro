@@ -186,7 +186,7 @@ export function FirewallPipelineBoard({
                       {String(stage.order).padStart(2, '0')}
                     </span>
                     <span className="text-sm font-semibold text-foreground">{stage.title}</span>
-                    <Badge variant="outline" className="text-[10px]">输入重写前采集 · 召回与待办可独立配置</Badge>
+                    <Badge variant="outline" className="text-[10px]">输入重写前采集 · 召回可独立配置</Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-3">
                     <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
