@@ -140,7 +140,7 @@ function mapTimelineEntry(entry: AwarenessDiskEntry, index: number): MemoryRawMe
     : 'unknown';
   const senderName = (typeof entry.senderLabelHint === 'string' && entry.senderLabelHint.trim())
     || (typeof entry.displayName === 'string' && entry.displayName.trim())
-    || (senderId === 'unknown' ? '未知成员' : `成员_${senderId.slice(-4)}`);
+    || (senderId === 'unknown' ? '未知成员' : '成员');
   const replyTo = typeof entry.replyToMsgId === 'string' && entry.replyToMsgId.trim()
     ? entry.replyToMsgId.trim()
     : null;
@@ -172,6 +172,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private readonly pendingAutoChecks = new Set<string>();
   private readonly hydratedQuoteCache = new Map<string, MemoryRawMessage | null>();
   private readonly scopeGeneration = new Map<string, number>();
+  private readonly archivedIdentityCache = new Map<string, ReturnType<MemoryConsolidationStore['listDatasetIdentityIds']>>();
   private readonly recallCache = new Map<
     string,
     { readonly expiresAt: number; readonly value: MemoryRecallContextResult | null }
@@ -212,6 +213,19 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const dbPath = path.join(this.runtime.rootDir, '.run', 'memory', 'consolidation.sqlite');
     this.store = new MemoryConsolidationStore(dbPath);
     this.engine = new MemoryConsolidationEngine(this.store);
+    const store = this.store;
+    this.runtime.bridge.setChatIdentityHooks?.({
+      getOrCreateOpaqueUserRef: (scopeId, userId) => store.getOrCreateOpaqueUserRef(scopeId, userId),
+      resolveOpaqueUserId: (scopeId, userRef) => store.resolveOpaqueUserId(scopeId, userRef),
+      knownIds: scopeId => {
+        let ids = this.archivedIdentityCache.get(scopeId);
+        if (!ids) {
+          ids = store.listDatasetIdentityIds(this.runIdForScope(scopeId));
+          this.archivedIdentityCache.set(scopeId, ids);
+        }
+        return ids;
+      },
+    });
     const interruptedRunIds = this.store.recoverInterruptedRuns();
 
     this.closing = false;
@@ -293,6 +307,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.runtime.firewall.setMemoryIngestHook(undefined);
     }
     this.runtime.bridge.setMemoryRecallProvider(undefined);
+    this.runtime.bridge.setChatIdentityHooks?.(undefined);
+    this.archivedIdentityCache.clear();
     this.runtime.setMemoryPipelineBadgesProvider(undefined);
     this.runtime.configService.off('change', this.onConfigChange);
     if (this.autoTimer) {
@@ -339,6 +355,12 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
   private runIdForScope(scopeId: string): string {
     return `scope:${scopeId}`;
+  }
+
+  private modelIdentity(scopeId: string) {
+    const { botId, groupIds } = this.runtime.configService.get().qq;
+    const mapper = this.runtime.bridge.contextStore.getMapper(scopeId);
+    return { scopeId, botId, groupIds, userIds: mapper.sensitiveIdentityIds(), messageIds: [...mapper.sensitiveMessageIds()] };
   }
 
   private formatScopeLabel(scopeId: string): string {
@@ -407,6 +429,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async expandForwardBundle(
+    scopeId: string,
     forwardId: string,
     depth: number,
     audio?: { readonly collected: QQInboundAudio[]; readonly branch: number },
@@ -422,13 +445,21 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       if (rawNodes.length === 0) return null;
 
       const botId = this.runtime.configService.get().qq.botId;
+      const mapper = this.runtime.bridge.contextStore.getMapper(scopeId);
+      const nodes = rawNodes.slice(0, 30).map(raw => {
+        const node = asRecord(raw);
+        return asRecord(node?.data) ?? node;
+      });
+      mapper.registerSensitiveUserIds(nodes.flatMap(data => {
+        const uid = asRecord(data?.sender)?.user_id ?? data?.user_id ?? data?.uin;
+        return typeof uid === 'number' || typeof uid === 'string' ? [uid] : [];
+      }));
+      mapper.registerSensitiveMessageIds(nodes.flatMap(data => data?.message_id == null ? [] : [String(data.message_id)]));
       const indent = depth > 0 ? '  '.repeat(depth) : '';
       const lines: string[] = [];
       let totalChars = 0;
 
-      for (let i = 0; i < Math.min(rawNodes.length, 30); i += 1) {
-        const node = asRecord(rawNodes[i]);
-        const nodeData = asRecord(node?.data) ?? node;
+      for (const [i, nodeData] of nodes.entries()) {
         if (!nodeData) continue;
 
         const sender = parseSender(nodeData.sender);
@@ -437,7 +468,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         const speaker = sender?.card
           || sender?.nickname
           || (typeof nodeData.nickname === 'string' && nodeData.nickname.trim())
-          || (uidStr ? `成员_${uidStr.slice(-4)}` : '未知成员');
+          || (uidStr ? `成员(${mapper.toUserRef(uidStr)})` : '未知成员');
 
         const parsed = parseMessageContent(nodeData.content ?? nodeData.message ?? nodeData.raw_message, botId);
         let nodeText = parsed.text.replace(/\s+/gu, ' ').trim();
@@ -452,7 +483,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
           const nestedParts: string[] = [];
           for (const [offset, fwd] of parsed.forwards.slice(0, 2).entries()) {
             if (!fwd.id) continue;
-            const nested = await this.expandForwardBundle(fwd.id, depth + 1, audio && {
+            const nested = await this.expandForwardBundle(scopeId, fwd.id, depth + 1, audio && {
               collected: audio.collected,
               branch: audio.branch * 64 + i * 2 + offset,
             });
@@ -466,7 +497,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         }
         if (!nodeText) continue;
 
-        const line = `${indent}> ${speaker}: ${nodeText}`;
+        const line = mapper.sanitizeText(`${indent}> ${speaker}: ${nodeText}`);
         if (totalChars + line.length > 2400) {
           lines.push(`${indent}> …（共 ${rawNodes.length} 条，已截断）`);
           break;
@@ -483,6 +514,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async expandForwardInText(
+    scopeId: string,
     text: string,
     msgId: string,
     knownForwardIds?: readonly string[],
@@ -510,7 +542,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
     const expandedList: string[] = [];
     for (const [offset, fwdId] of forwardIds.slice(0, 2).entries()) {
-      const expanded = await this.expandForwardBundle(fwdId, 0, audio && {
+      const expanded = await this.expandForwardBundle(scopeId, fwdId, 0, audio && {
         collected: audio,
         branch: offset + 1,
       });
@@ -536,6 +568,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private bumpScopeGeneration(scopeId: string): void {
     const next = this.getScopeGeneration(scopeId) + 1;
     this.scopeGeneration.set(scopeId, next);
+    this.archivedIdentityCache.delete(scopeId);
     const prefix = `${scopeId}\0`;
     for (const key of this.recallCache.keys()) {
       if (key.startsWith(prefix)) {
@@ -572,9 +605,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     this.hydratedQuoteCache.set(replyId, value);
   }
 
-  private async fetchQuoteFromOneBot(replyId: string): Promise<MemoryRawMessage | null> {
-    if (this.hydratedQuoteCache.has(replyId)) {
-      return this.hydratedQuoteCache.get(replyId) ?? null;
+  private async fetchQuoteFromOneBot(scopeId: string, replyId: string): Promise<MemoryRawMessage | null> {
+    const cacheKey = `${scopeId}\0${replyId}`;
+    if (this.hydratedQuoteCache.has(cacheKey)) {
+      return this.hydratedQuoteCache.get(cacheKey) ?? null;
     }
     if (!this.runtime.isOneBotConnected()) {
       return null;
@@ -584,8 +618,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       const rawRes = asRecord(
         await this.runtime.onebot.query('get_msg', { message_id: normalizeMessageIdParam(replyId) }),
       );
-      if (!rawRes) {
-        this.cacheHydratedQuote(replyId, null);
+      if (!rawRes || (rawRes.group_id != null && String(rawRes.group_id) !== '0' && String(rawRes.group_id) !== scopeId)) {
+        this.cacheHydratedQuote(cacheKey, null);
         return null;
       }
       const parsed = parseMessageContent(rawRes.message ?? rawRes.raw_message, botId);
@@ -595,17 +629,18 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       const senderId = rawUid !== undefined && rawUid !== null ? String(rawUid) : 'unknown';
       const senderName = sender?.card
         || sender?.nickname
-        || (senderId === 'unknown' ? '未知成员' : `成员_${senderId.slice(-4)}`);
+        || (senderId === 'unknown' ? '未知成员' : '成员');
       let content = parsed.text.trim();
       if (parsed.hasForward && content.includes('[合并转发]')) {
         content = await this.expandForwardInText(
+          scopeId,
           content,
           replyId,
           parsed.forwards.map(f => f.id).filter((id): id is string => Boolean(id)),
         );
       }
       if (!content) {
-        this.cacheHydratedQuote(replyId, null);
+        this.cacheHydratedQuote(cacheKey, null);
         return null;
       }
       const msg: MemoryRawMessage = {
@@ -616,7 +651,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         content,
         reply_to: parsed.replyToMsgId ?? null,
       };
-      this.cacheHydratedQuote(replyId, msg);
+      this.cacheHydratedQuote(cacheKey, msg);
       return msg;
     } catch {
       return null;
@@ -625,12 +660,13 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
   private async enrichBatchBeforeConsolidation(runId: string, batchId: string): Promise<Record<string, MemoryRawMessage>> {
     const store = this.requireStore();
+    const scopeId = runId.replace(/^scope:/u, '');
     const batchMessages = store.getBatchMessages(runId, batchId);
 
     // 1. Expand unexpanded merged forwards in current batch messages
     for (const msg of batchMessages) {
       if (msg.content.includes('[合并转发]') && !msg.content.includes('[合并转发（')) {
-        const expanded = await this.expandForwardInText(msg.content, msg.msg_id).catch(() => msg.content);
+        const expanded = await this.expandForwardInText(scopeId, msg.content, msg.msg_id).catch(() => msg.content);
         if (expanded !== msg.content) {
           store.updateRawMessageContent(runId, msg.msg_id, expanded);
         }
@@ -648,7 +684,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const replyContext = { ...store.getMessagesByIds(runId, replyIds) };
     for (const [id, quoted] of Object.entries(replyContext)) {
       if (quoted.content.includes('[合并转发]') && !quoted.content.includes('[合并转发（')) {
-        const expanded = await this.expandForwardInText(quoted.content, quoted.msg_id).catch(() => quoted.content);
+        const expanded = await this.expandForwardInText(scopeId, quoted.content, quoted.msg_id).catch(() => quoted.content);
         if (expanded !== quoted.content) {
           store.updateRawMessageContent(runId, quoted.msg_id, expanded);
           replyContext[id] = { ...quoted, content: expanded };
@@ -658,7 +694,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
     for (const replyId of replyIds) {
       if (replyContext[replyId]) continue;
-      const hydrated = await this.fetchQuoteFromOneBot(replyId);
+      const hydrated = await this.fetchQuoteFromOneBot(scopeId, replyId);
       if (hydrated) {
         replyContext[replyId] = hydrated;
       }
@@ -679,7 +715,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const nestedAudio: QQInboundAudio[] = [];
     if (inbound.hasForward || text.includes('[合并转发]')) {
       const fwdIds = inbound.forwards?.map(f => f.id).filter((id): id is string => Boolean(id));
-      text = await this.expandForwardInText(text, msgId, fwdIds, nestedAudio).catch(() => text);
+      text = await this.expandForwardInText(scopeId, text, msgId, fwdIds, nestedAudio).catch(() => text);
       if (this.runtime.bridge.contextStore.isMessageRecalled(scopeId, msgId) || this.store !== store) return;
     }
     const allAudio = [...(inbound.audios ?? []), ...nestedAudio];
@@ -770,6 +806,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       sourceRef: scopeId,
       messages: batch,
     });
+    if (insertedCount > 0) this.bumpScopeGeneration(scopeId);
     const lastMsgId = batch[batch.length - 1]!.msg_id;
     await this.finishRawMessageIngest(scopeId, lastMsgId, insertedCount > 0, insertedCount);
   }
@@ -787,7 +824,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
   private inboundSenderName(inbound: QQInbound): string {
     return (inbound.sender?.card?.trim() || inbound.sender?.nickname?.trim())
-      || `成员_${String(inbound.userId).slice(-4)}`;
+      || '成员';
   }
 
   private settleAudioMessage(scopeId: string, msgId: string, unavailable = false): void {
@@ -936,13 +973,14 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const messages = collectedList
       .filter(message => !audioMsgIds.has(message.msg_id))
       .sort((a, b) => a.timestamp - b.timestamp);
-    store.upsertDatasetMessages({
+    const { insertedCount } = store.upsertDatasetMessages({
       datasetId: runId,
       name: this.formatScopeLabel(scopeId),
       sourceType: 'live_scope',
       sourceRef: scopeId,
       messages,
     });
+    if (insertedCount > 0) this.bumpScopeGeneration(scopeId);
 
     const resolvedModel = modelStatus ?? await this.getModelStatus();
     store.ensureScopeRun({
@@ -1052,6 +1090,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       {
         embeddingEndpoint: resolved.embeddingEndpoint,
         embeddingTimeoutMs: 1500,
+        mapper: this.runtime.bridge.contextStore.getMapper?.(req.scopeId),
       },
     );
     const formattedSection = [res.formattedSection, audioSection, imageSection].filter(Boolean).join('\n\n');
@@ -1104,10 +1143,12 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private formatImageRecall(scopeId: string, messages: readonly MemoryImageMessage[], maxChars: number): string {
     if (!messages.length || maxChars < 100) return '';
     const mapper = this.runtime.bridge.contextStore.getMapper(scopeId);
+    mapper.registerSensitiveUserIds(messages.map(hit => hit.message.sender_id));
+    mapper.registerSensitiveMessageIds(messages.map(hit => hit.message.msg_id));
     const lines = ['【历史图片】（机器识别结果，可能有误）'];
     let budget = maxChars - lines[0]!.length;
     for (const hit of messages) {
-      const prefix = `- ${mapper.toMsgRef(hit.message.msg_id)} ${mapper.sanitizeText(hit.message.sender_name)} `;
+      const prefix = `- ${mapper.toMsgRef(hit.message.msg_id)} ${this.mediaSpeaker(mapper, hit.message)} `;
       const text = mapper.sanitizeText(hit.imageText).replace(/\s+/gu, ' ').trim();
       const maxText = Math.min(240, Math.floor((budget - prefix.length - 3) / 2));
       if (maxText < 10) break;
@@ -1122,11 +1163,13 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private formatAudioRecall(scopeId: string, messages: readonly MemoryAudioMessage[], maxChars: number): string {
     if (messages.length === 0 || maxChars < 100) return '';
     const mapper = this.runtime.bridge.contextStore.getMapper(scopeId);
+    mapper.registerSensitiveUserIds(messages.map(hit => hit.message.sender_id));
+    mapper.registerSensitiveMessageIds(messages.map(hit => hit.message.msg_id));
     const lines = ['【历史音频】（用户内容，可用 get_chat_audio 查看）'];
     let budget = maxChars - lines[0]!.length;
     for (const hit of messages) {
       const ref = mapper.toMsgRef(hit.message.msg_id);
-      const sender = mapper.sanitizeText(hit.message.sender_name);
+      const sender = this.mediaSpeaker(mapper, hit.message);
       const text = mapper.sanitizeText(hit.audioText).replace(/\s+/gu, ' ').trim();
       const prefix = `- ${ref} ${sender} `;
       const maxText = Math.min(240, Math.floor((budget - prefix.length - 3) / 2));
@@ -1138,6 +1181,11 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       budget -= line.length + 1;
     }
     return lines.length > 1 ? lines.join('\n') : '';
+  }
+
+  private mediaSpeaker(mapper: ReturnType<typeof this.runtime.bridge.contextStore.getMapper>, message: MemoryRawMessage): string {
+    const ref = mapper.toUserRef(message.sender_id);
+    return mapper.sanitizeText(`${message.sender_name}(${ref})`);
   }
 
   private async syncAllRealScopes(): Promise<void> {
@@ -1386,6 +1434,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
           embeddingEndpoint,
           replyContextById,
           allowCombinedPass: true,
+          identity: this.modelIdentity(scopeId),
         });
         this.bumpScopeGeneration(scopeId);
         this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
@@ -1431,6 +1480,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
               replyContextById,
               workingSet,
               allowCombinedPass: true,
+              identity: this.modelIdentity(scopeId),
             });
             this.bumpScopeGeneration(scopeId);
             this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {

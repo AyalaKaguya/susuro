@@ -164,7 +164,7 @@ export class ImagePipeline {
       return {
         message: {
           msg_id: String(row.message), timestamp: inbound.ts, sender_id: String(inbound.userId),
-          sender_name: inbound.sender?.card?.trim() || inbound.sender?.nickname?.trim() || `成员_${String(inbound.userId).slice(-4)}`,
+          sender_name: inbound.sender?.card?.trim() || inbound.sender?.nickname?.trim() || '成员',
           content: inbound.text || inbound.directText || '', reply_to: inbound.replyToMsgId ?? null,
         },
         status: row.status as ImageResult['status'],

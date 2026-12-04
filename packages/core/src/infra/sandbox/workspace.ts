@@ -1,4 +1,5 @@
-import { lstat, mkdir, readdir, realpath, rm } from 'node:fs/promises';
+import { createHmac, randomBytes } from 'node:crypto';
+import { chmod, link, lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { SandboxConfig } from '../config/schema.js';
 import type { QuotaStatus, SandboxWorkspace } from './types.js';
@@ -25,6 +26,45 @@ export function toSafeScopeKey(scopeId: string): string {
   return cleaned;
 }
 
+export function toOpaqueSandboxKey(scopeId: string, salt: string | Buffer): string {
+  return `s_${createHmac('sha256', salt).update(scopeId.trim()).digest('hex').slice(0, 12)}`;
+}
+
+function existsStat(file: string) {
+  return lstat(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+}
+
+async function loadScopeSalt(baseDir: string): Promise<Buffer> {
+  const saltPath = path.join(baseDir, '.scope-salt');
+  if (!await existsStat(saltPath)) {
+    const tmp = path.join(baseDir, `.scope-salt-${randomBytes(8).toString('hex')}`);
+    await writeFile(tmp, randomBytes(32), { mode: 0o600, flag: 'wx' });
+    try {
+      await link(tmp, saltPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    } finally {
+      await rm(tmp, { force: true });
+    }
+  }
+  const stat = await lstat(saltPath);
+  if (!stat.isFile()) throw new Error('Invalid sandbox scope salt');
+  if ((stat.mode & 0o777) !== 0o600) await chmod(saltPath, 0o600);
+  const salt = await readFile(saltPath);
+  if (salt.length !== 32) throw new Error('Invalid sandbox scope salt length');
+  return salt;
+}
+
+async function ensureDirectory(dir: string): Promise<void> {
+  await mkdir(dir, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
+  if (!(await lstat(dir)).isDirectory()) throw new Error('Invalid sandbox directory');
+}
+
 /**
  * Manages isolated per-conversation directories with path-traversal protection and quotas.
  */
@@ -33,24 +73,34 @@ export class WorkspaceManager {
 
   async ensureWorkspace(scopeId: string): Promise<SandboxWorkspace> {
     const cfg = this.getConfig();
-    const scopeKey = toSafeScopeKey(scopeId);
+    const legacyKey = toSafeScopeKey(scopeId);
     const baseRoot = path.resolve(cfg.rootDir);
     await mkdir(baseRoot, { recursive: true, mode: 0o700 });
     const baseReal = await realpath(baseRoot);
+    const scopeKey = toOpaqueSandboxKey(scopeId, await loadScopeSalt(baseReal));
 
     const rootDir = path.join(baseReal, scopeKey);
+    const legacyDir = path.join(baseReal, legacyKey);
+    if (!await existsStat(rootDir) && (await existsStat(legacyDir))?.isDirectory()) {
+      try {
+        await rename(legacyDir, rootDir);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(code ?? '') || !(await existsStat(rootDir))?.isDirectory()) throw error;
+      }
+    }
     const workspaceDir = path.join(rootDir, 'workspace');
     const tmpDir = path.join(rootDir, 'tmp');
 
-    await mkdir(workspaceDir, { recursive: true, mode: 0o700 });
-    await mkdir(tmpDir, { recursive: true, mode: 0o700 });
+    await ensureDirectory(rootDir);
+    await Promise.all([ensureDirectory(workspaceDir), ensureDirectory(tmpDir)]);
 
     return {
       scopeId,
       scopeKey,
-      rootDir: await realpath(rootDir),
-      workspaceDir: await realpath(workspaceDir),
-      tmpDir: await realpath(tmpDir),
+      rootDir,
+      workspaceDir,
+      tmpDir,
     };
   }
 

@@ -268,13 +268,13 @@ test('engine retries invalid JSON and hallucinated evidence_ids and records full
                   summary: '老K与阿哲讨论 Node 24 SQLite WAL 迁移',
                   participants: ['老K', '阿哲'],
                   importance: 4,
-                  evidence_ids: ['m101', 'm102'],
+                  evidence_ids: ['m1', 'm2'],
                   reason: '前两条消息真实存在',
                 },
               ],
               discarded: [
-                { msg_id: 'm103', category: 'meme', evidence_ids: ['m103'], reason: '纯图片消息' },
-                { msg_id: 'm104', category: 'repeat', evidence_ids: ['m104'], reason: '+1 复读' },
+                { msg_id: 'm3', category: 'meme', evidence_ids: ['m3'], reason: '纯图片消息' },
+                { msg_id: 'm4', category: 'repeat', evidence_ids: ['m4'], reason: '+1 复读' },
               ],
             }),
             durationMs: 12,
@@ -292,8 +292,8 @@ test('engine retries invalid JSON and hallucinated evidence_ids and records full
                   entity_type: 'Person',
                   aliases: [],
                   description: '开发者',
-                  evidence_ids: ['m101'],
-                  reason: 'm101 发言',
+                  evidence_ids: ['m1'],
+                  reason: 'm1 发言',
                 },
               ],
               relations: [],
@@ -640,12 +640,12 @@ test('prompts carry cross-batch reply quotes and expanded forward bundles while 
 
     const b2Trace = store.listTraces(run.run.runId, batches[1]!.batchId)[0]!;
     const b2Detail = store.getTraceDetail(run.run.runId, b2Trace.traceId)!;
-    assert.match(b2Detail.userPrompt, /\[引用回复 Alice\(msg=q1\): "这是最初被引用到的服务器报错截图说明"\]/u);
+    assert.match(b2Detail.userPrompt, /\[引用回复 Alice\(u1, msg=m2\): "这是最初被引用到的服务器报错截图说明"\]/u);
     assert.doesNotMatch(b2Detail.userPrompt, /:\s*\[引用\]\s*这个报错/u);
 
     const b3Trace = store.listTraces(run.run.runId, batches[2]!.batchId)[0]!;
     const b3Detail = store.getTraceDetail(run.run.runId, b3Trace.traceId)!;
-    assert.match(b3Detail.userPrompt, /\[引用回复 Dave\(msg=ext-quote-99\): "历史外置被引用消息正文"\]/u);
+    assert.match(b3Detail.userPrompt, /\[引用回复 Dave\(u\d+, msg=m2\): "历史外置被引用消息正文"\]/u);
     assert.match(b3Detail.userPrompt, /\[合并转发（共 2 条）\]/u);
     assert.match(b3Detail.userPrompt, /> Alice: 日志第1行 OOM/u);
   } finally {
@@ -867,7 +867,7 @@ test('recallForPrompt formats MaiBot-style context and degrades gracefully on mi
       silenceGapMs: 20 * 60_000,
     });
     store.appendPendingBatches(gwRun.run.runId, scopeId, { strategy: 'count', windowSize: 12 });
-    const sampleEvIds = [BUILTIN_SAMPLE_MESSAGES[0]!.msg_id];
+    const sampleEvIds = ['m1'];
     const mockChat: MemoryChatCompletionAdapter = {
       async complete({ stage }) {
         if (stage === 'episodes') {
@@ -906,7 +906,7 @@ test('recallForPrompt formats MaiBot-style context and degrades gracefully on mi
           durationMs: 1,
           content: JSON.stringify({
             profile_diffs: [{
-              person_id: BUILTIN_SAMPLE_MESSAGES[0]!.sender_id,
+              person_id: 'u1',
               person_name: BUILTIN_SAMPLE_MESSAGES[0]!.sender_name,
               field: '关注方向',
               op: 'add',

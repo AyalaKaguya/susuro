@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isIdentityAlias, normalizePersonName } from './identities.js';
 import type {
   GraphStageOutput,
   MemoryEntityRecord,
@@ -47,15 +48,27 @@ export function mergeGraphExtraction(input: {
 } {
   const now = new Date().toISOString();
   const entitiesById = new Map<string, MemoryEntityRecord>();
-  const keyToEntityId = new Map<string, string>();
+  const keyToEntityIds = new Map<string, Set<string>>();
+  const personByExternalId = new Map<string, string>();
+  const extractedByKey = new Map<string, Set<string>>();
+
+  const indexKey = (index: Map<string, Set<string>>, name: string, id: string) => {
+    const key = normalizeEntityKey(name);
+    if (!key) return;
+    let ids = index.get(key);
+    if (!ids) index.set(key, ids = new Set());
+    ids.add(id);
+  };
 
   const indexEntityKeys = (entity: MemoryEntityRecord) => {
-    keyToEntityId.set(normalizeEntityKey(entity.canonicalName), entity.entityId);
+    if (entity.entityType === 'Person' && entity.externalId) personByExternalId.set(entity.externalId, entity.entityId);
+    indexKey(keyToEntityIds, entity.canonicalName, entity.entityId);
     for (const alias of entity.aliases) {
-      const k = normalizeEntityKey(alias);
-      if (k) keyToEntityId.set(k, entity.entityId);
+      if (!isIdentityAlias(alias)) indexKey(keyToEntityIds, alias, entity.entityId);
     }
   };
+  const entitiesForKeys = (index: Map<string, Set<string>>, names: readonly string[]) =>
+    [...new Set(names.flatMap(name => [...(index.get(normalizeEntityKey(name)) ?? [])]))].map(id => entitiesById.get(id)!);
 
   for (const existing of input.existingEntities) {
     entitiesById.set(existing.entityId, existing);
@@ -67,21 +80,23 @@ export function mergeGraphExtraction(input: {
     name: string,
     aliases: readonly string[],
     entityType: MemoryEntityType,
+    externalId?: string,
   ): MemoryEntityRecord | undefined => {
-    const candidates = [name, ...aliases];
-    for (const candidate of candidates) {
-      const key = normalizeEntityKey(candidate);
-      const id = keyToEntityId.get(key);
-      if (id && entitiesById.has(id)) {
-        return entitiesById.get(id);
-      }
+    if (entityType === 'Person' && externalId) {
+      const id = personByExternalId.get(externalId);
+      return id ? entitiesById.get(id) : undefined;
     }
+    const compatible = (entity: MemoryEntityRecord) => entity.entityType === entityType
+      && (entityType !== 'Person' || !entity.externalId);
+    const candidates = entitiesForKeys(keyToEntityIds, [name, ...aliases]).filter(compatible);
+    if (candidates.length === 1) return candidates[0];
+    if (entityType === 'Person' || candidates.length > 1) return undefined;
 
     const vectorHits = input.vectorCandidatesByName?.get(name) ?? [];
     for (const hit of vectorHits) {
       if (hit.score < 0.86) continue;
       const existing = entitiesById.get(hit.entityId);
-      if (existing && existing.entityType === entityType) {
+      if (existing && compatible(existing)) {
         return existing;
       }
     }
@@ -89,16 +104,20 @@ export function mergeGraphExtraction(input: {
   };
 
   for (const rawEntity of input.extracted.entities) {
-    const cleanName = rawEntity.canonical_name.trim();
-    const matched = findMatchedEntity(cleanName, rawEntity.aliases, rawEntity.entity_type);
+    const isPerson = rawEntity.entity_type === 'Person';
+    const externalId = isPerson ? rawEntity.person_id?.trim() || undefined : undefined;
+    const cleanName = isPerson ? normalizePersonName(rawEntity.canonical_name) || '成员' : rawEntity.canonical_name.trim();
+    const cleanAliases = rawEntity.aliases.map(alias => isPerson ? normalizePersonName(alias) : alias).filter(alias => !isIdentityAlias(alias));
+    const matched = findMatchedEntity(cleanName, cleanAliases, rawEntity.entity_type, externalId);
+    let entityId: string;
 
     if (matched) {
       const mergedAliases = uniqueStrings([
         matched.canonicalName,
         ...matched.aliases,
         cleanName,
-        ...rawEntity.aliases,
-      ]).filter(alias => normalizeEntityKey(alias) !== normalizeEntityKey(matched.canonicalName));
+        ...cleanAliases,
+      ]).filter(alias => !isIdentityAlias(alias) && normalizeEntityKey(alias) !== normalizeEntityKey(matched.canonicalName));
 
       const description =
         rawEntity.description.trim().length > matched.description.trim().length
@@ -117,10 +136,10 @@ export function mergeGraphExtraction(input: {
       };
       entitiesById.set(updated.entityId, updated);
       indexEntityKeys(updated);
-      touchedSet.add(updated.entityId);
+      entityId = updated.entityId;
     } else {
-      const entityId = `ent-${randomUUID().slice(0, 8)}`;
-      const aliases = uniqueStrings(rawEntity.aliases).filter(
+      entityId = `ent-${randomUUID().slice(0, 8)}`;
+      const aliases = uniqueStrings(cleanAliases).filter(
         alias => normalizeEntityKey(alias) !== normalizeEntityKey(cleanName),
       );
       const created: MemoryEntityRecord = {
@@ -128,6 +147,7 @@ export function mergeGraphExtraction(input: {
         runId: input.runId,
         canonicalName: cleanName,
         entityType: rawEntity.entity_type,
+        externalId: externalId ?? null,
         aliases,
         description: rawEntity.description.trim(),
         firstBatchId: input.batchId,
@@ -139,18 +159,26 @@ export function mergeGraphExtraction(input: {
       };
       entitiesById.set(entityId, created);
       indexEntityKeys(created);
-      touchedSet.add(entityId);
     }
+    indexKey(extractedByKey, rawEntity.canonical_name, entityId);
+    indexKey(extractedByKey, cleanName, entityId);
+    for (const alias of cleanAliases) indexKey(extractedByKey, alias, entityId);
+    touchedSet.add(entityId);
   }
 
-  const resolveOrCreateEndpoint = (name: string, evidenceIds: readonly string[], reason: string): MemoryEntityRecord => {
-    const existing = findMatchedEntity(name, [], 'Other')
-      ?? (() => {
-        const key = normalizeEntityKey(name);
-        const id = keyToEntityId.get(key);
-        return id ? entitiesById.get(id) : undefined;
-      })();
-    if (existing) return existing;
+  const resolveOrCreateEndpoint = (name: string, evidenceIds: readonly string[], reason: string, externalId?: string | null): MemoryEntityRecord | undefined => {
+    if (externalId) {
+      const id = personByExternalId.get(externalId);
+      if (id) return entitiesById.get(id);
+      return undefined;
+    }
+    const fromBatch = entitiesForKeys(extractedByKey, [name]);
+    const candidates = fromBatch.length > 0 ? fromBatch : entitiesForKeys(keyToEntityIds, [name]);
+    if (candidates.length === 1) return candidates[0];
+    if (candidates.length > 1) {
+      const evidenced = candidates.filter(e => evidenceIds.some(id => e.evidenceIds.includes(id)));
+      return evidenced.length === 1 ? evidenced[0] : undefined;
+    }
 
     const entityId = `ent-${randomUUID().slice(0, 8)}`;
     const created: MemoryEntityRecord = {
@@ -182,9 +210,9 @@ export function mergeGraphExtraction(input: {
   }
 
   for (const rawRel of input.extracted.relations) {
-    const source = resolveOrCreateEndpoint(rawRel.source, rawRel.evidence_ids, rawRel.reason);
-    const target = resolveOrCreateEndpoint(rawRel.target, rawRel.evidence_ids, rawRel.reason);
-    if (source.entityId === target.entityId) continue;
+    const source = resolveOrCreateEndpoint(rawRel.source, rawRel.evidence_ids, rawRel.reason, rawRel.source_person_id);
+    const target = resolveOrCreateEndpoint(rawRel.target, rawRel.evidence_ids, rawRel.reason, rawRel.target_person_id);
+    if (!source || !target || source.entityId === target.entityId) continue;
 
     const key = relationKey(source.entityId, rawRel.predicate, target.entityId);
     const existing = relationsByKey.get(key);

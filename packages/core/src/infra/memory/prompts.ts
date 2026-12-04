@@ -7,7 +7,7 @@ import type {
   MemorySlangEntryRecord,
 } from './types.js';
 
-export const MEMORY_PROMPT_VERSION = 'v2';
+export const MEMORY_PROMPT_VERSION = 'v3';
 
 /**
  * Shared byte-for-byte static system prefix across episodes / graph / social stages
@@ -18,8 +18,9 @@ export const MEMORY_SHARED_SYSTEM_PREFIX = [
   '全局硬性约束：',
   '1. 只返回严格合法的 JSON 对象，不要附加 markdown 代码块或额外解释。',
   '2. 所有输出的每一项（episode / discarded / entity / relation / profile_diff / slang_diff）都必须携带非空 evidence_ids 与 reason。',
-  '3. 消息中的 [引用回复 ...] 与 [合并转发（...）] 仅作语义上下文理解参考，evidence_ids 必须且只能填写本批次行首方括号 `[msg_id]` 内的真实 msg_id。',
-  '4. 严格遵循当前子任务段落指定的输出 Schema 与字段类型，禁止凭空编造未在本批对话出现过的人物、事件或 msg_id。',
+  '3. 引用与合并转发只作语义参考。evidence_ids 和 discarded.msg_id 只能填写本批次行首方括号里的 mN 消息句柄。',
+  '4. person_id 使用消息或已有资料给出的 uN 成员句柄。Person 实体能确定成员时填写 person_id，同名但句柄不同的成员须分开。关系两端同名时，用 source_person_id 或 target_person_id 指明成员。名字与别名中不要附句柄。',
+  '5. 严格遵循当前子任务指定的 JSON 字段类型。禁止编造人物、事件或句柄。',
 ].join('\n');
 
 const MAX_SCOPED_PROFILES = 80;
@@ -62,7 +63,7 @@ export function formatMessagesForPrompt(
       if (m.reply_to) {
         const quoted = lookup.get(m.reply_to);
         if (quoted) {
-          replyTag = ` [引用回复 ${quoted.sender_name}(msg=${quoted.msg_id}): "${compactQuote(quoted.content)}"]`;
+          replyTag = ` [引用回复 ${quoted.sender_name}(${quoted.sender_id}, msg=${quoted.msg_id}): "${compactQuote(quoted.content)}"]`;
           body = body.replace(/^\s*\[引用\]\s*/u, '').trim() || body;
         } else {
           replyTag = ` reply_to=${m.reply_to}`;
@@ -192,7 +193,7 @@ export function buildEpisodesPrompt(
     '当前子任务：阶段 1（情景切分与噪音过滤）',
     '请把杂乱的多人穿插群聊按真实话题聚合成若干独立 Episode，并显式列出被丢弃的纯灌水/复读/纯表情包噪音到 discarded，禁止静默丢弃消息。',
     'importance 取值 1~5 整数（1=闲聊零散，3=日常有信息量，5=关键决策/重大状态变化）。',
-    '每条 Discarded 也必须包含非空 evidence_ids（只能来自本批真实 msg_id）与 reason。',
+    '每条 discarded 也必须包含非空 evidence_ids（本批 mN 句柄）与 reason。',
     '输出 Schema:',
     '{"episodes":[{"title":"string","summary":"string","participants":["string"],"start_ts":number,"end_ts":number,"importance":1..5,"evidence_ids":["msg_id"],"reason":"string"}],"discarded":[{"msg_id":"msg_id","category":"flood|meme|repeat|chatter","evidence_ids":["msg_id"],"reason":"string"}]}',
   ].join('\n');
@@ -212,7 +213,7 @@ export function buildGraphPrompt(input: {
   const candidateText = input.candidateEntities.length > 0
     ? [...input.candidateEntities]
         .sort((a, b) => a.entityId.localeCompare(b.entityId))
-        .map(e => `- ${e.canonicalName} [${e.entityType}] aliases=[${e.aliases.join(', ')}] desc="${e.description}"`)
+        .map(e => `- ${e.canonicalName}${e.externalId ? `(${e.externalId})` : ''} [${e.entityType}] aliases=[${e.aliases.join(', ')}] desc="${e.description}"`)
         .join('\n')
     : '（暂无历史候选实体）';
 
@@ -226,7 +227,7 @@ export function buildGraphPrompt(input: {
     '若候选已有实体与当前人物/概念指代同一对象，请优先沿用其 canonical_name 并把新称呼写入 aliases；confidence 取值 0~1 小数。',
     '阶段1已识别情景摘要：\n' + epSummary,
     '向量召回的已有候选实体（用于别名对齐与去重）：\n' + candidateText,
-    '输出 Schema:\n{"entities":[{"canonical_name":"string","entity_type":"Person|Project|Concept|Event|Place|Other","aliases":["string"],"description":"string","evidence_ids":["msg_id"],"reason":"string"}],"relations":[{"source":"entity_name","predicate":"string","target":"entity_name","confidence":0.8,"evidence_ids":["msg_id"],"reason":"string"}]}',
+    '输出 Schema:\n{"entities":[{"canonical_name":"string","entity_type":"Person|Project|Concept|Event|Place|Other","person_id":"uN 或 null","aliases":["string"],"description":"string","evidence_ids":["msg_id"],"reason":"string"}],"relations":[{"source":"entity_name","predicate":"string","target":"entity_name","source_person_id":"uN 或 null","target_person_id":"uN 或 null","confidence":0.8,"evidence_ids":["msg_id"],"reason":"string"}]}',
   ].join('\n\n');
 
   return finalizePrompt(sharedPrefix, stageInstruction);
@@ -264,7 +265,7 @@ export function buildSocialPrompt(input: {
     `已被阶段1标记为噪音的消息 ID: ${discardedIds}`,
     '当前人物画像快照：\n' + profileText,
     '当前群黑话词典：\n' + slangText,
-    '输出 Schema:\n{"profile_diffs":[{"person_id":"string","person_name":"string","field":"string","op":"add|update|remove","old_value":string|null,"new_value":string|null,"evidence_ids":["msg_id"],"reason":"string"}],"slang_diffs":[{"term":"string","op":"add|update|remove","old_meaning":string|null,"new_meaning":string|null,"examples":["string"],"evidence_ids":["msg_id"],"reason":"string"}]}',
+    '输出 Schema:\n{"profile_diffs":[{"person_id":"uN","person_name":"string","field":"string","op":"add|update|remove","old_value":string|null,"new_value":string|null,"evidence_ids":["msg_id"],"reason":"string"}],"slang_diffs":[{"term":"string","op":"add|update|remove","old_meaning":string|null,"new_meaning":string|null,"examples":["string"],"evidence_ids":["msg_id"],"reason":"string"}]}',
   ].join('\n\n');
 
   return finalizePrompt(sharedPrefix, stageInstruction);
@@ -289,7 +290,7 @@ export function buildCombinedPrompt(input: {
   const candidateText = input.candidateEntities.length > 0
     ? [...input.candidateEntities]
         .sort((a, b) => a.entityId.localeCompare(b.entityId))
-        .map(e => `- ${e.canonicalName} [${e.entityType}] aliases=[${e.aliases.join(', ')}] desc="${e.description}"`)
+        .map(e => `- ${e.canonicalName}${e.externalId ? `(${e.externalId})` : ''} [${e.entityType}] aliases=[${e.aliases.join(', ')}] desc="${e.description}"`)
         .join('\n')
     : '（暂无历史候选实体）';
 
@@ -307,7 +308,7 @@ export function buildCombinedPrompt(input: {
     '候选已有实体：\n' + candidateText,
     '当前人物画像快照：\n' + profileText,
     '当前群黑话词典：\n' + slangText,
-    '输出 Schema:\n{"episodes":[{"title":"string","summary":"string","participants":["string"],"start_ts":number,"end_ts":number,"importance":1..5,"evidence_ids":["msg_id"],"reason":"string"}],"discarded":[{"msg_id":"msg_id","category":"flood|meme|repeat|chatter","evidence_ids":["msg_id"],"reason":"string"}],"entities":[{"canonical_name":"string","entity_type":"Person|Project|Concept|Event|Place|Other","aliases":["string"],"description":"string","evidence_ids":["msg_id"],"reason":"string"}],"relations":[{"source":"entity_name","predicate":"string","target":"entity_name","confidence":0.8,"evidence_ids":["msg_id"],"reason":"string"}],"profile_diffs":[{"person_id":"string","person_name":"string","field":"string","op":"add|update|remove","old_value":string|null,"new_value":string|null,"evidence_ids":["msg_id"],"reason":"string"}],"slang_diffs":[{"term":"string","op":"add|update|remove","old_meaning":string|null,"new_meaning":string|null,"examples":["string"],"evidence_ids":["msg_id"],"reason":"string"}]}',
+    '输出 Schema:\n{"episodes":[{"title":"string","summary":"string","participants":["string"],"start_ts":number,"end_ts":number,"importance":1..5,"evidence_ids":["msg_id"],"reason":"string"}],"discarded":[{"msg_id":"msg_id","category":"flood|meme|repeat|chatter","evidence_ids":["msg_id"],"reason":"string"}],"entities":[{"canonical_name":"string","entity_type":"Person|Project|Concept|Event|Place|Other","person_id":"uN 或 null","aliases":["string"],"description":"string","evidence_ids":["msg_id"],"reason":"string"}],"relations":[{"source":"entity_name","predicate":"string","target":"entity_name","source_person_id":"uN 或 null","target_person_id":"uN 或 null","confidence":0.8,"evidence_ids":["msg_id"],"reason":"string"}],"profile_diffs":[{"person_id":"uN","person_name":"string","field":"string","op":"add|update|remove","old_value":string|null,"new_value":string|null,"evidence_ids":["msg_id"],"reason":"string"}],"slang_diffs":[{"term":"string","op":"add|update|remove","old_meaning":string|null,"new_meaning":string|null,"examples":["string"],"evidence_ids":["msg_id"],"reason":"string"}]}',
   ].join('\n\n');
 
   return finalizePrompt(sharedPrefix, stageInstruction);

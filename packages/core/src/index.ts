@@ -114,7 +114,7 @@ export type {
   TriggerMode,
   WakeWordMatch,
 } from './infra/awareness/types.js';
-export { WorkspaceManager, toSafeScopeKey } from './infra/sandbox/workspace.js';
+export { WorkspaceManager, toOpaqueSandboxKey, toSafeScopeKey } from './infra/sandbox/workspace.js';
 export {
   CodexSandboxExecutor,
   DockerSandboxExecutor,

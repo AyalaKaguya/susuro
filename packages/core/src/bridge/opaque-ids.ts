@@ -1,9 +1,5 @@
 import { replaceFaceIdsInText } from '../onebot/qq-faces.js';
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}
-
 class BoundedBiMap<K, V> {
   private readonly forward = new Map<K, V>();
   private readonly reverse = new Map<V, K>();
@@ -36,14 +32,23 @@ class BoundedBiMap<K, V> {
   }
 }
 
+export interface OpaqueUserPersistence {
+  getOrCreateOpaqueUserRef(scopeId: string, userId: string): string;
+  resolveOpaqueUserId(scopeId: string, userRef: string): string | undefined;
+}
+
 /**
  * Per-conversation bidirectional opaque handle translator.
  * Ensures raw QQ user IDs, group IDs, and OneBot message IDs never leak into Agent prompts or tool outputs.
  */
 export class OpaqueIdMapper {
-  private readonly users = new BoundedBiMap<number, string>(5000);
-  private readonly messages = new BoundedBiMap<string, string>(2000);
+  private users = new BoundedBiMap<string, string>(5000);
+  private readonly messages: BoundedBiMap<string, string>;
   private readonly assets = new BoundedBiMap<string, string>(1000);
+  private readonly sensitiveUsers = new Set<string>();
+  private readonly sensitiveGroups = new Set<string>();
+  private readonly sensitiveMessages = new Set<string>();
+  private persistence?: OpaqueUserPersistence;
   private userSeq = 0;
   private msgSeq = 0;
   private assetSeq = 0;
@@ -51,32 +56,69 @@ export class OpaqueIdMapper {
   constructor(
     readonly scopeId: string,
     readonly botId: number,
+    options?: { readonly persistence?: OpaqueUserPersistence; readonly messageCapacity?: number },
   ) {
-    if (botId > 0) {
-      this.users.set(botId, 'bot', botId);
-    }
+    this.persistence = options?.persistence;
+    this.messages = new BoundedBiMap(options?.messageCapacity ?? 2000);
+    if (botId > 0) this.registerSensitiveUserIds([botId]);
+    if (scopeId.startsWith('private:')) this.registerSensitiveUserIds([scopeId.slice(8)]);
+    else this.registerSensitiveGroupIds([scopeId.replace(/^scope:/u, '')]);
   }
 
-  toUserRef(userId: number): string {
-    if (userId === this.botId && this.botId > 0) {
-      return 'bot';
-    }
-    const existing = this.users.getByKey(userId);
+  setUserPersistence(persistence?: OpaqueUserPersistence): void {
+    if (persistence === this.persistence) return;
+    this.persistence = persistence;
+    this.users = new BoundedBiMap(5000);
+    this.userSeq = 0;
+  }
+
+  registerSensitiveUserIds(ids: Iterable<string | number>): void {
+    for (const id of ids) if (/^[1-9]\d*$/u.test(String(id))) this.sensitiveUsers.add(String(id));
+  }
+
+  registerSensitiveGroupIds(ids: Iterable<string | number>): void {
+    for (const id of ids) if (/^[1-9]\d*$/u.test(String(id))) this.sensitiveGroups.add(String(id));
+  }
+
+  registerSensitiveMessageIds(ids: Iterable<string>): void {
+    for (const id of ids) if (id.trim()) this.sensitiveMessages.add(id.trim());
+  }
+
+  sensitiveIdentityIds(): readonly string[] {
+    return [...this.sensitiveUsers, ...this.sensitiveGroups];
+  }
+
+  sensitiveMessageIds(): Iterable<string> {
+    return this.sensitiveMessages.values();
+  }
+
+  toUserRef(userId: number | string): string {
+    const key = String(userId).trim();
+    if (this.botId > 0 && key === String(this.botId)) return 'bot';
+    if (!key || key === '0' || key === 'unknown') return 'u0';
+    this.registerSensitiveUserIds([key]);
+    const existing = this.users.getByKey(key);
     if (existing) return existing;
-    const ref = `u${++this.userSeq}`;
-    this.users.set(userId, ref, this.botId);
+    const ref = this.persistence?.getOrCreateOpaqueUserRef(this.scopeId, key) ?? `u${++this.userSeq}`;
+    this.users.set(key, ref);
     return ref;
   }
 
-  resolveUserId(ref: string): number | undefined {
+  resolveUserKey(ref: string): string | undefined {
     const normalized = ref.trim();
-    if (!normalized) return undefined;
-    if (normalized === 'bot' && this.botId > 0) return this.botId;
-    return this.users.getByValue(normalized);
+    if (normalized === 'bot' && this.botId > 0) return String(this.botId);
+    if (!/^u[1-9]\d*$/u.test(normalized)) return undefined;
+    return this.users.getByValue(normalized) ?? this.persistence?.resolveOpaqueUserId(this.scopeId, normalized);
+  }
+
+  resolveUserId(ref: string): number | undefined {
+    const id = Number(this.resolveUserKey(ref));
+    return Number.isSafeInteger(id) && id > 0 ? id : undefined;
   }
 
   toMsgRef(messageId: string): string {
     const clean = messageId.trim();
+    this.registerSensitiveMessageIds([clean]);
     const existing = this.messages.getByKey(clean);
     if (existing) return existing;
     const ref = `m${++this.msgSeq}`;
@@ -112,44 +154,48 @@ export class OpaqueIdMapper {
     if (!text) return text;
     let out = replaceFaceIdsInText(text);
 
-    out = out.replace(/@(\d+)\b/gu, (_, digits: string) => {
-      const uid = Number(digits);
-      if (!Number.isSafeInteger(uid) || uid <= 0) return '@某成员';
-      const ref = this.toUserRef(uid);
-      if (ref === 'bot') return '@Susuro(bot)';
-      const name = resolveDisplayName?.(uid);
-      return name ? `@${name}(${ref})` : `@${ref}`;
-    });
-
-    out = out.replace(/QQ:(\d+)\b/gu, (_, digits: string) => {
+    const describe = (digits: string): string => {
+      if (this.sensitiveGroups.has(digits) && digits !== String(this.botId)) return '当前群聊';
       const uid = Number(digits);
       if (!Number.isSafeInteger(uid) || uid <= 0) return '某成员';
       const ref = this.toUserRef(uid);
       if (ref === 'bot') return 'Susuro(bot)';
-      const name = resolveDisplayName?.(uid);
-      return name ? `${name}(${ref})` : ref;
+      const name = resolveDisplayName?.(uid)?.trim();
+      if (!name || /^QQ\s*[:：]\s*\d+$|^成员_\d{4}$/iu.test(name)) return ref;
+      return `${name}(${ref})`;
+    };
+    const replyRef = (raw: string) => this.resolveMessageId(raw) !== undefined ? raw : this.toMsgRef(raw);
+
+    out = out
+      .replace(/(?:@|QQ\s*[:：]\s*)(\d+)(?!\d)/giu, (match, digits: string) => `${match.startsWith('@') ? '@' : ''}${describe(digits)}`)
+      .replace(/\[(?:回复[:：]|CQ:reply,id=)([^\]]+)\]/gu, (_, id: string) => `[回复:${replyRef(id.trim())}]`)
+      .replace(/(?:scope:|group_)(\d+)(?!\d)/gu, (match, id: string) => this.sensitiveGroups.has(id) ? '当前群聊' : match)
+      .replace(/(?:private:|private_)(\d+)(?!\d)/gu, (match, id: string) => this.sensitiveUsers.has(id) ? '当前私聊' : match)
+      .replace(/成员_\d{4}(?!\d)/gu, '成员');
+
+    // Preserve handles while matching whole digit runs, including signed OneBot message IDs.
+    out = out.replace(/(?<!\d)-?\d+(?!\d)/gu, (id, offset: number, source: string) => {
+      const digits = id.replace(/^-/u, '');
+      if (id === digits && /[uma]/u.test(source[offset - 1] ?? '') && (
+        this.resolveMessageId(source.slice(offset - 1, offset + id.length)) !== undefined
+        || this.resolveAssetKey(source.slice(offset - 1, offset + id.length)) !== undefined
+        || this.users.getByValue(source.slice(offset - 1, offset + id.length)) !== undefined
+      )) return id;
+      const sign = id === digits ? '' : '-';
+      if (this.botId > 0 && digits === String(this.botId)) return `${sign}bot`;
+      if (this.sensitiveGroups.has(digits)) return `${sign}当前群聊`;
+      if (this.sensitiveUsers.has(digits)) return `${sign}${this.toUserRef(digits)}`;
+      if (this.sensitiveMessages.has(id)) return this.toMsgRef(id);
+      return this.sensitiveMessages.has(digits) ? `${sign}${this.toMsgRef(digits)}` : id;
     });
+    // Imported and derived message IDs may contain letters. Check complete tokens and
+    // prefer an already issued handle when its spelling coincides with a source ID.
+    out = out.replace(/(?<![\w:.-])[a-zA-Z0-9_-]+(?:(?:[:.])[a-zA-Z0-9_-]+)*(?![\w:.-])/gu, id =>
+      this.sensitiveMessages.has(id) && !/^-?\d+$/u.test(id) && !this.resolveMessageId(id)
+        ? this.toMsgRef(id) : id);
 
-    out = out.replace(/\[回复:([^\]]+)\]/gu, (_, rawMsgId: string) => {
-      const msgRef = this.toMsgRef(rawMsgId);
-      return `[回复:${msgRef}]`;
-    });
-
-    if (this.scopeId.startsWith('private:')) {
-      const peerStr = this.scopeId.slice('private:'.length);
-      const escScope = escapeRegExp(this.scopeId);
-      out = out.replace(new RegExp(escScope, 'gu'), '当前私聊');
-      if (/^\d+$/u.test(peerStr)) {
-        const peerUid = Number(peerStr);
-        const peerRef = this.toUserRef(peerUid);
-        const escPeer = escapeRegExp(peerStr);
-        out = out.replace(new RegExp(`(?<!\\d)${escPeer}(?!\\d)`, 'gu'), peerRef);
-      }
-    } else if (/^\d+$/u.test(this.scopeId)) {
-      const escGroup = escapeRegExp(this.scopeId);
-      out = out.replace(new RegExp(`(?<!\\d)${escGroup}(?!\\d)`, 'gu'), '当前群聊');
-    }
-
-    return out;
+    return out
+      .replace(/([（(](u\d+|bot)[）)])(?:\s*[（(]\2[）)])+/gu, '$1')
+      .replace(/(?<![\w])(u\d+|bot)\s*[（(]\1[）)]/gu, '$1');
   }
 }

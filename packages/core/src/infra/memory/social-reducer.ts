@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { normalizePersonName } from './identities.js';
 import type {
   MemoryProfileDiffRecord,
   MemoryProfileSnapshotRecord,
@@ -43,8 +44,11 @@ export function applySocialDiffs(input: {
 
   const profileDiffs: MemoryProfileDiffRecord[] = [];
   for (const diff of input.extracted.profile_diffs) {
-    const key = profileKey(diff.person_id, diff.field);
+    const personId = diff.person_id.trim();
+    if (!personId || personId === 'unknown') continue;
+    const key = profileKey(personId, diff.field);
     const existing = profileMap.get(key);
+    const personName = normalizePersonName(diff.person_name) || (existing && normalizePersonName(existing.personName)) || '成员';
     const actualOld = existing ? existing.value : diff.old_value ?? null;
     const newValue = diff.op === 'remove' ? null : (diff.new_value ?? null);
 
@@ -62,8 +66,8 @@ export function applySocialDiffs(input: {
         id: `pdiff-${randomUUID().slice(0, 8)}`,
         runId: input.runId,
         batchId: input.batchId,
-        personId: diff.person_id,
-        personName: diff.person_name,
+        personId,
+        personName,
         field: diff.field,
         op: 'remove',
         oldValue: actualOld,
@@ -80,7 +84,7 @@ export function applySocialDiffs(input: {
       // Refresh evidence pointer without creating a noisy no-op diff
       profileMap.set(key, {
         ...existing,
-        personName: diff.person_name,
+        personName,
         lastBatchId: input.batchId,
         evidenceIds: mergeStrings(existing.evidenceIds, diff.evidence_ids),
         updatedAt: now,
@@ -90,8 +94,8 @@ export function applySocialDiffs(input: {
 
     profileMap.set(key, {
       runId: input.runId,
-      personId: diff.person_id,
-      personName: diff.person_name,
+      personId,
+      personName,
       field: diff.field,
       value: newValue,
       lastBatchId: input.batchId,
@@ -103,8 +107,8 @@ export function applySocialDiffs(input: {
       id: `pdiff-${randomUUID().slice(0, 8)}`,
       runId: input.runId,
       batchId: input.batchId,
-      personId: diff.person_id,
-      personName: diff.person_name,
+      personId,
+      personName,
       field: diff.field,
       op: effectiveOp,
       oldValue: actualOld,

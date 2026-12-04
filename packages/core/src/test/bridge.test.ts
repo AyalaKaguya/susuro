@@ -408,7 +408,7 @@ test('ConversationLoop uses sandbox cwd and silently suppresses NO_REPLY on proa
     await loop.drain();
 
     assert.equal(createdOptions.length, 1);
-    assert.ok(createdOptions[0]!.cwd?.includes('group_100000001'));
+    assert.match(createdOptions[0]!.cwd ?? '', /s_[a-f0-9]{12}\/workspace$/u);
     assert.equal(sentReplies.length, 0);
     await loop.stop();
   } finally {

@@ -16,7 +16,7 @@ import {
   type QQInboundForward,
   type QQInboundImage,
 } from '../onebot/protocol.js';
-import { OpaqueIdMapper } from './opaque-ids.js';
+import { OpaqueIdMapper, type OpaqueUserPersistence } from './opaque-ids.js';
 
 const MAX_MESSAGES_PER_SCOPE = 500;
 const MAX_ASSETS_PER_SCOPE = 300;
@@ -30,6 +30,10 @@ const MAX_WORKSPACE_WRITE_BYTES = 2 * 1024 * 1024;
 const MAX_WORKSPACE_SEARCH_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_WORKSPACE_SEARCH_SCANNED_FILES = 400;
 const GROUP_FILES_CACHE_TTL_MS = 30_000;
+
+export interface ChatIdentityHooks extends OpaqueUserPersistence {
+  knownIds(scopeId: string): { readonly userIds: readonly string[]; readonly messageIds: readonly string[] };
+}
 
 const TEXT_EXTENSIONS = new Set([
   '.txt', '.md', '.markdown', '.json', '.jsonl', '.csv', '.tsv', '.log',
@@ -91,6 +95,13 @@ function normalizeWorkspaceRelPath(workspaceDir: string, absPath: string): strin
 
 function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex');
+}
+
+function forwardInspectionText(message: Pick<QQInbound, 'text' | 'segments'>): string {
+  const mentions = message.segments.filter(segment => segment.type === 'at');
+  if (mentions.length === 0) return message.text;
+  const text = parseMessageContent(message.segments.filter(segment => segment.type !== 'at'), 0).text;
+  return mentions.some(segment => segment.data.qq === 'all') ? `${text}\n@全体成员` : text;
 }
 
 function decodeStrictBase64(raw: string): Buffer {
@@ -271,7 +282,7 @@ interface StoredMessage {
   userRef: string;
   speakerHint?: string;
   text: string;
-  readonly forwardMatchText?: string;
+  forwardMatchText?: string;
   ts: number;
   replyToMsgId?: string;
   readonly mentionedUserIds: number[];
@@ -402,6 +413,8 @@ async function downloadBoundedBytes(
  */
 export class ChatContextStore {
   private readonly archives = new Map<string, ScopeArchive>();
+  private identityHooks?: ChatIdentityHooks;
+  private readonly knownIdentities = new WeakMap<OpaqueIdMapper, ReturnType<ChatIdentityHooks['knownIds']>>();
 
   constructor(
     private readonly deps: {
@@ -409,11 +422,35 @@ export class ChatContextStore {
       readonly awareness?: AwarenessEngine;
       readonly onebot?: OneBotClient;
       readonly sandbox?: SandboxManager;
+      readonly getManagedGroupIds?: () => readonly number[];
     },
   ) {}
 
   getMapper(scopeId: string): OpaqueIdMapper {
-    return this.getArchive(scopeId).mapper;
+    const { mapper } = this.getArchive(scopeId);
+    mapper.registerSensitiveGroupIds(this.deps.getManagedGroupIds?.() ?? []);
+    mapper.registerSensitiveUserIds(this.deps.awareness?.roster.getRoster(scopeId)?.members.keys() ?? []);
+    const known = this.identityHooks?.knownIds(scopeId);
+    if (known && known !== this.knownIdentities.get(mapper)) {
+      mapper.registerSensitiveUserIds(known.userIds);
+      mapper.registerSensitiveMessageIds(known.messageIds);
+      this.knownIdentities.set(mapper, known);
+    }
+    return mapper;
+  }
+
+  setIdentityHooks(hooks?: ChatIdentityHooks): void {
+    this.identityHooks = hooks;
+    for (const [scopeId, archive] of this.archives) {
+      archive.mapper.setUserPersistence(hooks);
+      for (const msg of archive.messages) msg.userRef = archive.mapper.toUserRef(msg.userId);
+      this.knownIdentities.delete(archive.mapper);
+      this.getMapper(scopeId);
+    }
+  }
+
+  sanitizeText(scopeId: string, text: string): string {
+    return this.getMapper(scopeId).sanitizeText(text, uid => this.resolveName(scopeId, uid));
   }
 
   isMessageRecalled(scopeId: string, messageId: string): boolean {
@@ -424,7 +461,7 @@ export class ChatContextStore {
     let archive = this.archives.get(scopeId);
     if (!archive) {
       archive = {
-        mapper: new OpaqueIdMapper(scopeId, this.deps.botId),
+        mapper: new OpaqueIdMapper(scopeId, this.deps.botId, { persistence: this.identityHooks }),
         messages: [],
         messageByRef: new Map(),
         messageByRawId: new Map(),
@@ -442,7 +479,8 @@ export class ChatContextStore {
 
   private resolveName(scopeId: string, userId: number, fallback?: string): string {
     if (userId === this.deps.botId && this.deps.botId > 0) return 'Susuro(Bot)';
-    return this.deps.awareness?.roster.getDisplayLabel(scopeId, userId) ?? fallback ?? `成员(${this.getArchive(scopeId).mapper.toUserRef(userId)})`;
+    const member = this.deps.awareness?.roster.getMember(scopeId, userId);
+    return member?.card || member?.nickname || fallback || this.getArchive(scopeId).mapper.toUserRef(userId);
   }
 
   private registerAsset(
@@ -583,6 +621,9 @@ export class ChatContextStore {
     source = inbound,
   ): { msgRef: string; userRef: string; assetRefs: readonly string[] } {
     const archive = this.getArchive(inbound.groupId);
+    const mapper = this.getMapper(inbound.groupId);
+    mapper.registerSensitiveUserIds([inbound.userId, ...inbound.mentionedUserIds]);
+    if (inbound.replyToMsgId) mapper.registerSensitiveMessageIds([inbound.replyToMsgId]);
     const rawMsgId = inbound.messageId ?? `syn-in-${++archive.syntheticSeq}-${inbound.ts}`;
     const msgRef = archive.mapper.toMsgRef(rawMsgId);
     const userRef = archive.mapper.toUserRef(inbound.userId);
@@ -595,8 +636,6 @@ export class ChatContextStore {
       files: inbound.files ?? parsedFromSegs?.files,
       forwards: inbound.forwards ?? parsedFromSegs?.forwards,
     });
-    const atAll = source.segments.some(({ type, data }) => type === 'at' && data.qq === 'all');
-
     this.pushMessage(archive, {
       msgRef,
       rawMessageId: inbound.messageId,
@@ -604,7 +643,7 @@ export class ChatContextStore {
       userRef,
       speakerHint: displayName ?? inbound.sender?.card ?? inbound.sender?.nickname,
       text: inbound.text,
-      forwardMatchText: atAll ? `${source.text}\n@全体成员` : source.text,
+      forwardMatchText: forwardInspectionText(source),
       ts: inbound.ts,
       replyToMsgId: inbound.replyToMsgId,
       mentionedUserIds: [...inbound.mentionedUserIds],
@@ -663,6 +702,7 @@ export class ChatContextStore {
     if (archive.seededFromAwareness || !this.deps.awareness) return;
     archive.seededFromAwareness = true;
     const timeline = this.deps.awareness.getTimeline(scopeId, 120);
+    archive.mapper.registerSensitiveUserIds(timeline.map(item => item.userId));
     for (const item of timeline) {
       if (item.kind !== 'message' && item.kind !== 'bot_reply') continue;
       if (item.recalled) continue;
@@ -715,7 +755,8 @@ export class ChatContextStore {
         .query('get_msg', { message_id: numericId(rawMessageId) ?? rawMessageId })
         .catch(() => undefined),
     );
-    if (!rawRes) {
+    const sourceGroup = positiveId(rawRes?.group_id);
+    if (!rawRes || (sourceGroup !== undefined && String(sourceGroup) !== scopeId)) {
       if (existing) existing.needsHydration = false;
       return existing;
     }
@@ -747,6 +788,7 @@ export class ChatContextStore {
         existing.assetRefs = [...merged];
       }
       existing.needsHydration = false;
+      existing.forwardMatchText ??= forwardInspectionText(parsed);
       return existing;
     }
 
@@ -757,6 +799,7 @@ export class ChatContextStore {
       userRef: uid > 0 ? archive.mapper.toUserRef(uid) : 'u0',
       speakerHint: sender?.card || sender?.nickname,
       text: parsed.text || (assetRefs.length > 0 ? '[附件消息]' : ''),
+      forwardMatchText: forwardInspectionText(parsed),
       ts,
       replyToMsgId: parsed.replyToMsgId,
       mentionedUserIds: [...parsed.mentionedUserIds],
@@ -788,14 +831,14 @@ export class ChatContextStore {
   private toMessageDto(scopeId: string, archive: ScopeArchive, msg: StoredMessage): ChatMessageDto {
     const speaker = msg.isBot
       ? 'Susuro(Bot)'
-      : this.resolveName(scopeId, msg.userId, msg.speakerHint);
+      : archive.mapper.sanitizeText(this.resolveName(scopeId, msg.userId, msg.speakerHint));
     const sanitizedText = archive.mapper.sanitizeText(msg.text, uid => this.resolveName(scopeId, uid));
     const replyToRef = msg.replyToMsgId ? archive.mapper.toMsgRef(msg.replyToMsgId) : undefined;
     const mentions = msg.mentionedUserIds.map(uid => archive.mapper.toUserRef(uid));
     const assets = msg.assetRefs
       .map(ref => archive.assetByRef.get(ref))
       .filter((a): a is StoredAsset => a !== undefined)
-      .map(a => ({ asset_ref: a.assetRef, kind: a.kind, name: a.name }));
+      .map(a => ({ asset_ref: a.assetRef, kind: a.kind, name: archive.mapper.sanitizeText(a.name) }));
 
     return {
       msg_ref: msg.msgRef,
@@ -878,7 +921,7 @@ export class ChatContextStore {
         chain.push({
           msg_ref: archive.mapper.toMsgRef(item.messageId),
           user_ref: archive.mapper.toUserRef(item.userId),
-          speaker: item.speakerLabel,
+          speaker: archive.mapper.sanitizeText(item.speakerLabel),
           text: archive.mapper.sanitizeText(item.text, uid => this.resolveName(scopeId, uid)),
         });
       }
@@ -915,6 +958,7 @@ export class ChatContextStore {
     }
     for (const s of stats) ids.add(s.userId);
     for (const m of archive.messages) ids.add(m.userId);
+    this.getMapper(scopeId).registerSensitiveUserIds(ids);
 
     const now = Date.now();
     const cutoff5m = now - 300_000;
@@ -942,7 +986,7 @@ export class ChatContextStore {
       }
       out.push({
         user_ref: userRef,
-        display_name: displayName,
+        display_name: archive.mapper.sanitizeText(displayName),
         role,
         is_active_5m: isActive5m,
         recent_message_count: statItem?.messageCount ?? 0,
@@ -999,6 +1043,7 @@ export class ChatContextStore {
 
     const term = opts.query?.trim().toLowerCase() ?? '';
     const targetUserId = opts.user_ref ? archive.mapper.resolveUserId(opts.user_ref) : undefined;
+    if (opts.user_ref && targetUserId === undefined) return [];
     const limit = Math.max(1, Math.min(50, Math.trunc(opts.limit ?? 20)));
     const out: ChatAssetDto[] = [];
 
@@ -1160,7 +1205,7 @@ export class ChatContextStore {
     const archive = this.getArchive(scopeId);
     const asset = archive.assetByRef.get(assetRef.trim());
     if (!asset) {
-      throw new Error(`Unknown asset_ref: ${assetRef}`);
+      throw new Error('Unknown asset_ref');
     }
 
     if (asset.kind === 'forward') {
@@ -1172,7 +1217,17 @@ export class ChatContextStore {
         raw = await this.deps.onebot.query('get_forward_msg', { message_id: asset.forwardId });
       }
       const rec = asRecord(raw);
-      const rawNodes = Array.isArray(rec?.messages) ? rec.messages : Array.isArray(raw) ? raw : [];
+      const rawNodes = (Array.isArray(rec?.messages) ? rec.messages : Array.isArray(raw) ? raw : []).slice(0, 40)
+        .flatMap(node => {
+          const record = asRecord(node);
+          const data = asRecord(record?.data) ?? record;
+          if (!data) return [];
+          const uid = positiveId(asRecord(data.sender)?.user_id ?? data.user_id ?? data.uin) ?? 0;
+          return [{ data, uid }];
+        });
+      const mapper = this.getMapper(scopeId);
+      mapper.registerSensitiveUserIds(rawNodes.map(node => node.uid));
+      mapper.registerSensitiveMessageIds(rawNodes.flatMap(({ data }) => data.message_id == null ? [] : [String(data.message_id)]));
       const outMsgs: Array<{
         user_ref: string;
         speaker: string;
@@ -1181,12 +1236,8 @@ export class ChatContextStore {
         assets: Array<{ asset_ref: string; kind: AssetKind; name: string }>;
       }> = [];
 
-      for (let i = 0; i < Math.min(rawNodes.length, 40); i++) {
-        const node = asRecord(rawNodes[i]);
-        const nodeData = asRecord(node?.data) ?? node;
-        if (!nodeData) continue;
+      for (const { data: nodeData, uid } of rawNodes) {
         const sender = parseSender(nodeData.sender);
-        const uid = positiveId(asRecord(nodeData.sender)?.user_id ?? nodeData.user_id ?? nodeData.uin) ?? 0;
         const userRef = uid > 0 ? archive.mapper.toUserRef(uid) : 'u0';
         const speaker = sender?.card || sender?.nickname || (typeof nodeData.nickname === 'string' && nodeData.nickname.trim()) || (uid > 0 ? this.resolveName(scopeId, uid) : '未知成员');
         const rawTime = numericId(nodeData.time);
@@ -1202,10 +1253,10 @@ export class ChatContextStore {
         const nestedAssets = nestedRefs
           .map(ref => archive.assetByRef.get(ref))
           .filter((a): a is StoredAsset => a !== undefined)
-          .map(a => ({ asset_ref: a.assetRef, kind: a.kind, name: a.name }));
+          .map(a => ({ asset_ref: a.assetRef, kind: a.kind, name: mapper.sanitizeText(a.name) }));
         outMsgs.push({
           user_ref: userRef,
-          speaker,
+          speaker: mapper.sanitizeText(speaker, id => this.resolveName(scopeId, id)),
           time: formatClockIso(ts),
           text: archive.mapper.sanitizeText(parsed.text, id => this.resolveName(scopeId, id)),
           assets: nestedAssets,
@@ -1256,7 +1307,7 @@ export class ChatContextStore {
     } else {
       const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_FILE_DOWNLOAD_BYTES);
       buf = downloaded.buffer;
-      const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}_${asset.name}`);
+      const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}_${archive.mapper.sanitizeText(asset.name)}`);
       await writeFile(target.absPath, buf);
       relPath = target.relPath;
       asset.workspacePath = relPath;
@@ -1266,7 +1317,7 @@ export class ChatContextStore {
     const mimeType = asset.mimeType ?? guessMimeFromExt(asset.name);
     const isText = mimeType.startsWith('text/') || mimeType === 'application/json' || TEXT_EXTENSIONS.has(path.extname(asset.name).toLowerCase());
     if (isText) {
-      const slice = buf.subarray(0, MAX_TEXT_PREVIEW_BYTES);
+      const preview = archive.mapper.sanitizeText(buf.toString('utf8')).slice(0, MAX_TEXT_PREVIEW_BYTES);
       return {
         kind: 'file',
         asset_ref: asset.assetRef,
@@ -1274,7 +1325,7 @@ export class ChatContextStore {
         workspace_path: relPath,
         mime_type: mimeType,
         bytes: buf.byteLength,
-        text_preview: slice.toString('utf8'),
+        text_preview: preview,
         truncated: buf.byteLength > MAX_TEXT_PREVIEW_BYTES,
       };
     }

@@ -785,7 +785,7 @@ export class ChatMcpServer {
           id,
           error: {
             code: -32603,
-            message: error instanceof Error ? error.message : String(error),
+            message: this.contextStore.sanitizeText(session.scopeId, error instanceof Error ? error.message : String(error)),
           },
         },
       };
@@ -864,7 +864,7 @@ export class ChatMcpServer {
           return { content, isError: false };
         } catch (error) {
           return {
-            content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
+            content: [{ type: 'text', text: this.contextStore.sanitizeText(session.scopeId, error instanceof Error ? error.message : String(error)) }],
             isError: true,
           };
         }
@@ -1129,6 +1129,28 @@ export class ChatMcpServer {
     name: string,
     args: Record<string, unknown>,
   ): Promise<ToolContentBlock[]> {
+    const result = await this.executeTool(session, name, args);
+    const mapper = this.contextStore.getMapper(session.scopeId);
+    return result.map(block => {
+      if (block.type !== 'text') return block;
+      let value: unknown;
+      try {
+        value = JSON.parse(block.text);
+      } catch {
+        return { ...block, text: mapper.sanitizeText(block.text) };
+      }
+      return {
+        ...block,
+        text: JSON.stringify(value, (_key, item: unknown) => typeof item === 'string' ? mapper.sanitizeText(item) : item),
+      };
+    });
+  }
+
+  private async executeTool(
+    session: SessionState,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<ToolContentBlock[]> {
     if (session.scheduled) {
       if (name !== 'send_message') throw new Error('定时提醒轮次仅允许发送一条提醒');
       return this.sendScheduledMessage(session, args);
@@ -1209,7 +1231,7 @@ export class ChatMcpServer {
           const entries = hooks.get(scopeId, messageId);
           const audio = entries.slice(offset, offset + 16).map(item => {
             const maxChars = 4000;
-            const text = item.text?.slice(0, maxChars);
+            const text = item.text ? mapper.sanitizeText(item.text).slice(0, maxChars) : undefined;
             return {
               ...projectChatAudio(mapper, { ...item, text }),
               ...(item.text && item.text.length > maxChars ? { transcript_truncated: true } : {}),

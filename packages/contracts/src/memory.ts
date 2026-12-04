@@ -189,6 +189,7 @@ export interface MemoryEntityRecord {
   readonly runId: string;
   readonly canonicalName: string;
   readonly entityType: MemoryEntityType;
+  readonly externalId?: string | null;
   readonly aliases: readonly string[];
   readonly description: string;
   readonly firstBatchId: string;

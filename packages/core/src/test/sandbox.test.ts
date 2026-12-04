@@ -33,8 +33,8 @@ test('SandboxManager isolates workspaces, blocks path traversal/symlinks, and en
     const ws1 = await mgr.prepareSessionWorkspace('100000001', 'workspace-ro');
     const ws2 = await mgr.prepareSessionWorkspace('private:100000004', 'workspace-ro');
     assert.notEqual(ws1.cwd, ws2.cwd);
-    assert.ok(ws1.cwd.includes('group_100000001'));
-    assert.ok(ws2.cwd.includes('private_100000004'));
+    assert.match(ws1.cwd, /s_[a-f0-9]{12}\/workspace$/u);
+    assert.match(ws2.cwd, /s_[a-f0-9]{12}\/workspace$/u);
 
     const safeFile = await mgr.resolveSafePath('100000001', 'notes/hello.txt');
     assert.ok(safeFile.startsWith(ws1.cwd));

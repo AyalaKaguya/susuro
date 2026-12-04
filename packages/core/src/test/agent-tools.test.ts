@@ -931,7 +931,7 @@ test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, f
     bridge.start();
 
     const parsedTrigger = parseMessageContent(
-      '@100000005 [CQ:forward,id=fwd-100] 请帮忙处理 [CQ:face,id=14]',
+      '[CQ:at,qq=100000005] [CQ:forward,id=fwd-100] 请帮忙处理 [CQ:face,id=14]',
       100000005,
     );
     onebot.emit('inbound', {
@@ -964,7 +964,7 @@ test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, f
     }
 
     assert.ifError(promptError);
-    assert.ok(createdSessionOpts?.cwd?.includes('group_100000001'));
+    assert.match(createdSessionOpts?.cwd ?? '', /s_[a-f0-9]{12}\/workspace$/u);
     assert.equal(onebot.sent.length, 3);
 
     // Verify 1: send_group_msg with reply + at + text + face + image(base64://)

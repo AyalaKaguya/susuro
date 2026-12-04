@@ -69,9 +69,9 @@ export class GroupRosterCache {
     return this.rosters.get(groupId)?.members.get(userId);
   }
 
-  getDisplayLabel(groupId: string, userId: number): string {
+  getDisplayLabel(groupId: string, userId: number, fallback = `QQ:${userId}`): string {
     const profile = this.getMember(groupId, userId);
-    const name = profile?.card || profile?.nickname || `QQ:${userId}`;
+    const name = profile?.card || profile?.nickname || fallback;
     const roleTag = roleLabel(profile?.role);
     return roleTag ? `${name}(${roleTag})` : name;
   }

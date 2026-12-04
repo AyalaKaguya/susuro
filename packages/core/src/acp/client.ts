@@ -56,6 +56,7 @@ export interface AcpSessionCreateOptions {
   readonly cwd?: string;
   readonly initialMode?: string;
   readonly scopeId?: string;
+  readonly sanitizeText?: (text: string) => string;
   readonly mcpServers?: readonly AcpMcpServerDeclaration[];
   readonly model?: string;
   readonly reasoningEffort?: Exclude<ReasoningEffort, 'inherit'>;
@@ -145,6 +146,7 @@ interface ActiveTurnTracker {
 interface SessionMeta {
   readonly scopeId: string;
   readonly cwd?: string;
+  readonly sanitizeText?: (text: string) => string;
   actor?: ActorIdentity;
 }
 
@@ -612,7 +614,8 @@ export class StdioAcpClient implements AcpDriver {
         if (st.size > MAX_ACP_READ_FILE_BYTES) {
           throw new Error(`File exceeds ${MAX_ACP_READ_FILE_BYTES} byte read limit`);
         }
-        const rawText = await readFile(targetReal, 'utf8');
+        const fileText = await readFile(targetReal, 'utf8');
+        const rawText = meta.sanitizeText?.(fileText) ?? fileText;
         if (params.line != null || params.limit != null) {
           const allLines = rawText.split(/\r?\n/u);
           const startLine = Math.max(1, Math.trunc(params.line ?? 1));
@@ -767,7 +770,7 @@ export class StdioAcpClient implements AcpDriver {
     this.liveSessions.add(sessionId);
 
     if (options?.scopeId) {
-      this.sessionMeta.set(sessionId, { scopeId: options.scopeId, cwd });
+      this.sessionMeta.set(sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
     }
 
     try {

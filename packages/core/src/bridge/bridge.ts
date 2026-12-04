@@ -12,7 +12,7 @@ import type { OneBotClient, QQAction, QQActionResult, QQObservedFileUpload } fro
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
 import { numericId, parseMessageContent, positiveId } from '../onebot/protocol.js';
 import type { ChatAudioHooks, ChatImageHooks } from './audio.js';
-import { ChatContextStore } from './chat-context-store.js';
+import { ChatContextStore, type ChatIdentityHooks } from './chat-context-store.js';
 import { ChatMcpServer } from './chat-mcp-server.js';
 import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import { countVisibleChars } from './reply-format.js';
@@ -101,6 +101,11 @@ export class AcpBridge {
       awareness,
       onebot,
       sandbox,
+      getManagedGroupIds: () => this.configService.get().qq.groupIds,
+    });
+    this.firewall.setSensitiveIdentityProvider(scopeId => {
+      const mapper = this.contextStore.getMapper(scopeId);
+      return [...mapper.sensitiveIdentityIds(), ...mapper.sensitiveMessageIds()];
     });
     this.chatMcp = new ChatMcpServer(this.contextStore, {
       canSendVoice: scopeId => Boolean(this.resolveOneBotTarget(scopeId))
@@ -202,6 +207,10 @@ export class AcpBridge {
 
   setMemoryRecallProvider(provider?: MemoryRecallProvider): void {
     this.memoryRecallProvider = provider;
+  }
+
+  setChatIdentityHooks(hooks?: ChatIdentityHooks): void {
+    this.contextStore.setIdentityHooks(hooks);
   }
 
   setAudioHooks(hooks?: ChatAudioHooks): void {
@@ -375,7 +384,8 @@ export class AcpBridge {
     this.awareness.ingest(inbound);
     if (inbound.kind !== 'message') return;
 
-    const displayName = this.awareness.roster.getDisplayLabel(inbound.groupId, inbound.userId);
+    const mapper = this.contextStore.getMapper(inbound.groupId);
+    const displayName = this.awareness.roster.getDisplayLabel(inbound.groupId, inbound.userId, mapper.toUserRef(inbound.userId));
     const recorded = this.contextStore.recordInbound(inbound, displayName, rawInbound);
     if (actorRole !== 'blocked' && inbound.messageId && inbound.images?.length) this.imageHooks?.ingest(inbound);
     const loop = this.getOrCreateLoop(inbound.groupId);

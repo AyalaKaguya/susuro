@@ -162,7 +162,7 @@ export class ConversationLoop {
     private readonly sendReply: ReplySender,
     private readonly infra: LoopInfraHooks = {},
   ) {
-    this.context = new ContextBuffer(scopeId, botId, config, infra.mapper);
+    this.context = new ContextBuffer(scopeId, botId, config, infra.mapper, uid => this.resolvePromptDisplayName(uid));
   }
 
   recordPassiveMessage(inbound: QQInbound, displayName?: string): void {
@@ -185,7 +185,8 @@ export class ConversationLoop {
 
   enqueueInbound(inbound: QQInbound, meta: InboundTurnMeta = {}): void {
     if (this.stopped) return;
-    const displayName = meta.actor?.displayName ?? this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId);
+    const displayName = meta.actor?.displayName
+      ?? this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId, this.infra.mapper?.toUserRef(inbound.userId));
     if (!meta.alreadyRecorded) this.context.appendUser(inbound, displayName);
     if (this.queue.length >= MAX_QUEUE_DEPTH) {
       const dropIndex = this.queue.findIndex(item => item.kind === 'inbound' && item.meta.allowSilentSkip);
@@ -319,6 +320,7 @@ export class ConversationLoop {
       const session = await this.acp.createSession({
         scopeId: this.scopeId,
         cwd: sandbox?.cwd,
+        sanitizeText: text => this.infra.contextStore?.sanitizeText(this.scopeId, text) ?? this.infra.mapper?.sanitizeText(text) ?? text,
         ...this.sessionModelOptions(),
         mcpServers: [chat.getMcpDeclaration(token)],
       });
@@ -382,6 +384,7 @@ export class ConversationLoop {
       const handle = await this.acp.createSession({
         scopeId: this.scopeId,
         cwd: wsHandle?.cwd,
+        sanitizeText: text => this.infra.contextStore?.sanitizeText(this.scopeId, text) ?? this.infra.mapper?.sanitizeText(text) ?? text,
         ...modelOptions,
         ...(mcpServers ? { mcpServers } : {}),
       });
@@ -519,7 +522,7 @@ export class ConversationLoop {
       scopeId: this.scopeId,
       userId: inbound.userId,
       qqRole: inbound.sender?.role,
-      displayName: this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId),
+      displayName: this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId, this.infra.mapper?.toUserRef(inbound.userId)),
     };
 
     const attachedImages = this.infra.contextStore
@@ -534,7 +537,8 @@ export class ConversationLoop {
     const effectiveGroup = this.infra.getEffectiveConfig?.(this.scopeId);
     const roleName = this.infra.permission?.resolveRole(actor);
     const audioHooks = this.infra.getAudioHooks?.();
-    const mapper = this.infra.mapper;
+    const mapper = this.infra.contextStore?.getMapper(this.scopeId) ?? this.infra.mapper;
+    mapper?.registerSensitiveMessageIds(awarenessSnapshot?.replyChain.map(entry => entry.messageId) ?? []);
     const audioSections = () => {
       if (!audioHooks || !mapper) return [];
       const sections = [];
@@ -549,7 +553,7 @@ export class ConversationLoop {
         const results = audioHooks.get(this.scopeId, msgId).slice(0, 8);
         if (!results.length) continue;
         const audio = results.map(item => {
-          const text = item.text?.slice(0, remainingChars);
+          const text = item.text ? mapper.sanitizeText(item.text).slice(0, remainingChars) : undefined;
           remainingChars -= text?.length ?? 0;
           return projectChatAudio(mapper, { ...item, text });
         });

@@ -147,6 +147,14 @@ export class MemoryConsolidationStore {
       );
       CREATE INDEX IF NOT EXISTS idx_raw_messages_seq ON memory_raw_messages(dataset_id, seq);
 
+      CREATE TABLE IF NOT EXISTS memory_opaque_users (
+        scope_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        user_ref TEXT NOT NULL,
+        PRIMARY KEY (scope_id, user_id),
+        UNIQUE (scope_id, user_ref)
+      );
+
       CREATE TABLE IF NOT EXISTS memory_audio_messages (
         scope_id TEXT NOT NULL,
         msg_id TEXT NOT NULL,
@@ -232,6 +240,7 @@ export class MemoryConsolidationStore {
         entity_id TEXT NOT NULL,
         canonical_name TEXT NOT NULL,
         entity_type TEXT NOT NULL,
+        external_id TEXT,
         aliases_json TEXT NOT NULL,
         description TEXT NOT NULL,
         first_batch_id TEXT NOT NULL,
@@ -366,6 +375,43 @@ export class MemoryConsolidationStore {
     if (!traceCols.includes('cached_prompt_tokens')) {
       this.db.exec('ALTER TABLE memory_traces ADD COLUMN cached_prompt_tokens INTEGER');
     }
+    if (!this.db.prepare('PRAGMA table_info(memory_entities)').all().some(col => col.name === 'external_id')) {
+      this.db.exec('ALTER TABLE memory_entities ADD COLUMN external_id TEXT');
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_entities_run_external ON memory_entities(run_id, external_id)');
+  }
+
+  getOrCreateOpaqueUserRef(scopeId: string, userId: string): string {
+    const lookup = this.db.prepare('SELECT user_ref FROM memory_opaque_users WHERE scope_id = ? AND user_id = ?');
+    const existing = lookup.get(scopeId, userId)?.user_ref;
+    if (typeof existing === 'string') return existing;
+    const inserted = this.db.prepare(`
+      INSERT INTO memory_opaque_users (scope_id, user_id, user_ref)
+      SELECT ?, ?, 'u' || (COALESCE(MAX(CAST(substr(user_ref, 2) AS INTEGER)), 0) + 1)
+      FROM memory_opaque_users WHERE scope_id = ?
+      ON CONFLICT(scope_id, user_id) DO NOTHING
+      RETURNING user_ref
+    `).get(scopeId, userId, scopeId)?.user_ref;
+    return String(inserted ?? lookup.get(scopeId, userId)!.user_ref);
+  }
+
+  resolveOpaqueUserId(scopeId: string, userRef: string): string | undefined {
+    const id = this.db.prepare('SELECT user_id FROM memory_opaque_users WHERE scope_id = ? AND user_ref = ?')
+      .get(scopeId, userRef)?.user_id;
+    return typeof id === 'string' ? id : undefined;
+  }
+
+  listOpaqueUsers(scopeId: string): Array<{ userId: string; userRef: string }> {
+    return this.db.prepare('SELECT user_id, user_ref FROM memory_opaque_users WHERE scope_id = ? ORDER BY CAST(substr(user_ref, 2) AS INTEGER)')
+      .all(scopeId).map(row => ({ userId: String(row.user_id), userRef: String(row.user_ref) }));
+  }
+
+  listDatasetIdentityIds(datasetId: string): { userIds: string[]; messageIds: string[] } {
+    const ids = this.db.prepare('SELECT sender_id, msg_id, reply_to FROM memory_raw_messages WHERE dataset_id = ?').all(datasetId);
+    return {
+      userIds: [...new Set(ids.map(row => String(row.sender_id)))],
+      messageIds: ids.flatMap(row => row.reply_to ? [String(row.msg_id), String(row.reply_to)] : [String(row.msg_id)]),
+    };
   }
 
   close(): void {
@@ -1464,12 +1510,13 @@ export class MemoryConsolidationStore {
     this.runInTransaction(() => {
       const upsertEnt = this.db.prepare(`
         INSERT INTO memory_entities (
-          run_id, entity_id, canonical_name, entity_type, aliases_json, description,
+          run_id, entity_id, canonical_name, entity_type, external_id, aliases_json, description,
           first_batch_id, last_batch_id, mention_count, evidence_ids_json, reason, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id, entity_id) DO UPDATE SET
           canonical_name = excluded.canonical_name,
           entity_type = excluded.entity_type,
+          external_id = excluded.external_id,
           aliases_json = excluded.aliases_json,
           description = excluded.description,
           first_batch_id = excluded.first_batch_id,
@@ -1487,6 +1534,7 @@ export class MemoryConsolidationStore {
           e.entityId,
           e.canonicalName,
           e.entityType,
+          e.externalId ?? null,
           JSON.stringify(e.aliases),
           e.description,
           e.firstBatchId,
@@ -1862,6 +1910,7 @@ export class MemoryConsolidationStore {
       runId: String(r.run_id),
       canonicalName: String(r.canonical_name),
       entityType: String(r.entity_type) as MemoryEntityType,
+      externalId: r.external_id === null ? null : String(r.external_id),
       aliases: parseJsonArray(r.aliases_json),
       description: String(r.description),
       firstBatchId: String(r.first_batch_id),
@@ -2008,6 +2057,7 @@ export class MemoryConsolidationStore {
       runId: String(r.run_id),
       canonicalName: String(r.canonical_name),
       entityType: String(r.entity_type) as MemoryEntityType,
+      externalId: r.external_id === null ? null : String(r.external_id),
       aliases: parseJsonArray(r.aliases_json),
       description: String(r.description),
       firstBatchId: String(r.first_batch_id),

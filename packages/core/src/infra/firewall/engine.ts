@@ -6,6 +6,7 @@ import type { EffectiveGroupConfig, FirewallConfig, SusuroConfig } from '../conf
 import type { AuditLogger } from '../permission/audit.js';
 import { sanitizeFilenameSegment } from '../sandbox/filename.js';
 import { prepareOutboundPayload } from './outbound-payload.js';
+import { redactKnownIdentities } from './rules.js';
 import {
   BUILTIN_DLP_RULES,
   BUILTIN_OUTBOUND_SEMANTIC_RULES,
@@ -219,6 +220,10 @@ export class FirewallEngine {
     this.memoryIngestHook = hook;
   }
 
+  setSensitiveIdentityProvider(provider: (scopeId: string) => Iterable<string>): void {
+    this.getSensitiveIdentityIds = provider;
+  }
+
   constructor(
     private readonly configProvider: FirewallConfigProvider,
     private readonly audit?: AuditLogger,
@@ -227,6 +232,7 @@ export class FirewallEngine {
       return token && token.length >= 8 ? [token] : [];
     },
     private readonly onMessageBlock?: (event: FirewallMessageBlock) => void,
+    private getSensitiveIdentityIds?: (scopeId: string) => Iterable<string>,
   ) {}
 
   getScopeStageStats(scopeId: string): Record<FirewallStageId, FirewallStageStats> {
@@ -994,20 +1000,24 @@ export class FirewallEngine {
       ...(detail ? { detail } : {}),
     });
 
-    if (!fw.enabled || !fw.outboundEnabled) {
-      return {
-        allowed: true,
-        action: 'allow',
-        reason: 'firewall_disabled',
-        stages: OUTBOUND_STAGE_IDS.map(id => stageTrace(id, 'skipped', 'firewall_disabled')),
-        text: request.text,
-        segments: request.segments,
-        forwardNodes: request.forwardNodes,
-      };
-    }
-
     const traces: FirewallStageTrace[] = [];
     const payload = prepareOutboundPayload(request);
+    const qq = this.configProvider.get().qq;
+    const identityIds = new Set((this.getSensitiveIdentityIds ? [...this.getSensitiveIdentityIds(request.scopeId)] : [])
+      .concat([String(qq.botId), ...qq.groupIds.map(String), request.scopeId.replace(/^private:/u, '')]).filter(id => id && id !== '0'));
+    const identityRule = 'dlp_sensitive_identity';
+    const redactIdentities = () => {
+      const matches: FirewallMatch[] = [];
+      let blocked = false;
+      for (const part of payload.parts) {
+        const text = redactKnownIdentities(part.text, identityIds);
+        if (text === part.text) continue;
+        matches.push({ rule: identityRule, target: part.target });
+        if (part.writable) part.text = text;
+        else blocked = true;
+      }
+      return { matches, blocked };
+    };
     const isUpload = request.action === 'upload_group_file' || request.action === 'upload_private_file';
     let started = Date.now();
 
@@ -1030,6 +1040,27 @@ export class FirewallEngine {
       }
       return { allowed: false, action: 'block', reason, rule, stageId, stages: traces, text: '' };
     };
+
+    if (!fw.enabled || !fw.outboundEnabled) {
+      const identity = redactIdentities();
+      if (identity.matches.length) {
+        traces.push(stageTrace('outbound_rewrite', 'skipped', 'firewall_disabled'));
+        if (identity.blocked) return fail('outbound_fulltext', 'outbound_identity_blocked', identityRule, identity.matches);
+        const trace = stageTrace('outbound_fulltext', 'redact', 'outbound_identity_redacted', started, identityRule, identity.matches);
+        traces.push(trace, ...OUTBOUND_STAGE_IDS.slice(2).map(id => stageTrace(id, 'skipped', 'firewall_disabled')));
+        const result = payload.build();
+        if (!request.dryRun) {
+          this.recordStageTelemetry(request.scopeId, traces, now);
+          this.recordOutboundDecision(request, trace, result.text);
+        }
+        return { allowed: true, action: 'redact', reason: trace.reason, rule: identityRule, stageId: trace.stageId, stages: traces, ...result };
+      }
+      return {
+        allowed: true, action: 'allow', reason: 'firewall_disabled',
+        stages: OUTBOUND_STAGE_IDS.map(id => stageTrace(id, 'skipped', 'firewall_disabled')),
+        text: request.text, segments: request.segments, forwardNodes: request.forwardNodes,
+      };
+    }
 
     const compiled = this.getCompiledRules(fw);
     const outRewrite = 'outbound_rewrite';
@@ -1088,6 +1119,8 @@ export class FirewallEngine {
       return match(rules);
     };
 
+    const identity = redactIdentities();
+    if (identity.blocked) return fail(fulltext, 'outbound_identity_blocked', identityRule, identity.matches);
     const dlpMatches = match(dlpRules);
     const atAllMatches = match(atAllRules);
     if (payload.hasAtAll && !fw.allowOutboundAtAll) {
@@ -1108,10 +1141,9 @@ export class FirewallEngine {
     if (blockedText[0]) {
       return fail(fulltext, blockReason(blockedText[0].rule), blockedText[0].rule, [...dlpMatches, ...blockedText]);
     }
-    traces.push(stageTrace(
-      fulltext, dlpMatches.length ? 'redact' : 'pass', dlpMatches.length ? 'outbound_dlp_redacted' : 'ok',
-      started, dlpMatches[0]?.rule, dlpMatches,
-    ));
+    const redactions = [...identity.matches, ...dlpMatches];
+    traces.push(stageTrace(fulltext, redactions.length ? 'redact' : 'pass', identity.matches.length
+      ? 'outbound_identity_redacted' : dlpMatches.length ? 'outbound_dlp_redacted' : 'ok', started, redactions[0]?.rule, redactions));
 
     const semantic = 'outbound_semantic';
     started = Date.now();
@@ -1192,6 +1224,10 @@ export class FirewallEngine {
         changed('outbound_filename', file.target, 'outbound_filename_normalized');
       }
     }
+    const processedIdentity = redactIdentities();
+    if (processedIdentity.blocked) return fail(processing, 'outbound_identity_blocked', identityRule, processedIdentity.matches);
+    for (const match of processedIdentity.matches) changed(match.rule, match.target, 'outbound_identity_redacted');
+    if (payload.text().length > fw.maxOutboundChars) return fail(processing, 'outbound_too_long', 'max_outbound_chars', matches);
     const result = payload.build();
     const hasContent = result.segments
       ? result.segments.some(segment => segment.type !== 'reply' && (segment.type !== 'text' || segment.data.text?.trim()))

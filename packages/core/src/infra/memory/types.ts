@@ -125,6 +125,7 @@ export interface MemoryEntityRecord {
   readonly runId: string;
   readonly canonicalName: string;
   readonly entityType: MemoryEntityType;
+  readonly externalId?: string | null;
   readonly aliases: readonly string[];
   readonly description: string;
   readonly firstBatchId: string;
@@ -326,6 +327,7 @@ export const GraphStageOutputSchema = z.object({
     z.object({
       canonical_name: z.string().trim().min(1).max(120),
       entity_type: MemoryEntityTypeSchema.default('Other'),
+      person_id: z.string().trim().min(1).max(80).nullish(),
       aliases: z.array(z.string().trim().min(1)).default([]),
       description: z.string().trim().max(500).default(''),
       evidence_ids: EvidenceIdsSchema,
@@ -337,6 +339,8 @@ export const GraphStageOutputSchema = z.object({
       source: z.string().trim().min(1).max(120),
       predicate: z.string().trim().min(1).max(80),
       target: z.string().trim().min(1).max(120),
+      source_person_id: z.string().trim().min(1).max(80).nullish(),
+      target_person_id: z.string().trim().min(1).max(80).nullish(),
       confidence: z.coerce.number().min(0).max(1).default(0.75),
       evidence_ids: EvidenceIdsSchema,
       reason: ReasonSchema,

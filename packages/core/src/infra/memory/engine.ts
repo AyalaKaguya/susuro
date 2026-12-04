@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
+import { OpaqueIdMapper } from '../../bridge/opaque-ids.js';
 import { gatewayChatCompletion, gatewayCreateEmbeddings, type GatewayChatMessage } from '../gateway/client.js';
 import { wrapEmbeddingAdapterWithCache } from './embedding-cache.js';
+import { MemoryModelBoundary } from './model-boundary.js';
 import { mergeGraphExtraction, type VectorEntityCandidate } from './graph-merger.js';
 import {
   runMockEpisodesStage,
@@ -110,6 +112,13 @@ export interface RunBatchExecutionOptions {
   readonly forceRecompute?: boolean;
   readonly workingSet?: MemoryConsolidationWorkingSet;
   readonly allowCombinedPass?: boolean;
+  readonly identity?: {
+    readonly scopeId: string;
+    readonly botId: number;
+    readonly groupIds: readonly number[];
+    readonly userIds: readonly string[];
+    readonly messageIds?: readonly string[];
+  };
 }
 
 export interface MemoryPromptRecallInput {
@@ -332,6 +341,18 @@ export class MemoryConsolidationEngine {
 
   constructor(readonly store: MemoryConsolidationStore) {}
 
+  private modelMapper(datasetId: string, identity?: RunBatchExecutionOptions['identity'], messageCapacity?: number): OpaqueIdMapper {
+    const scopeId = identity?.scopeId ?? (datasetId.startsWith('scope:') ? datasetId.slice(6) : datasetId);
+    const mapper = new OpaqueIdMapper(scopeId, identity?.botId ?? 0, { persistence: this.store, messageCapacity });
+    const known = this.store.listDatasetIdentityIds(datasetId);
+    mapper.registerSensitiveUserIds(known.userIds);
+    mapper.registerSensitiveUserIds(identity?.userIds ?? []);
+    mapper.registerSensitiveGroupIds(identity?.groupIds ?? []);
+    mapper.registerSensitiveMessageIds(known.messageIds);
+    mapper.registerSensitiveMessageIds(identity?.messageIds ?? []);
+    return mapper;
+  }
+
   createWorkingSet(runId: string): MemoryConsolidationWorkingSet {
     const graph = this.store.queryGraph(runId);
     const social = this.store.querySocial(runId);
@@ -416,6 +437,7 @@ export class MemoryConsolidationEngine {
     readonly promptCacheKey?: string;
     readonly schema: z.ZodType<T>;
     readonly verify: (parsed: T) => T;
+    readonly sanitizeText: (text: string) => string;
     readonly chatAdapter: MemoryChatCompletionAdapter;
   }): Promise<T> {
     const promptVersion = input.promptVersion ?? MEMORY_PROMPT_VERSION;
@@ -460,7 +482,7 @@ export class MemoryConsolidationEngine {
           hasUsage = true;
         }
 
-        lastRawResponse = res.content;
+        lastRawResponse = input.sanitizeText(res.content);
         const jsonText = extractJsonText(res.content);
         const parsedJson = JSON.parse(jsonText) as unknown;
         const validated = input.schema.parse(parsedJson);
@@ -490,7 +512,7 @@ export class MemoryConsolidationEngine {
 
         return verified;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = input.sanitizeText(error instanceof Error ? error.message : String(error));
         retries.push({
           attempt,
           error: message,
@@ -523,7 +545,7 @@ export class MemoryConsolidationEngine {
 
         const repairInstruction = [
           `你上一次的输出未通过 JSON/Schema 校验，具体错误：${message}`,
-          '请严格修复错误并返回纯 JSON，所有 evidence_ids 必须准确来自本批次真实 msg_id。',
+          '请严格修复错误并返回纯 JSON，所有 evidence_ids 必须准确来自本批次行首的 mN 消息句柄。',
         ].join('\n');
         currentUserPrompt = `${input.userPrompt}\n\n${repairInstruction}`;
         if (currentMessages) {
@@ -574,10 +596,13 @@ export class MemoryConsolidationEngine {
 
     const mode = detail.run.mode;
     const validMsgIds = new Set(batchMessages.map(m => m.msg_id));
-    const embeddingAdapter = this.getCachedEmbeddingAdapter(mode, detail.run.embeddingModel, {
+    const mapper = this.modelMapper(detail.run.datasetId, options.identity, Infinity);
+    const boundary = new MemoryModelBoundary(mapper, batchMessages, replyContextById);
+    const cachedEmbedder = this.getCachedEmbeddingAdapter(mode, detail.run.embeddingModel, {
       embeddingEndpoint: options.embeddingEndpoint,
       embeddingAdapter: options.embeddingAdapter,
     });
+    const embeddingAdapter: MemoryEmbeddingAdapter = { embed: texts => cachedEmbedder.embed(texts.map(boundary.text)) };
 
     let chatAdapter = options.chatAdapter;
     if (!chatAdapter && mode !== 'mock') {
@@ -587,7 +612,7 @@ export class MemoryConsolidationEngine {
       chatAdapter = createGatewayChatAdapter(options.llmEndpoint);
     }
 
-    const promptCacheKey = `susuro:memory:${runId}:${batch.batchId}:${MEMORY_PROMPT_VERSION}`;
+    const promptCacheKey = `susuro:memory:${MEMORY_PROMPT_VERSION}:${hashStageInput([boundary.messages]).slice(0, 32)}`;
     const forceRecompute = Boolean(options.forceRecompute);
     const useWorkingSet = Boolean(options.workingSet && options.workingSet.runId === runId);
 
@@ -623,7 +648,7 @@ export class MemoryConsolidationEngine {
             summary: ep.summary,
             participants: ep.participants.length > 0
               ? ep.participants
-              : [...new Set(evMsgs.map(m => m.sender_name))],
+              : [...new Set(evMsgs.map(m => boundary.text(m.sender_name)))],
             startTs: ep.start_ts ?? fallbackStart,
             endTs: ep.end_ts ?? fallbackEnd,
             importance: ep.importance,
@@ -748,13 +773,14 @@ export class MemoryConsolidationEngine {
         }
       };
 
-      const epPrompt = buildEpisodesPrompt(batch.batchId, batchMessages, replyContextById);
-      const episodesInputHash = hashStageInput([batch.batchId, detail.run.model, MEMORY_PROMPT_VERSION, epPrompt.userPrompt]);
+      const epPrompt = buildEpisodesPrompt(batch.batchId, boundary.messages, boundary.replies);
+      const checkpointInput = [batch.batchId, detail.run.model, MEMORY_PROMPT_VERSION, batchMessages.map(row => [row.msg_id, row.sender_id])];
+      const episodesInputHash = hashStageInput([...checkpointInput, epPrompt.userPrompt]);
       const epCheckpoint = !forceRecompute ? this.store.getBatchCheckpoint(runId, batch.batchId, 'episodes') : undefined;
       const hasAnyCheckpoint = Boolean(
-        epCheckpoint
-        || (!forceRecompute && this.store.getBatchCheckpoint(runId, batch.batchId, 'graph'))
-        || (!forceRecompute && this.store.getBatchCheckpoint(runId, batch.batchId, 'social')),
+        epCheckpoint?.promptVersion === MEMORY_PROMPT_VERSION
+        || (!forceRecompute && this.store.getBatchCheckpoint(runId, batch.batchId, 'graph')?.promptVersion === MEMORY_PROMPT_VERSION)
+        || (!forceRecompute && this.store.getBatchCheckpoint(runId, batch.batchId, 'social')?.promptVersion === MEMORY_PROMPT_VERSION),
       );
 
       // Iter 3: Low-density single-pass combined consolidation (<= 8 messages, gateway mode, no prior partial checkpoint)
@@ -768,7 +794,7 @@ export class MemoryConsolidationEngine {
         this.store.clearBatchArtifacts(runId, batch.batchId);
         const existingGraph = getGraphState();
         const socialSnapshot = getSocialState();
-        const recallQuery = batchMessages.map(m => `${m.sender_name}: ${m.content}`).join(' ').slice(0, 800);
+        const recallQuery = boundary.messages.map(m => `${m.sender_name}: ${m.content}`).join(' ').slice(0, 800);
         const [recallVec] = recallQuery ? await embeddingAdapter.embed([recallQuery]) : [];
         const recalledHits = recallVec
           ? this.store.vectorIndex.searchTopK(runId, 'entity', recallVec, 12, 0.25)
@@ -781,11 +807,11 @@ export class MemoryConsolidationEngine {
 
         const combinedPrompt = buildCombinedPrompt({
           batchId: batch.batchId,
-          messages: batchMessages,
-          candidateEntities,
-          currentProfiles: socialSnapshot.profileSnapshots,
-          currentSlang: socialSnapshot.slangEntries,
-          replyContextById,
+          messages: boundary.messages,
+          candidateEntities: boundary.entities(candidateEntities),
+          currentProfiles: boundary.profiles(socialSnapshot.profileSnapshots),
+          currentSlang: boundary.slang(socialSnapshot.slangEntries),
+          replyContextById: boundary.replies,
         });
 
         const combinedResult = await this.runJsonStageWithRetries({
@@ -800,16 +826,21 @@ export class MemoryConsolidationEngine {
           messages: combinedPrompt.messages,
           promptCacheKey,
           schema: CombinedStageOutputSchema,
-          verify: parsed => parsed,
+          verify: parsed => {
+            const decoded = normalizeAndVerifyCombined({
+              ...boundary.decodeEpisodes(parsed), ...boundary.decodeGraph(parsed), ...boundary.decodeSocial(parsed),
+            }, validMsgIds);
+            return { ...decoded.episodesStage, ...decoded.graphStage, ...decoded.socialStage };
+          },
+          sanitizeText: boundary.text,
           chatAdapter,
         });
-        const verified = normalizeAndVerifyCombined(combinedResult, validMsgIds);
-        await persistEpisodesStage(verified.episodesStage);
+        await persistEpisodesStage(combinedResult);
         await commitGraphAndSocial({
           existingGraph,
           socialSnapshot,
-          graphStage: verified.graphStage,
-          socialStage: verified.socialStage,
+          graphStage: combinedResult,
+          socialStage: combinedResult,
         });
 
         this.store.clearBatchCheckpoints(runId, batch.batchId);
@@ -859,12 +890,13 @@ export class MemoryConsolidationEngine {
             messages: epPrompt.messages,
             promptCacheKey,
             schema: EpisodesStageOutputSchema,
-            verify: parsed => normalizeAndVerifyEpisodes(parsed, validMsgIds),
+            verify: parsed => normalizeAndVerifyEpisodes(boundary.decodeEpisodes(parsed), validMsgIds),
+            sanitizeText: boundary.text,
             chatAdapter,
           });
         } else {
-          const mockEp = runMockEpisodesStage(batch.batchId, batchMessages);
-          episodesStage = normalizeAndVerifyEpisodes(mockEp.output, validMsgIds);
+          const mockEp = runMockEpisodesStage(batch.batchId, boundary.messages);
+          episodesStage = normalizeAndVerifyEpisodes(boundary.decodeEpisodes(mockEp.output), validMsgIds);
           this.store.saveTrace({
             runId,
             batchId: batch.batchId,
@@ -902,7 +934,7 @@ export class MemoryConsolidationEngine {
 
       const recallQuery = [
         ...savedEpStage.episodes.map(e => e.title),
-        ...[...new Set(batchMessages.map(m => m.sender_name))],
+        ...[...new Set(boundary.messages.map(m => m.sender_name))],
       ].join(' ');
       const [recallVec] = recallQuery ? await embeddingAdapter.embed([recallQuery]) : [];
       const recalledHits = recallVec
@@ -913,25 +945,28 @@ export class MemoryConsolidationEngine {
         ...existingGraph.entities.slice(0, 12).map(e => e.entityId),
       ])];
       const candidateEntities = this.store.getEntitiesByIds(runId, candidateEntityIds);
+      const promptEpisodes = boundary.episodesForPrompt(episodesStage);
+      const promptProfiles = boundary.profiles(socialSnapshot.profileSnapshots);
+      const promptSlang = boundary.slang(socialSnapshot.slangEntries);
 
       const graphPrompt = buildGraphPrompt({
         batchId: batch.batchId,
-        messages: batchMessages,
-        episodesStage,
-        candidateEntities,
-        replyContextById,
+        messages: boundary.messages,
+        episodesStage: promptEpisodes,
+        candidateEntities: boundary.entities(candidateEntities),
+        replyContextById: boundary.replies,
       });
       const socialPrompt = buildSocialPrompt({
         batchId: batch.batchId,
-        messages: batchMessages,
-        episodesStage,
-        currentProfiles: socialSnapshot.profileSnapshots,
-        currentSlang: socialSnapshot.slangEntries,
-        replyContextById,
+        messages: boundary.messages,
+        episodesStage: promptEpisodes,
+        currentProfiles: promptProfiles,
+        currentSlang: promptSlang,
+        replyContextById: boundary.replies,
       });
 
-      const graphInputHash = hashStageInput([batch.batchId, detail.run.model, MEMORY_PROMPT_VERSION, graphPrompt.userPrompt]);
-      const socialInputHash = hashStageInput([batch.batchId, detail.run.model, MEMORY_PROMPT_VERSION, socialPrompt.userPrompt]);
+      const graphInputHash = hashStageInput([...checkpointInput, graphPrompt.userPrompt]);
+      const socialInputHash = hashStageInput([...checkpointInput, socialPrompt.userPrompt]);
       const graphCheckpoint = !forceRecompute ? this.store.getBatchCheckpoint(runId, batch.batchId, 'graph') : undefined;
       const socialCheckpoint = !forceRecompute ? this.store.getBatchCheckpoint(runId, batch.batchId, 'social') : undefined;
 
@@ -960,12 +995,13 @@ export class MemoryConsolidationEngine {
               messages: graphPrompt.messages,
               promptCacheKey,
               schema: GraphStageOutputSchema,
-              verify: parsed => normalizeAndVerifyGraph(parsed, validMsgIds),
+              verify: parsed => normalizeAndVerifyGraph(boundary.decodeGraph(parsed), validMsgIds),
+              sanitizeText: boundary.text,
               chatAdapter,
             });
           } else {
-            const mockGraph = runMockGraphStage(batch.batchId, batchMessages, episodesStage);
-            out = normalizeAndVerifyGraph(mockGraph.output, validMsgIds);
+            const mockGraph = runMockGraphStage(batch.batchId, boundary.messages, promptEpisodes);
+            out = normalizeAndVerifyGraph(boundary.decodeGraph(mockGraph.output), validMsgIds);
             this.store.saveTrace({
               runId,
               batchId: batch.batchId,
@@ -1020,17 +1056,18 @@ export class MemoryConsolidationEngine {
               messages: socialPrompt.messages,
               promptCacheKey,
               schema: SocialStageOutputSchema,
-              verify: parsed => normalizeAndVerifySocial(parsed, validMsgIds),
+              verify: parsed => normalizeAndVerifySocial(boundary.decodeSocial(parsed), validMsgIds),
+              sanitizeText: boundary.text,
               chatAdapter,
             });
           } else {
             const mockSocial = runMockSocialStage(
               batch.batchId,
-              batchMessages,
-              socialSnapshot.profileSnapshots,
-              socialSnapshot.slangEntries,
+              boundary.messages,
+              promptProfiles,
+              promptSlang,
             );
-            out = normalizeAndVerifySocial(mockSocial.output, validMsgIds);
+            out = normalizeAndVerifySocial(boundary.decodeSocial(mockSocial.output), validMsgIds);
             this.store.saveTrace({
               runId,
               batchId: batch.batchId,
@@ -1097,6 +1134,7 @@ export class MemoryConsolidationEngine {
       readonly minScore?: number;
       readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
       readonly embeddingAdapter?: MemoryEmbeddingAdapter;
+      readonly mapper?: OpaqueIdMapper;
     },
   ): Promise<MemoryVectorSearchResponse> {
     const cleanQuery = query.trim();
@@ -1118,7 +1156,8 @@ export class MemoryConsolidationEngine {
       embeddingEndpoint: options?.embeddingEndpoint,
       embeddingAdapter: options?.embeddingAdapter,
     });
-    const [qVec] = await adapter.embed([cleanQuery]);
+    const mapper = options?.mapper ?? this.modelMapper(detail.run.datasetId);
+    const [qVec] = await adapter.embed([mapper.sanitizeText(cleanQuery)]);
     if (!qVec) {
       return {
         runId,
@@ -1222,6 +1261,7 @@ export class MemoryConsolidationEngine {
     options?: {
       readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
       readonly embeddingAdapter?: MemoryEmbeddingAdapter;
+      readonly mapper?: OpaqueIdMapper;
     },
   ): Promise<MemoryRecallTestResult> {
     const started = Date.now();
@@ -1268,7 +1308,8 @@ export class MemoryConsolidationEngine {
         embeddingAdapter: options?.embeddingAdapter,
       },
     );
-    const [qVec] = await adapter.embed([cleanQuery]);
+    const mapper = options?.mapper ?? this.modelMapper(detail.run.datasetId);
+    const [qVec] = await adapter.embed([mapper.sanitizeText(cleanQuery)]);
 
     const { entities: allEntities, relations: allRelations } = this.store.queryGraph(runId);
     const entById = new Map(allEntities.map(e => [e.entityId, e]));
@@ -1454,6 +1495,7 @@ export class MemoryConsolidationEngine {
       readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
       readonly embeddingAdapter?: MemoryEmbeddingAdapter;
       readonly embeddingTimeoutMs?: number;
+      readonly mapper?: OpaqueIdMapper;
     },
   ): Promise<MemoryPromptRecallResult> {
     const started = Date.now();
@@ -1493,7 +1535,8 @@ export class MemoryConsolidationEngine {
           embeddingAdapter: options?.embeddingAdapter,
           embeddingTimeoutMs: options?.embeddingTimeoutMs ?? 1500,
         });
-        const [vec] = await adapter.embed([cleanQuery]);
+        const mapper = options?.mapper ?? this.modelMapper(detail.run.datasetId);
+        const [vec] = await adapter.embed([mapper.sanitizeText(cleanQuery)]);
         if (vec && vec.length > 0) {
           qVec = vec;
         } else {
