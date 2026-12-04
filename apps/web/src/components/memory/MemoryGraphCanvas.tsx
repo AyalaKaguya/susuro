@@ -1,10 +1,11 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   MemoryBatchSummary,
   MemoryEntityRecord,
   MemoryEntityType,
+  MemoryEvidenceResponse,
   MemoryGraphResponse,
   MemoryRawMessage,
   MemoryRelationRecord,
@@ -47,9 +48,12 @@ export function MemoryGraphCanvas({
   readonly refreshVersion: number;
 }) {
   const [searchQ, setSearchQ] = useState('');
+  const [debouncedSearchQ, setDebouncedSearchQ] = useState('');
   const [entityType, setEntityType] = useState<string>('');
   const [minConfidence, setMinConfidence] = useState(0);
+  const [debouncedMinConfidence, setDebouncedMinConfidence] = useState(0);
   const [upToBatchId, setUpToBatchId] = useState('');
+  const [showAllNodes, setShowAllNodes] = useState(false);
   const [snapshot, setSnapshot] = useState<{
     readonly scopeId: string;
     readonly queryKey: string;
@@ -59,15 +63,35 @@ export function MemoryGraphCanvas({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedRelId, setSelectedRelId] = useState<string | null>(null);
   const [selectedBundle, setSelectedBundle] = useState<readonly string[] | null>(null);
+  const [evidenceCache, setEvidenceCache] = useState<Record<string, MemoryRawMessage>>({});
+  const [loadingEvidence, setLoadingEvidence] = useState(false);
+  const evidenceCacheRef = useRef<Record<string, MemoryRawMessage>>({});
+  evidenceCacheRef.current = evidenceCache;
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearchQ(searchQ.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQ]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedMinConfidence(minConfidence), 200);
+    return () => window.clearTimeout(timer);
+  }, [minConfidence]);
+
+  useEffect(() => {
+    setShowAllNodes(false);
+    setEvidenceCache({});
+  }, [scopeId]);
 
   const query = useMemo(() => {
     const params = new URLSearchParams();
-    if (searchQ.trim()) params.set('q', searchQ.trim());
+    if (debouncedSearchQ) params.set('q', debouncedSearchQ);
     if (entityType) params.set('entityType', entityType);
-    if (minConfidence > 0) params.set('minConfidence', String(minConfidence));
+    if (debouncedMinConfidence > 0) params.set('minConfidence', String(debouncedMinConfidence));
     if (upToBatchId) params.set('upToBatchId', upToBatchId);
+    if (!showAllNodes && !debouncedSearchQ) params.set('limit', '350');
     return params.toString();
-  }, [searchQ, entityType, minConfidence, upToBatchId]);
+  }, [debouncedSearchQ, entityType, debouncedMinConfidence, upToBatchId, showAllNodes]);
 
   const queryKey = JSON.stringify([scopeId, query]);
   const currentSnapshot = snapshot?.scopeId === scopeId ? snapshot : null;
@@ -143,12 +167,48 @@ export function MemoryGraphCanvas({
     [batches],
   );
 
+  const activeEvidenceIds = useMemo(
+    () => selectedEntity?.evidenceIds ?? selectedRelation?.evidenceIds ?? [],
+    [selectedEntity, selectedRelation],
+  );
+
+  useEffect(() => {
+    if (!scopeId || activeEvidenceIds.length === 0) return;
+    const inlineLookup = graph?.evidenceMessages ?? {};
+    const missing = activeEvidenceIds.filter(
+      id => !inlineLookup[id] && !evidenceCacheRef.current[id],
+    );
+    if (missing.length === 0) return;
+    const controller = new AbortController();
+    setLoadingEvidence(true);
+    void apiFetch<MemoryEvidenceResponse>(
+      `/api/memory/scopes/${encodeURIComponent(scopeId)}/evidence`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ msgIds: missing.slice(0, 100) }),
+        signal: controller.signal,
+      },
+    ).then(res => {
+      if (!controller.signal.aborted && res.messages) {
+        setEvidenceCache(prev => ({ ...prev, ...res.messages }));
+      }
+    }).catch(() => {
+      // Ignore transient evidence load failures; fallback text is shown per item.
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingEvidence(false);
+    });
+    return () => controller.abort();
+  }, [scopeId, activeEvidenceIds, graph]);
+
   const renderEvidenceList = (ids: readonly string[]) => {
-    const lookup = graph?.evidenceMessages ?? {};
+    const inlineLookup = graph?.evidenceMessages ?? {};
     return (
       <div className="space-y-1.5">
+        {loadingEvidence ? (
+          <p className="text-[11px] text-muted-foreground">正在按需加载原消息溯源…</p>
+        ) : null}
         {ids.map(id => {
-          const msg: MemoryRawMessage | undefined = lookup[id];
+          const msg: MemoryRawMessage | undefined = inlineLookup[id] ?? evidenceCache[id];
           return (
             <div key={id} className="rounded-md border bg-muted/30 p-2 text-xs">
               <div className="flex items-center justify-between gap-2">
@@ -159,7 +219,7 @@ export function MemoryGraphCanvas({
                 {msg ? <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{formatClock(msg.timestamp)}</span> : null}
               </div>
               <p className="mt-1 break-words text-muted-foreground">
-                {msg ? msg.content : '（原消息索引不可用）'}
+                {msg ? msg.content : loadingEvidence ? '加载中…' : '（原消息索引不可用）'}
               </p>
             </div>
           );
@@ -223,8 +283,30 @@ export function MemoryGraphCanvas({
           </div>
 
           <span className="text-xs text-muted-foreground tabular-nums">
-            {graph?.entities.length ?? 0} 节点 · {graph?.relations.length ?? 0} 关系
+            {graph?.truncated && graph.totalEntities
+              ? `显示 ${graph.entities.length} / ${graph.totalEntities} 节点 · ${graph.relations.length} / ${graph.totalRelations ?? graph.relations.length} 关系`
+              : `${graph?.entities.length ?? 0} 节点 · ${graph?.relations.length ?? 0} 关系`}
           </span>
+
+          {graph?.truncated ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => setShowAllNodes(true)}
+            >
+              加载全部 {graph.totalEntities} 节点
+            </Button>
+          ) : showAllNodes && (graph?.entities.length ?? 0) > 350 ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => setShowAllNodes(false)}
+            >
+              恢复核心 350 节点
+            </Button>
+          ) : null}
         </div>
 
         <div className="flex-wrap-balance items-center gap-1.5">
@@ -259,7 +341,7 @@ export function MemoryGraphCanvas({
       </div>
 
       <MemoryGraphStage
-        key={currentSnapshot?.queryKey ?? scopeId}
+        key={scopeId}
         graph={graph}
         onEntityClick={id => {
           if (snapshot?.queryKey !== queryKey) return;

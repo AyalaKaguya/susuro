@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import type { GroupTestMessageResponse, GroupTimelineItem } from '@susuro/contracts';
 import { Send, X } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -8,7 +9,6 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { ScrollArea } from '@/components/ui/scroll-area';
 import { Textarea } from '@/components/ui/textarea';
 import { apiFetch } from '@/lib/api';
 import { GroupMessageMedia } from './GroupMessageMedia';
@@ -22,6 +22,9 @@ export function GroupTimelinePanel({
   scopeId,
   readOnly,
   timeline,
+  hasMoreOlder,
+  loadingOlder,
+  onLoadOlder,
   speakerFilter,
   topicFilter,
   onClearSpeakerFilter,
@@ -33,6 +36,9 @@ export function GroupTimelinePanel({
   readonly scopeId: string;
   readonly readOnly: boolean;
   readonly timeline: readonly GroupTimelineItem[];
+  readonly hasMoreOlder?: boolean;
+  readonly loadingOlder?: boolean;
+  readonly onLoadOlder?: () => Promise<void>;
   readonly speakerFilter: { readonly userId: number; readonly label: string } | null;
   readonly topicFilter: string;
   readonly onClearSpeakerFilter: () => void;
@@ -67,24 +73,37 @@ export function GroupTimelinePanel({
     });
   }, [timeline, speakerFilter, topicFilter, searchText]);
 
+  const rowVirtualizer = useVirtualizer({
+    count: visibleItems.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: () => 88,
+    overscan: 8,
+  });
+
+  const latestItemKey = visibleItems.length > 0
+    ? `${visibleItems[visibleItems.length - 1]!.id}:${visibleItems[visibleItems.length - 1]!.ts}`
+    : '';
+
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
     if (prevScopeRef.current !== scopeId) {
       prevScopeRef.current = scopeId;
       nearBottomRef.current = true;
-      el.scrollTop = el.scrollHeight;
+      if (visibleItems.length > 0) {
+        rowVirtualizer.scrollToIndex(visibleItems.length - 1, { align: 'end' });
+      }
       return;
     }
-    if (nearBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+    if (nearBottomRef.current && visibleItems.length > 0) {
+      rowVirtualizer.scrollToIndex(visibleItems.length - 1, { align: 'end' });
     }
-  }, [scopeId, visibleItems.length]);
+  }, [scopeId, latestItemKey, visibleItems.length, rowVirtualizer]);
 
   const handleScroll = () => {
     const el = listRef.current;
     if (!el) return;
-    nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -178,106 +197,132 @@ export function GroupTimelinePanel({
         </Badge>
       </div>
 
-      <ScrollArea
-        viewportRef={listRef}
-        onViewportScroll={handleScroll}
-        className="min-h-60 flex-1 @5xl/main:min-h-0"
+      <div
+        ref={listRef}
+        onScroll={handleScroll}
+        className="min-h-60 flex-1 overflow-y-auto overscroll-contain @5xl/main:min-h-0"
       >
-        <div className="divide-y divide-border">
-          {visibleItems.length === 0 ? (
-            <div className="flex h-full min-h-40 items-center justify-center text-sm text-muted-foreground">
-              暂无消息
-            </div>
-          ) : (
-            visibleItems.map(item => (
-              <div
-                key={`${scopeId}:${item.id}`}
-                className={`space-y-1.5 px-4 py-2.5 text-sm ${
-                  item.kind === 'bot_reply'
-                    ? 'bg-primary/5'
-                    : item.kind === 'recall' || item.kind === 'poke'
-                      ? 'bg-muted/40 text-muted-foreground'
-                      : ''
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      className="text-xs font-semibold text-foreground hover:underline"
-                      onClick={() => onSelectSpeaker(item.userId)}
-                    >
-                      {item.displayName}
-                    </button>
-                    {item.isBot ? (
-                      <Badge className="status-badge-ok px-1.5 py-0 text-[10px]">Bot</Badge>
-                    ) : item.qqRole === 'owner' ? (
-                      <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                        群主
-                      </Badge>
-                    ) : item.qqRole === 'admin' ? (
-                      <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                        管理
-                      </Badge>
-                    ) : null}
-                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                      {item.permissionRole}
-                    </Badge>
-                    {item.isAtBot ? (
-                      <Badge className="status-badge-warn px-1.5 py-0 text-[10px]">@Bot</Badge>
-                    ) : null}
-                    {item.imageCount > 0 ? (
-                      <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                        图片 ×{item.imageCount}
-                      </Badge>
-                    ) : null}
-                    {item.hasForward ? (
-                      <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                        合并转发
-                      </Badge>
-                    ) : null}
-                    {item.recalled ? (
-                      <Badge className="status-badge-danger px-1.5 py-0 text-[10px]">已撤回</Badge>
-                    ) : null}
-                  </div>
+        {hasMoreOlder && onLoadOlder ? (
+          <div className="border-b border-border px-4 py-2 text-center">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={loadingOlder}
+              onClick={() => void onLoadOlder()}
+            >
+              {loadingOlder ? '加载中…' : '加载更早消息'}
+            </Button>
+          </div>
+        ) : null}
 
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {formatClock(item.ts)}
-                    </span>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => onInspectItem(item)}
-                    >
-                      JSON
-                    </Button>
-                  </div>
-                </div>
-
-                {item.replyPreview ? (
-                  <div className="rounded border-l-2 border-primary/50 bg-muted/50 px-2.5 py-1 text-xs text-muted-foreground">
-                    <span className="font-medium text-foreground/80">
-                      {item.replyPreview.displayName}:
-                    </span>{' '}
-                    {item.replyPreview.text}
-                  </div>
-                ) : null}
-
+        {visibleItems.length === 0 ? (
+          <div className="flex h-full min-h-40 items-center justify-center text-sm text-muted-foreground">
+            暂无消息
+          </div>
+        ) : (
+          <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}>
+            {rowVirtualizer.getVirtualItems().map(vRow => {
+              const item = visibleItems[vRow.index]!;
+              return (
                 <div
-                  className={`text-sm leading-relaxed break-words whitespace-pre-wrap ${
-                    item.recalled ? 'text-muted-foreground line-through' : 'text-foreground'
+                  key={`${scopeId}:${item.id}`}
+                  data-index={vRow.index}
+                  ref={rowVirtualizer.measureElement}
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: 0,
+                    width: '100%',
+                    transform: `translateY(${vRow.start}px)`,
+                  }}
+                  className={`space-y-1.5 border-b border-border px-4 py-2.5 text-sm ${
+                    item.kind === 'bot_reply'
+                      ? 'bg-primary/5'
+                      : item.kind === 'recall' || item.kind === 'poke'
+                        ? 'bg-muted/40 text-muted-foreground'
+                        : ''
                   }`}
                 >
-                  {item.text}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        className="text-xs font-semibold text-foreground hover:underline"
+                        onClick={() => onSelectSpeaker(item.userId)}
+                      >
+                        {item.displayName}
+                      </button>
+                      {item.isBot ? (
+                        <Badge className="status-badge-ok px-1.5 py-0 text-[10px]">Bot</Badge>
+                      ) : item.qqRole === 'owner' ? (
+                        <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                          群主
+                        </Badge>
+                      ) : item.qqRole === 'admin' ? (
+                        <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                          管理
+                        </Badge>
+                      ) : null}
+                      <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                        {item.permissionRole}
+                      </Badge>
+                      {item.isAtBot ? (
+                        <Badge className="status-badge-warn px-1.5 py-0 text-[10px]">@Bot</Badge>
+                      ) : null}
+                      {item.imageCount > 0 ? (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                          图片 ×{item.imageCount}
+                        </Badge>
+                      ) : null}
+                      {item.hasForward ? (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                          合并转发
+                        </Badge>
+                      ) : null}
+                      {item.recalled ? (
+                        <Badge className="status-badge-danger px-1.5 py-0 text-[10px]">已撤回</Badge>
+                      ) : null}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {formatClock(item.ts)}
+                      </span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => onInspectItem(item)}
+                      >
+                        JSON
+                      </Button>
+                    </div>
+                  </div>
+
+                  {item.replyPreview ? (
+                    <div className="rounded border-l-2 border-primary/50 bg-muted/50 px-2.5 py-1 text-xs text-muted-foreground">
+                      <span className="font-medium text-foreground/80">
+                        {item.replyPreview.displayName}:
+                      </span>{' '}
+                      {item.replyPreview.text}
+                    </div>
+                  ) : null}
+
+                  <div
+                    className={`text-sm leading-relaxed break-words whitespace-pre-wrap ${
+                      item.recalled ? 'text-muted-foreground line-through' : 'text-foreground'
+                    }`}
+                  >
+                    {item.text}
+                  </div>
+                  <GroupMessageMedia scopeId={scopeId} item={item} />
                 </div>
-                <GroupMessageMedia scopeId={scopeId} item={item} />
-              </div>
-            ))
-          )}
-        </div>
-      </ScrollArea>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       <form ref={formRef} onSubmit={handleSubmit} className="shrink-0 space-y-2 border-t border-border p-3">
         {feedback ? (

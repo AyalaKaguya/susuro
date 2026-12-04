@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useCallback, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import type {
   MemoryScopeDetailResponse,
@@ -34,6 +34,7 @@ function MemoryWorkspace() {
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const lastDetailSigRef = useRef<string>('');
 
   useEffect(() => {
     if (scopeFromQuery) {
@@ -74,7 +75,24 @@ function MemoryWorkspace() {
       );
       if (getConnectionSnapshot().version !== version) return;
       setDetail(res);
-      setRefreshVersion(v => v + 1);
+      const nextSig = JSON.stringify([
+        scopeId,
+        res.scope.status,
+        res.scope.entityCount,
+        res.scope.relationCount,
+        res.scope.episodeCount,
+        res.scope.discardedCount,
+        res.scope.profileCount,
+        res.scope.slangCount,
+        res.scope.totalMessages,
+        res.scope.consolidatedMessages,
+        res.scope.updatedAt,
+        res.batches.length,
+      ]);
+      if (lastDetailSigRef.current !== nextSig) {
+        lastDetailSigRef.current = nextSig;
+        setRefreshVersion(v => v + 1);
+      }
       setError(null);
     } catch (err) {
       if (getConnectionSnapshot().version === version) {
@@ -82,10 +100,6 @@ function MemoryWorkspace() {
       }
     }
   }, [version]);
-
-  useEffect(() => {
-    void loadScopes();
-  }, [loadScopes]);
 
   useEffect(() => {
     if (selectedScopeId) {
@@ -100,9 +114,13 @@ function MemoryWorkspace() {
     }
   }, [loadScopes, loadScopeDetail, selectedScopeId]);
 
+  // Only react to memory/config events for the active scope; never refetch 1000-node graphs on raw chat traffic.
   useLiveSync(syncAll, {
-    eventTypes: ['memory', 'inbound', 'config'],
-    intervalMs: 10_000,
+    key: selectedScopeId || 'all',
+    scopeId: selectedScopeId || undefined,
+    eventTypes: ['memory', 'config'],
+    intervalMs: 60_000,
+    minGapMs: 2_000,
   });
 
   const handleSelectScope = (scopeId: string) => {
@@ -221,7 +239,7 @@ function MemoryWorkspace() {
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="graph" className="mt-0 flex min-h-0 flex-1 flex-col">
+          <TabsContent value="graph" keepMounted className="mt-0 flex min-h-0 flex-1 flex-col data-[hidden]:hidden [&[hidden]]:hidden">
             <MemoryGraphCanvas
               scopeId={selectedScopeId}
               batches={detail.batches}

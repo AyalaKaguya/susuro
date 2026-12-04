@@ -40,14 +40,26 @@ export interface ApiFetchInit extends RequestInit {
 
 const DEFAULT_API_TIMEOUT_MS = 15_000;
 
+function invalidationPrefixFor(path: string): string | undefined {
+  const match = /^(\/api\/[^/?]+)/u.exec(path);
+  return match?.[1];
+}
+
 export function apiFetch<T>(path: string, init?: ApiFetchInit): Promise<T> {
   const method = init?.method?.toUpperCase() ?? 'GET';
-  if (method === 'GET' && (!init || Object.keys(init).every(key => key === 'method' || key === 'reuseRecent'))) {
+  if (method === 'GET' && (!init || Object.keys(init).every(key => key === 'method' || key === 'reuseRecent' || key === 'timeoutMs'))) {
     return fetchCachedApiData(path, () => requestApi<T>(path, init), init?.reuseRecent ?? false);
   }
   const scope = getApiCacheScope();
   return requestApi<T>(path, init).then(value => {
-    if (method !== 'GET' && scope && scope === getApiCacheScope()) invalidateApiReads();
+    if (method !== 'GET' && scope && scope === getApiCacheScope()) {
+      const prefix = invalidationPrefixFor(path);
+      // Config/firewall mutations can affect multiple views; memory evidence POSTs are pure reads.
+      if (path.endsWith('/evidence') || path.endsWith('/recall-test')) {
+        return value;
+      }
+      invalidateApiReads(prefix === '/api/config' || prefix === '/api/firewall' ? undefined : prefix);
+    }
     return value;
   });
 }

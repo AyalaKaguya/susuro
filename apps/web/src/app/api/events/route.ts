@@ -33,7 +33,14 @@ export async function GET(request: Request): Promise<Response> {
       });
     }
 
-    return new Response(upstream.body, {
+    const body = upstream.body;
+    if (body) {
+      request.signal.addEventListener('abort', () => {
+        void body.cancel().catch(() => {});
+      }, { once: true });
+    }
+
+    return new Response(body, {
       status: 200,
       headers: {
         'Content-Type': 'text/event-stream; charset=utf-8',

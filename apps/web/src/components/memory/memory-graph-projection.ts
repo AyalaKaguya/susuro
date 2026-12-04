@@ -25,6 +25,12 @@ export function buildMemoryGraphProjection(
   const visibleNodes = new Map<string, string>();
   const entities = new Map(graph.entities.map(entity => [entity.entityId, entity]));
 
+  let estimatedVisibleNodes = 0;
+  for (const group of layout.groups) {
+    estimatedVisibleNodes += group.entityIds.length > 1 && !expandedGroups.has(group.id) ? 1 : group.entityIds.length;
+  }
+  const compactMode = estimatedVisibleNodes > 180;
+
   for (const group of layout.groups) {
     const members = group.entityIds.map(id => entities.get(id)!);
     if (members.length > 1 && !expandedGroups.has(group.id)) {
@@ -75,17 +81,19 @@ export function buildMemoryGraphProjection(
           size: nodeRadius(entity) * 2,
           fill: colors[entity.entityType],
           stroke: '#ffffff',
-          lineWidth: 2,
-          labelText: entity.canonicalName,
+          lineWidth: compactMode ? 1 : 2,
+          labelText: compactMode && entity.mentionCount < 2 ? '' : entity.canonicalName,
           labelPlacement: 'bottom',
-          labelFontSize: 12,
+          labelFontSize: compactMode ? 11 : 12,
           labelMaxWidth: 144,
-          labelWordWrap: true,
-          labelMaxLines: 1,
+          ...(compactMode ? {} : {
+            labelWordWrap: true,
+            labelMaxLines: 1,
+            labelBackground: true,
+            labelBackgroundFill: '#f8fafc',
+            labelBackgroundRadius: 3,
+          }),
           labelFill: '#172033',
-          labelBackground: true,
-          labelBackgroundFill: '#f8fafc',
-          labelBackgroundRadius: 3,
           cursor: 'pointer',
         },
       });
@@ -114,19 +122,21 @@ export function buildMemoryGraphProjection(
       target,
       style: {
         stroke: '#64748b',
-        strokeOpacity: 0.55,
+        strokeOpacity: compactMode ? 0.35 : 0.55,
         lineWidth: Math.min(3, 1 + Math.log2(relations.length) * 0.5),
-        endArrow: true,
+        endArrow: !compactMode || relations.length > 1,
         endArrowSize: 7,
-        increasedLineWidthForHitTesting: 7,
+        increasedLineWidthForHitTesting: compactMode ? 4 : 7,
         label: false,
         labelText: text,
         labelAutoRotate: false,
         labelFontSize: 11,
         labelFill: '#172033',
-        labelBackground: true,
-        labelBackgroundFill: '#f8fafc',
-        labelBackgroundRadius: 3,
+        ...(compactMode ? {} : {
+          labelBackground: true,
+          labelBackgroundFill: '#f8fafc',
+          labelBackgroundRadius: 3,
+        }),
         cursor: 'pointer',
       },
     };
@@ -148,5 +158,5 @@ export function buildMemoryGraphProjection(
     });
   }
   const data: GraphData = { nodes, edges };
-  return { data, nodeEntities, nodeGroups, edgeRelations };
+  return { data, nodeEntities, nodeGroups, edgeRelations, compactMode };
 }

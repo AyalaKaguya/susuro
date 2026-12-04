@@ -1,8 +1,8 @@
 import { getConnectionSnapshot, resolveApiUrl } from './connection';
 
-const CACHE_LIMIT = 64;
+const CACHE_LIMIT = 96;
 const FRESH_FOR_MS = 1_500;
-const cachedPath = /^\/api\/(?:overview(?:\/traffic)?|groups(?:\/[^/]+)?|firewall(?:\/scopes\/[^/]+)?|directory|permissions|sandboxes|audit|models|scheduled-tasks|tokens(?:\/usage)?|config(?:\/acp(?:\/skills)?)?)(?:\?|$)/u;
+const cachedPath = /^\/api\/(?:overview(?:\/traffic)?|groups(?:\/[^/]+)?|memory(?:\/scopes(?:\/[^/]+(?:\/(?:hints|graph|messages|episodes|social|traces))?)?)?|firewall(?:\/scopes\/[^/]+)?|directory|permissions|sandboxes|audit|models|scheduled-tasks|tokens(?:\/usage)?|config(?:\/acp(?:\/skills)?)?)(?:\?|$)/u;
 
 export interface ApiCacheScope {
   readonly version: number;
@@ -81,9 +81,22 @@ export function setCachedApiData(path: string, value: unknown, requestScope = ge
   publish(url, value);
 }
 
-export function invalidateApiReads(): void {
+export function invalidateApiReads(pathPrefix?: string): void {
   writeRevision++;
-  requests.clear();
+  if (!pathPrefix) {
+    requests.clear();
+    return;
+  }
+  const normalizedPrefix = resolveApiUrl(pathPrefix);
+  for (const key of requests.keys()) {
+    if (key.startsWith(normalizedPrefix)) requests.delete(key);
+  }
+  for (const key of entries.keys()) {
+    if (key.startsWith(normalizedPrefix)) {
+      const existing = entries.get(key);
+      if (existing) entries.set(key, { ...existing, time: 0 });
+    }
+  }
 }
 
 export function fetchCachedApiData<T>(path: string, fetcher: () => Promise<T>, reuseRecent: boolean): Promise<T> {

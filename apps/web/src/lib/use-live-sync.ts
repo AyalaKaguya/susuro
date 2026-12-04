@@ -10,6 +10,7 @@ let hookOrderSeq = 0;
 export interface LiveSyncOptions {
   readonly enabled?: boolean;
   readonly key?: string;
+  readonly scopeId?: string;
   readonly eventTypes?: readonly string[];
   readonly intervalMs?: number;
   readonly minGapMs?: number;
@@ -24,10 +25,11 @@ export function useLiveSync(
 
   const { authStatus, version } = useConnectionState();
   const eventTypesKey = options?.eventTypes ? options.eventTypes.join(',') : '*';
-  const intervalMs = options?.intervalMs ?? 15_000;
+  const intervalMs = options?.intervalMs ?? 30_000;
   const minGapMs = options?.minGapMs ?? 1_200;
   const enabled = options?.enabled ?? true;
   const key = options?.key;
+  const scopeId = options?.scopeId;
 
   useEffect(() => {
     if (!enabled || authStatus !== 'authenticated') {
@@ -108,6 +110,17 @@ export function useLiveSync(
       if (allowedTypes && (!parsed.type || !allowedTypes.has(parsed.type))) {
         return;
       }
+      if (scopeId && parsed.data && typeof parsed.data === 'object') {
+        const data = parsed.data as Record<string, unknown>;
+        const eventScope = typeof data.scopeId === 'string'
+          ? data.scopeId
+          : typeof data.groupId === 'string'
+            ? data.groupId
+            : undefined;
+        if (eventScope && eventScope !== scopeId) {
+          return;
+        }
+      }
       if (document.visibilityState !== 'visible') {
         dirtyWhileHidden = true;
         return;
@@ -149,5 +162,5 @@ export function useLiveSync(
         window.clearInterval(timer);
       }
     };
-  }, [authStatus, version, enabled, key, eventTypesKey, intervalMs, minGapMs]);
+  }, [authStatus, version, enabled, key, scopeId, eventTypesKey, intervalMs, minGapMs]);
 }

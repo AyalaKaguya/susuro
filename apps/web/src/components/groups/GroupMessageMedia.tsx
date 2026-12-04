@@ -8,6 +8,58 @@ import { resolveApiUrl, useConnectionState } from '@/lib/connection';
 
 type MediaItem = MediaList['items'][number];
 
+const MEDIA_META_CACHE_LIMIT = 64;
+const MEDIA_META_TTL_MS = 60_000;
+const mediaMetaCache = new Map<string, { expiresAt: number; value: MediaList }>();
+
+let sharedObserver: IntersectionObserver | null = null;
+const observerCallbacks = new Map<Element, () => void>();
+
+function observeVisible(el: Element, onVisible: () => void): () => void {
+  if (typeof IntersectionObserver === 'undefined') {
+    onVisible();
+    return () => {};
+  }
+  if (!sharedObserver) {
+    sharedObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const cb = observerCallbacks.get(entry.target);
+        if (cb) {
+          observerCallbacks.delete(entry.target);
+          sharedObserver?.unobserve(entry.target);
+          cb();
+        }
+      }
+    }, { rootMargin: '150px' });
+  }
+  observerCallbacks.set(el, onVisible);
+  sharedObserver.observe(el);
+  return () => {
+    observerCallbacks.delete(el);
+    sharedObserver?.unobserve(el);
+  };
+}
+
+function getCachedMediaMeta(key: string): MediaList | null {
+  const entry = mediaMetaCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    mediaMetaCache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedMediaMeta(key: string, value: MediaList): void {
+  mediaMetaCache.delete(key);
+  mediaMetaCache.set(key, { expiresAt: Date.now() + MEDIA_META_TTL_MS, value });
+  if (mediaMetaCache.size > MEDIA_META_CACHE_LIMIT) {
+    const oldest = mediaMetaCache.keys().next().value;
+    if (oldest !== undefined) mediaMetaCache.delete(oldest);
+  }
+}
+
 function mediaPath(scopeId: string, messageId: string): string {
   return `/api/groups/${encodeURIComponent(scopeId)}/messages/${encodeURIComponent(messageId)}/media`;
 }
@@ -97,27 +149,30 @@ export function GroupMessageMedia({ scopeId, item }: { readonly scopeId: string;
 
   useEffect(() => {
     if (!eligible || !hostRef.current || visible) return;
-    if (typeof IntersectionObserver === 'undefined') {
-      setVisible(true);
-      return;
-    }
-    const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) {
-        setVisible(true);
-        observer.disconnect();
-      }
-    }, { rootMargin: '150px' });
-    observer.observe(hostRef.current);
-    return () => observer.disconnect();
+    return observeVisible(hostRef.current, () => setVisible(true));
   }, [eligible, visible]);
 
   useEffect(() => {
     if (!eligible || !visible) return;
+    const cacheKey = `${connection.version}:${path}`;
+    if (retry === 0) {
+      const cached = getCachedMediaMeta(cacheKey);
+      if (cached) {
+        setMedia(cached);
+        setError('');
+        return;
+      }
+    }
     const controller = new AbortController();
     setError('');
     setMedia(null);
     void apiFetch<MediaList>(path, { signal: controller.signal, timeoutMs: 12_000 })
-      .then(value => { if (!controller.signal.aborted) setMedia(value); })
+      .then(value => {
+        if (!controller.signal.aborted) {
+          setCachedMediaMeta(cacheKey, value);
+          setMedia(value);
+        }
+      })
       .catch(() => { if (!controller.signal.aborted) setError('无法获取媒体信息'); });
     return () => controller.abort();
   }, [connection.version, eligible, path, retry, visible]);

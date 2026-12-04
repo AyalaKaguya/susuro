@@ -29,6 +29,8 @@ export function MemoryTracePanel({
   readonly refreshVersion: number;
 }) {
   const [traces, setTraces] = useState<readonly MemoryTraceSummary[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [traceDetail, setTraceDetail] = useState<MemoryTraceDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -36,27 +38,49 @@ export function MemoryTracePanel({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     const load = async () => {
       if (!scopeId) return;
       setError(null);
       try {
-        const qs = selectedBatchId ? `?batchId=${encodeURIComponent(selectedBatchId)}` : '';
+        const params = new URLSearchParams({ limit: '80', offset: '0' });
+        if (selectedBatchId) params.set('batchId', selectedBatchId);
         const traceRes = await apiFetch<MemoryTracesResponse>(
-          `/api/memory/scopes/${encodeURIComponent(scopeId)}/traces${qs}`,
+          `/api/memory/scopes/${encodeURIComponent(scopeId)}/traces?${params.toString()}`,
+          { signal: controller.signal },
         );
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setTraces(traceRes.traces);
+          setHasMore(Boolean(traceRes.hasMore));
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : '无法加载模型梳理 Trace');
+        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '无法加载模型梳理 Trace');
       }
     };
     void load();
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [scopeId, selectedBatchId, refreshVersion]);
+
+  const loadMoreTraces = async () => {
+    if (!scopeId || !hasMore || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const params = new URLSearchParams({ limit: '80', offset: String(traces.length) });
+      if (selectedBatchId) params.set('batchId', selectedBatchId);
+      const next = await apiFetch<MemoryTracesResponse>(
+        `/api/memory/scopes/${encodeURIComponent(scopeId)}/traces?${params.toString()}`,
+      );
+      setTraces(prev => {
+        const seen = new Set(prev.map(t => t.traceId));
+        return [...prev, ...next.traces.filter(t => !seen.has(t.traceId))];
+      });
+      setHasMore(Boolean(next.hasMore));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '无法加载更多 Trace');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -180,6 +204,19 @@ export function MemoryTracePanel({
             </tbody>
           </table>
         )}
+        {hasMore ? (
+          <div className="border-t border-border p-3 text-center">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={loadingMore}
+              onClick={() => void loadMoreTraces()}
+            >
+              {loadingMore ? '加载中…' : '加载更多 Trace'}
+            </Button>
+          </div>
+        ) : null}
       </div>
 
       {/* On-demand Trace Detail Sheet with native <details> sections (no nested Tabs) */}

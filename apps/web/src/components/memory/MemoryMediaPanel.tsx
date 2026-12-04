@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { MemoryScopeAudioResponse, MemoryScopeImagesResponse } from '@susuro/contracts';
 import { apiFetch } from '@/lib/api';
 import { Button } from '@/components/ui/button';
@@ -34,17 +34,14 @@ export function MemoryMediaPanel({ scopeId, refreshVersion }: { readonly scopeId
 
   useEffect(() => {
     const controller = new AbortController();
-    setAudio([]);
-    setImages([]);
     void load(controller.signal);
-    const timer = setInterval(() => void load(controller.signal), 10000);
-    return () => { controller.abort(); clearInterval(timer); };
+    return () => { controller.abort(); };
   }, [load, refreshVersion]);
 
-  const items = [
+  const items = useMemo(() => [
     ...audio.map(item => ({ kind: '音频', message: item.message, status: item.status, text: item.audioText })),
     ...images.map(item => ({ kind: '图片', message: item.message, status: item.status, text: item.imageText })),
-  ].sort((a, b) => b.message.timestamp - a.message.timestamp);
+  ].sort((a, b) => b.message.timestamp - a.message.timestamp), [audio, images]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">

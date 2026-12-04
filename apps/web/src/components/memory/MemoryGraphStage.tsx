@@ -21,6 +21,8 @@ const COLORS = {
   Other: TYPE_META.Other.color,
 };
 const EMPTY_GROUPS = new Set<string>();
+const AUTO_COLLAPSE_THRESHOLD = 120;
+const MAIN_THREAD_FALLBACK_LIMIT = 150;
 
 export function MemoryGraphStage({
   graph,
@@ -33,12 +35,13 @@ export function MemoryGraphStage({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const visibleProjection = useRef<Projection | null>(null);
+  const lastRenderedSignature = useRef<string | null>(null);
   const actions = useRef({ onEntityClick, onRelationsClick });
   actions.current = { onEntityClick, onRelationsClick };
   const [renderer, setRenderer] = useState<Graph | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [layoutVersion, setLayoutVersion] = useState(0);
-  const [expanded, setExpanded] = useState<ReadonlySet<string> | null>(null);
+  const [expanded, setExpanded] = useState<ReadonlySet<string> | 'auto' | 'all'>('auto');
   const [layoutResult, setLayoutResult] = useState<{ key: string; layout: Layout } | null>(null);
   const layoutRequest = useRef<string | null>(null);
   const workerRef = useRef<Worker | null>(null);
@@ -116,7 +119,13 @@ export function MemoryGraphStage({
         const group = visibleProjection.current?.nodeGroups.get(id);
         if (group) {
           focusRequested.current = group;
-          setExpanded(previous => previous === null ? null : new Set([...previous, group]));
+          setExpanded(previous => {
+            if (previous === 'all') return 'all';
+            if (previous === 'auto') {
+              return new Set([group]);
+            }
+            return new Set([...previous, group]);
+          });
           return;
         }
         const entity = visibleProjection.current?.nodeEntities.get(id);
@@ -165,9 +174,12 @@ export function MemoryGraphStage({
       container.clientHeight || 640,
     ];
     const fallback = () => {
-      if (layoutRequest.current === layoutKey) {
-        setLayoutResult({ key: layoutKey, layout: buildMemoryGraphLayout(...args) });
+      if (layoutRequest.current !== layoutKey) return;
+      if (graph.entities.length > MAIN_THREAD_FALLBACK_LIMIT) {
+        setError('图谱布局工作线程不可用，已跳过主线程计算以避免页面卡顿');
+        return;
       }
+      setLayoutResult({ key: layoutKey, layout: buildMemoryGraphLayout(...args) });
     };
     try {
       const worker = workerRef.current ?? new Worker(new URL('./memory-graph-layout.worker.ts', import.meta.url));
@@ -188,17 +200,32 @@ export function MemoryGraphStage({
 
   const layout = layoutResult?.key === layoutKey ? layoutResult.layout : null;
   const groups = useMemo(() => layout?.groups.filter(group => group.entityIds.length > 1) ?? [], [layout]);
-  const expandedGroups = useMemo(
-    () => expanded ?? new Set(groups.map(group => group.id)),
-    [groups, expanded],
-  );
+  const entityCount = graph?.entities.length ?? 0;
+  const expandedGroups = useMemo(() => {
+    if (expanded === 'all') return new Set(groups.map(group => group.id));
+    if (expanded === 'auto') {
+      // Large graphs default to collapsed community cards for instant initial render.
+      return entityCount > AUTO_COLLAPSE_THRESHOLD ? EMPTY_GROUPS : new Set(groups.map(group => group.id));
+    }
+    return expanded;
+  }, [groups, expanded, entityCount]);
   const projection = useMemo(
     () => graph && layout ? buildMemoryGraphProjection(graph, layout, expandedGroups, COLORS) : null,
     [graph, layout, expandedGroups],
   );
+  const projectionSignature = useMemo(() => {
+    if (!projection || !layoutKey) return null;
+    const nodeIds = (projection.data.nodes ?? []).map(n => n.id).join(',');
+    const edgeCount = projection.data.edges?.length ?? 0;
+    return `${layoutKey}|${projection.compactMode ? 1 : 0}|${nodeIds}|${edgeCount}`;
+  }, [projection, layoutKey]);
 
   useEffect(() => {
-    if (!renderer || !projection || !layout) return;
+    if (!renderer || !projection || !layout || !projectionSignature) return;
+    if (lastRenderedSignature.current === projectionSignature) {
+      visibleProjection.current = projection;
+      return;
+    }
     let outdated = false;
     queue.current = queue.current.then(async () => {
       if (outdated || renderer.destroyed) return;
@@ -211,6 +238,7 @@ export function MemoryGraphStage({
       else await renderer.render();
       if (renderer.destroyed) return;
       visibleProjection.current = projection;
+      lastRenderedSignature.current = projectionSignature;
       if (outdated) return;
       if (fitRequested.current) {
         fitRequested.current = false;
@@ -231,7 +259,7 @@ export function MemoryGraphStage({
       if (!renderer.destroyed && !outdated) setError('无法绘制当前图谱');
     });
     return () => { outdated = true; };
-  }, [renderer, projection, layout]);
+  }, [renderer, projection, layout, projectionSignature]);
 
   const runViewAction = (action: (instance: Graph) => Promise<void>) => {
     queue.current = queue.current.then(async () => {
@@ -270,7 +298,7 @@ export function MemoryGraphStage({
             <Button type="button" size="xs" variant="ghost" onClick={() => {
               fitRequested.current = true;
               focusRequested.current = null;
-              setExpanded(null);
+              setExpanded('all');
             }}>
               展开全部
             </Button>

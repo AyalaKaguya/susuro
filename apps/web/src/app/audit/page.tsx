@@ -69,7 +69,7 @@ export default function AuditPage() {
     enabled: tab === 'records',
     key: path,
     eventTypes: ['inbound', 'outbound', 'config', 'runtime'],
-    intervalMs: 5_000,
+    intervalMs: 30_000,
   });
 
   const permissions = asObj(draft?.permissions);
@@ -171,7 +171,7 @@ export default function AuditPage() {
             <DataTable
               fillHeight
               caption="审计记录"
-              rowKey={(row, idx) => `${row.ts}-${idx}`}
+              rowKey={(row, idx) => `${row.ts}-${row.kind}-${row.scopeId}-${row.action}-${idx}`}
               rows={data?.events ?? []}
               emptyText="暂无记录"
               columns={[

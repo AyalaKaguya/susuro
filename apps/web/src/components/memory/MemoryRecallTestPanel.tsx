@@ -2,8 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import type {
-  MemoryEntityRecord,
-  MemoryProfileSnapshotRecord,
+  MemoryHintsResponse,
   MemoryRecallTestResponse,
 } from '@susuro/contracts';
 import { Check, Copy, Loader2, SlidersHorizontal, Sparkles } from 'lucide-react';
@@ -31,39 +30,32 @@ export function MemoryRecallTestPanel({
   const [includeProfiles, setIncludeProfiles] = useState(true);
   const [includeSlang, setIncludeSlang] = useState(true);
 
-  const [quickEntities, setQuickEntities] = useState<readonly MemoryEntityRecord[]>([]);
+  const [quickEntities, setQuickEntities] = useState<readonly string[]>([]);
   const [speakerOptions, setSpeakerOptions] = useState<readonly string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<MemoryRecallTestResponse | null>(null);
   const [copied, setCopied] = useState(false);
 
-  // Hydrate quick suggestion entities & known speakers for test convenience
+  // Hydrate lightweight suggestion hints without loading full graph or social snapshots
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     const loadHints = async () => {
       if (!scopeId) return;
       try {
-        const [graphRes, socialRes] = await Promise.all([
-          apiFetch<{ readonly entities: readonly MemoryEntityRecord[] }>(
-            `/api/memory/scopes/${encodeURIComponent(scopeId)}/graph`,
-          ),
-          apiFetch<{ readonly profileSnapshots: readonly MemoryProfileSnapshotRecord[] }>(
-            `/api/memory/scopes/${encodeURIComponent(scopeId)}/social`,
-          ),
-        ]);
-        if (cancelled) return;
-        setQuickEntities(graphRes.entities.slice(0, 8));
-        const speakers = [...new Set(socialRes.profileSnapshots.map(p => p.personName))];
-        setSpeakerOptions(speakers);
+        const hints = await apiFetch<MemoryHintsResponse>(
+          `/api/memory/scopes/${encodeURIComponent(scopeId)}/hints`,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        setQuickEntities(hints.entities);
+        setSpeakerOptions(hints.slang.length > 0 ? [] : []);
       } catch {
         // ignore hint load failure
       }
     };
     void loadHints();
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [scopeId, refreshVersion]);
 
   const executeRecall = async (overrideQuery?: string) => {
@@ -205,14 +197,14 @@ export function MemoryRecallTestPanel({
         {quickEntities.length > 0 ? (
           <div className="flex-wrap-balance items-center gap-1.5 text-xs">
             <span className="text-muted-foreground">快速测试：</span>
-            {quickEntities.map(e => (
+            {quickEntities.map(name => (
               <button
-                key={e.entityId}
+                key={name}
                 type="button"
-                onClick={() => void executeRecall(`关于 ${e.canonicalName} 群里之前聊过什么？`)}
+                onClick={() => void executeRecall(`关于 ${name} 群里之前聊过什么？`)}
                 className="rounded-md border bg-muted/30 px-2 py-0.5 hover:border-primary hover:bg-accent"
               >
-                {e.canonicalName}
+                {name}
               </button>
             ))}
           </div>

@@ -53,8 +53,15 @@ function GroupsContent() {
   const [newGroupId, setNewGroupId] = useState('');
   const [listError, setListError] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<{ scopeId: string; message: string } | null>(null);
+  const [olderTimeline, setOlderTimeline] = useState<{
+    readonly scopeId: string;
+    readonly items: readonly GroupTimelineItem[];
+    readonly hasMore: boolean;
+    readonly oldestTs: number | null;
+  } | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const selectedId = (groups?.some(group => group.scopeId === requestedGroup) ? requestedGroup : groups?.[0]?.scopeId) ?? '';
-  const detailPath = selectedId ? `/api/groups/${encodeURIComponent(selectedId)}?limit=200` : null;
+  const detailPath = selectedId ? `/api/groups/${encodeURIComponent(selectedId)}?limit=80` : null;
   const [detail] = useCachedApiState<GroupDetail>(detailPath);
   const editingConfig = pageTab === 'config' || activeTab === 'policy';
   const selectedRef = useRef(selectedId);
@@ -82,7 +89,7 @@ function GroupsContent() {
   useLiveSync(syncList, {
     enabled: pageTab === 'situation',
     eventTypes: ['connection', 'inbound', 'outbound', 'config', 'runtime'],
-    intervalMs: 5_000,
+    intervalMs: 30_000,
   });
 
   const syncDetail = useCallback(async () => {
@@ -100,15 +107,58 @@ function GroupsContent() {
   useLiveSync(syncDetail, {
     enabled: pageTab === 'situation' && detailPath !== null,
     key: detailPath ?? '',
+    scopeId: selectedId || undefined,
     eventTypes: ['connection', 'inbound', 'outbound', 'config', 'runtime'],
-    intervalMs: 5_000,
+    intervalMs: 30_000,
   });
 
   const handleSelectGroup = (scopeId: string) => {
     setRequestedGroup(scopeId);
     setSelectedUserId(null);
     setSelectedTopic('');
+    setOlderTimeline(null);
   };
+
+  const mergedTimeline = useMemo(() => {
+    if (!detail) return [];
+    const extra = olderTimeline?.scopeId === detail.scopeId ? olderTimeline.items : [];
+    if (extra.length === 0) return detail.timeline;
+    const seen = new Set(detail.timeline.map(item => item.id));
+    return [...extra.filter(item => !seen.has(item.id)), ...detail.timeline];
+  }, [detail, olderTimeline]);
+
+  const effectiveHasMoreOlder = detail
+    ? (olderTimeline?.scopeId === detail.scopeId ? olderTimeline.hasMore : Boolean(detail.hasMoreTimeline))
+    : false;
+
+  const handleLoadOlder = useCallback(async () => {
+    if (!detail || loadingOlder || !effectiveHasMoreOlder) return;
+    const cursorTs = olderTimeline?.scopeId === detail.scopeId
+      ? olderTimeline.oldestTs
+      : (detail.oldestTimelineTs ?? detail.timeline[0]?.ts ?? null);
+    if (!cursorTs) return;
+    setLoadingOlder(true);
+    try {
+      const older = await apiFetch<GroupDetail>(
+        `/api/groups/${encodeURIComponent(detail.scopeId)}?limit=80&beforeTs=${cursorTs}`,
+      );
+      setOlderTimeline(prev => {
+        const existing = prev?.scopeId === detail.scopeId ? prev.items : [];
+        const seen = new Set(existing.map(item => item.id));
+        const combined = [...older.timeline.filter(item => !seen.has(item.id)), ...existing];
+        return {
+          scopeId: detail.scopeId,
+          items: combined,
+          hasMore: Boolean(older.hasMoreTimeline),
+          oldestTs: older.oldestTimelineTs ?? combined[0]?.ts ?? null,
+        };
+      });
+    } catch (err) {
+      setDetailError({ scopeId: detail.scopeId, message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [detail, loadingOlder, effectiveHasMoreOlder, olderTimeline]);
 
   const speakerFilter = useMemo(() => {
     if (selectedUserId === null || !detail) return null;
@@ -227,7 +277,10 @@ function GroupsContent() {
                     <GroupTimelinePanel
                       scopeId={detail.scopeId}
                       readOnly={detail.readOnly}
-                      timeline={detail.timeline}
+                      timeline={mergedTimeline}
+                      hasMoreOlder={effectiveHasMoreOlder}
+                      loadingOlder={loadingOlder}
+                      onLoadOlder={handleLoadOlder}
                       speakerFilter={speakerFilter}
                       topicFilter={selectedTopic}
                       onClearSpeakerFilter={() => setSelectedUserId(null)}
