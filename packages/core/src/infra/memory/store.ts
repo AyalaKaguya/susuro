@@ -2,6 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeEntityKey } from './graph-merger.js';
+import { isIdentityAlias, normalizePersonName } from './identities.js';
+import {
+  personWindowStart, summarizePersonMessages,
+  type ArchiveSearchOptions, type ArchiveSearchResult, type PersonDossier, type PersonDossierOptions,
+  type PersonIdentityHint, type PersonStats,
+} from './people.js';
 import {
   BUILTIN_SAMPLE_DATASET_ID,
   BUILTIN_SAMPLE_DATASET_NAME,
@@ -71,6 +78,82 @@ function parseRetries(raw: unknown): MemoryTraceRetryEntry[] {
   } catch {
     return [];
   }
+}
+
+function mapRawMessage(r: Record<string, unknown>): MemoryRawMessage {
+  return {
+    msg_id: String(r.msg_id),
+    timestamp: Number(r.timestamp),
+    sender_id: String(r.sender_id),
+    sender_name: String(r.sender_name),
+    content: String(r.content),
+    reply_to: r.reply_to === null ? null : String(r.reply_to),
+  };
+}
+
+function mapEntityRow(r: Record<string, unknown>): MemoryEntityRecord {
+  return {
+    entityId: String(r.entity_id),
+    runId: String(r.run_id),
+    canonicalName: String(r.canonical_name),
+    entityType: String(r.entity_type) as MemoryEntityType,
+    externalId: r.external_id === null ? null : String(r.external_id),
+    aliases: parseJsonArray(r.aliases_json),
+    description: String(r.description),
+    firstBatchId: String(r.first_batch_id),
+    lastBatchId: String(r.last_batch_id),
+    mentionCount: Number(r.mention_count),
+    evidenceIds: parseJsonArray(r.evidence_ids_json),
+    reason: String(r.reason),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapRelationRow(r: Record<string, unknown>): MemoryRelationRecord {
+  return {
+    relationId: String(r.relation_id),
+    runId: String(r.run_id),
+    sourceEntityId: String(r.source_entity_id),
+    predicate: String(r.predicate),
+    targetEntityId: String(r.target_entity_id),
+    confidence: Number(r.confidence),
+    weight: Number(r.weight),
+    firstBatchId: String(r.first_batch_id),
+    lastBatchId: String(r.last_batch_id),
+    evidenceIds: parseJsonArray(r.evidence_ids_json),
+    reason: String(r.reason),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapProfileSnapshot(r: Record<string, unknown>): MemoryProfileSnapshotRecord {
+  return {
+    runId: String(r.run_id),
+    personId: String(r.person_id),
+    personName: String(r.person_name),
+    field: String(r.field),
+    value: String(r.value),
+    lastBatchId: String(r.last_batch_id),
+    evidenceIds: parseJsonArray(r.evidence_ids_json),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapProfileDiff(r: Record<string, unknown>): MemoryProfileDiffRecord {
+  return {
+    id: String(r.id),
+    runId: String(r.run_id),
+    batchId: String(r.batch_id),
+    personId: String(r.person_id),
+    personName: String(r.person_name),
+    field: String(r.field),
+    op: String(r.op) as MemoryProfileDiffRecord['op'],
+    oldValue: r.old_value === null ? null : String(r.old_value),
+    newValue: r.new_value === null ? null : String(r.new_value),
+    evidenceIds: parseJsonArray(r.evidence_ids_json),
+    reason: String(r.reason),
+    createdAt: String(r.created_at),
+  };
 }
 
 export interface TraceInput {
@@ -146,6 +229,7 @@ export class MemoryConsolidationStore {
         PRIMARY KEY (dataset_id, msg_id)
       );
       CREATE INDEX IF NOT EXISTS idx_raw_messages_seq ON memory_raw_messages(dataset_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_raw_messages_sender_ts ON memory_raw_messages(dataset_id, sender_id, timestamp DESC);
 
       CREATE TABLE IF NOT EXISTS memory_opaque_users (
         scope_id TEXT NOT NULL,
@@ -269,6 +353,8 @@ export class MemoryConsolidationStore {
         PRIMARY KEY (run_id, relation_id)
       );
       CREATE INDEX IF NOT EXISTS idx_relations_run ON memory_relations(run_id, last_batch_id);
+      CREATE INDEX IF NOT EXISTS idx_relations_run_source ON memory_relations(run_id, source_entity_id);
+      CREATE INDEX IF NOT EXISTS idx_relations_run_target ON memory_relations(run_id, target_entity_id);
 
       CREATE TABLE IF NOT EXISTS memory_profile_snapshots (
         run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
@@ -296,7 +382,9 @@ export class MemoryConsolidationStore {
         reason TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_profiles_run_person ON memory_profile_snapshots(run_id, person_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_profile_diffs_run_batch ON memory_profile_diffs(run_id, batch_id);
+      CREATE INDEX IF NOT EXISTS idx_profile_diffs_run_person ON memory_profile_diffs(run_id, person_id, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS memory_slang_entries (
         run_id TEXT NOT NULL REFERENCES memory_runs(run_id) ON DELETE CASCADE,
@@ -412,6 +500,168 @@ export class MemoryConsolidationStore {
       userIds: [...new Set(ids.map(row => String(row.sender_id)))],
       messageIds: ids.flatMap(row => row.reply_to ? [String(row.msg_id), String(row.reply_to)] : [String(row.msg_id)]),
     };
+  }
+
+  private archiveDatasetId(runId: string): string {
+    const datasetId = this.db.prepare('SELECT dataset_id FROM memory_runs WHERE run_id = ?').get(runId)?.dataset_id;
+    return typeof datasetId === 'string' ? datasetId : runId;
+  }
+
+  searchArchiveMessages(runId: string, opts: ArchiveSearchOptions = {}): ArchiveSearchResult {
+    const datasetId = this.archiveDatasetId(runId);
+    const conditions = ['dataset_id = ?'];
+    const args: Array<string | number> = [datasetId];
+    if (opts.userId !== undefined) {
+      conditions.push('sender_id = ?');
+      args.push(opts.userId);
+    }
+    const query = opts.query?.trim().toLowerCase();
+    if (query) {
+      conditions.push('(instr(lower(content), ?) > 0 OR instr(lower(sender_name), ?) > 0)');
+      args.push(query, query);
+    }
+    if (opts.afterTs !== undefined) {
+      conditions.push('timestamp >= ?');
+      args.push(opts.afterTs);
+    }
+    if (opts.beforeTs !== undefined) {
+      conditions.push('timestamp < ?');
+      args.push(opts.beforeTs);
+    }
+    if (opts.beforeMessageId) {
+      const cursor = this.db.prepare('SELECT timestamp, seq FROM memory_raw_messages WHERE dataset_id = ? AND msg_id = ?')
+        .get(datasetId, opts.beforeMessageId);
+      if (!cursor) return { messages: [], total: 0, hasMore: false };
+      conditions.push('(timestamp, seq) < (?, ?)');
+      args.push(Number(cursor.timestamp), Number(cursor.seq));
+    }
+    const kindCondition = {
+      all: '', text: "content <> ''", image: "instr(content, '[图片') > 0", file: "instr(content, '[文件') > 0",
+      forward: "instr(content, '[合并转发') > 0", reply: 'reply_to IS NOT NULL',
+    }[opts.kind ?? 'all'];
+    if (kindCondition) conditions.push(kindCondition);
+    const afterWhere = `FROM memory_raw_messages WHERE ${conditions.join(' AND ')}`;
+    const total = Number(this.db.prepare(`SELECT count(*) AS total ${afterWhere}`).get(...args)?.total ?? 0);
+    const limit = Math.min(50, Math.max(1, Math.trunc(opts.limit ?? 20)));
+    const offset = Math.max(0, Math.trunc(opts.offset ?? 0));
+    const messages = this.db.prepare(`
+      SELECT msg_id, timestamp, sender_id, sender_name, content, reply_to
+      ${afterWhere} ORDER BY timestamp DESC, seq DESC LIMIT ? OFFSET ?
+    `).all(...args, limit, offset).map(mapRawMessage);
+    return { total, hasMore: offset + messages.length < total, messages };
+  }
+
+  getArchiveMessage(runId: string, messageId: string): MemoryRawMessage | undefined {
+    return this.getMessagesByIds(this.archiveDatasetId(runId), [messageId])[messageId];
+  }
+
+  queryPersonDossier(runId: string, userId: string, opts: PersonDossierOptions = {}): PersonDossier {
+    const profileLimit = Math.max(0, Math.min(500, Math.trunc(opts.profileLimit ?? 80)));
+    const profiles = profileLimit ? this.db.prepare(`
+      SELECT * FROM (
+        SELECT *, row_number() OVER (PARTITION BY lower(trim(field)) ORDER BY updated_at DESC, field ASC) AS field_rank
+        FROM memory_profile_snapshots WHERE run_id = ? AND person_id = ?
+      ) WHERE field_rank = 1 ORDER BY updated_at DESC, field ASC LIMIT ?
+    `).all(runId, userId, profileLimit).map(mapProfileSnapshot) : [];
+    const diffLimit = Math.max(0, Math.min(50, Math.trunc(opts.diffLimit ?? 10)));
+    const profileDiffs = diffLimit ? this.db.prepare(`
+      SELECT * FROM memory_profile_diffs WHERE run_id = ? AND person_id = ? ORDER BY created_at DESC, id LIMIT ?
+    `).all(runId, userId, diffLimit).map(mapProfileDiff) : [];
+    const episodeLimit = Math.max(0, Math.min(50, Math.trunc(opts.episodeLimit ?? 8)));
+    const episodes = episodeLimit ? this.db.prepare(`
+      SELECT ep.* FROM memory_episodes ep
+      WHERE ep.run_id = ? ${opts.afterTs !== undefined ? 'AND ep.end_ts >= ?' : ''} AND EXISTS (
+        SELECT 1 FROM json_each(ep.evidence_ids_json) evidence
+        JOIN memory_raw_messages m ON m.dataset_id = ? AND m.msg_id = evidence.value
+        WHERE m.sender_id = ? ${opts.afterTs !== undefined ? 'AND m.timestamp >= ?' : ''}
+      ) ORDER BY ep.importance DESC, ep.end_ts DESC, ep.id LIMIT ?
+    `).all(runId, ...(opts.afterTs !== undefined ? [opts.afterTs] : []), this.archiveDatasetId(runId), userId,
+      ...(opts.afterTs !== undefined ? [opts.afterTs] : []), episodeLimit).map(row => this.mapEpisodeRow(row)) : [];
+
+    const relationLimit = Math.max(0, Math.min(100, Math.trunc(opts.relationLimit ?? 16)));
+    const personEntities = relationLimit ? this.db.prepare(`
+      SELECT * FROM memory_entities WHERE run_id = ? AND external_id = ? AND entity_type = 'Person'
+      ORDER BY mention_count DESC, entity_id
+    `).all(runId, userId).map(mapEntityRow) : [];
+    const personIds = new Set(personEntities.map(entity => entity.entityId));
+    const relationRows = personIds.size ? this.db.prepare(`
+      SELECT DISTINCT r.* FROM memory_entities e
+      JOIN memory_relations r ON r.run_id = e.run_id AND (r.source_entity_id = e.entity_id OR r.target_entity_id = e.entity_id)
+      WHERE e.run_id = ? AND e.external_id = ? AND e.entity_type = 'Person' AND r.confidence >= 0.65
+      ORDER BY r.confidence DESC, r.weight DESC, r.relation_id
+    `).all(runId, userId).map(mapRelationRow) : [];
+    const otherId = (relation: MemoryRelationRecord) => personIds.has(relation.sourceEntityId) ? relation.targetEntityId : relation.sourceEntityId;
+    const neighborIds = [...new Set(relationRows.map(otherId))];
+    const targetNames = new Set(personEntities.flatMap(entity => [entity.canonicalName, ...entity.aliases])
+      .filter(name => !isIdentityAlias(name)).map(normalizeEntityKey));
+    const byId = new Map(this.getEntitiesByIds(runId, neighborIds).filter(entity => entity.entityType !== 'Person'
+      || entity.externalId === userId
+      || ![entity.canonicalName, ...entity.aliases].some(name => targetNames.has(normalizeEntityKey(name))))
+      .map(entity => [entity.entityId, entity]));
+    const relations = relationRows.filter(relation => byId.has(otherId(relation))).slice(0, relationLimit);
+    const neighborEntities = [...new Set(relations.map(otherId))].flatMap(id => byId.get(id) ?? []);
+    return { profiles, profileDiffs, personEntities, neighborEntities, relations, episodes };
+  }
+
+  computePersonStats(runId: string, userId: string, windowDays?: number): PersonStats {
+    const afterTs = personWindowStart(windowDays);
+    const datasetId = this.archiveDatasetId(runId);
+    const scopeId = datasetId.replace(/^scope:/u, '');
+    const rows = this.db.prepare(`
+      SELECT m.timestamp, m.content, m.reply_to, quoted.sender_id AS reply_user, a.msg_id IS NOT NULL AS audio
+      FROM memory_raw_messages m
+      LEFT JOIN memory_raw_messages quoted ON quoted.dataset_id = m.dataset_id AND quoted.msg_id = m.reply_to
+      LEFT JOIN memory_audio_messages a ON a.scope_id = ? AND a.msg_id = m.msg_id
+      WHERE m.dataset_id = ? AND m.sender_id = ? ${afterTs !== undefined ? 'AND m.timestamp >= ?' : ''}
+        AND NOT (substr(m.msg_id, 1, 7) = 'vision:' AND quoted.msg_id IS NOT NULL)
+    `).all(scopeId, datasetId, userId, ...(afterTs !== undefined ? [afterTs] : []));
+    return summarizePersonMessages(rows.map(row => ({
+      timestamp: Number(row.timestamp), content: String(row.content), replyTo: row.reply_to === null ? null : String(row.reply_to),
+      replyUser: row.reply_user === null ? null : String(row.reply_user), audio: row.audio === 1,
+    })), userId);
+  }
+
+  listPersonIdentityHints(runId: string): PersonIdentityHint[] {
+    const grouped = new Map<string, {
+      names: Set<string>; aliases: Set<string>; archiveMessageCount: number; lastMessageAt: number | null; profileCount: number;
+    }>();
+    const get = (userId: string) => {
+      let hint = grouped.get(userId);
+      if (!hint) grouped.set(userId, hint = { names: new Set(), aliases: new Set(), archiveMessageCount: 0, lastMessageAt: null, profileCount: 0 });
+      return hint;
+    };
+    const addName = (names: Set<string>, raw: string) => {
+      const name = normalizePersonName(raw);
+      if (name && name !== '成员' && name !== '未知成员' && !isIdentityAlias(name)) names.add(name);
+    };
+    const rawNames = this.db.prepare(`
+      SELECT sender_id, sender_name, count(*) AS count, max(timestamp) AS last_at
+      FROM memory_raw_messages WHERE dataset_id = ? GROUP BY sender_id, sender_name ORDER BY last_at DESC, sender_name
+    `).all(this.archiveDatasetId(runId));
+    for (const row of rawNames) {
+      const hint = get(String(row.sender_id));
+      addName(hint.names, String(row.sender_name));
+      hint.archiveMessageCount += Number(row.count);
+      hint.lastMessageAt ??= Number(row.last_at);
+    }
+    for (const row of this.db.prepare(`
+      SELECT person_id, person_name, count(*) AS count, max(updated_at) AS last_update
+      FROM memory_profile_snapshots WHERE run_id = ? GROUP BY person_id, person_name ORDER BY last_update DESC, person_name
+    `).all(runId)) {
+      const hint = get(String(row.person_id));
+      hint.profileCount += Number(row.count);
+      addName(hint.names, String(row.person_name));
+    }
+    for (const row of this.db.prepare(`
+      SELECT external_id, canonical_name, aliases_json FROM memory_entities
+      WHERE run_id = ? AND entity_type = 'Person' AND external_id IS NOT NULL ORDER BY mention_count DESC, entity_id
+    `).all(runId)) {
+      const hint = get(String(row.external_id));
+      for (const name of [String(row.canonical_name), ...parseJsonArray(row.aliases_json)]) addName(hint.aliases, name);
+    }
+    return [...grouped].filter(([userId]) => userId !== 'unknown' && userId !== '0').map(([userId, hint]) => ({
+      ...hint, userId, names: [...hint.names], aliases: [...hint.aliases],
+    }));
   }
 
   close(): void {
@@ -1018,7 +1268,7 @@ export class MemoryConsolidationStore {
   getMessagesByIds(datasetId: string, msgIds: readonly string[]): Record<string, MemoryRawMessage> {
     if (msgIds.length === 0) return {};
     const unique = [...new Set(msgIds)];
-    const out: Record<string, MemoryRawMessage> = {};
+    const out: Record<string, MemoryRawMessage> = Object.create(null);
     for (let offset = 0; offset < unique.length; offset += 400) {
       const chunk = unique.slice(offset, offset + 400);
       const placeholders = chunk.map(() => '?').join(',');
@@ -1030,14 +1280,7 @@ export class MemoryConsolidationStore {
 
       for (const r of rows) {
         const id = String(r.msg_id);
-        out[id] = {
-          msg_id: id,
-          timestamp: Number(r.timestamp),
-          sender_id: String(r.sender_id),
-          sender_name: String(r.sender_name),
-          content: String(r.content),
-          reply_to: r.reply_to === null ? null : String(r.reply_to),
-        };
+        out[id] = mapRawMessage(r);
       }
     }
     return out;
@@ -1905,21 +2148,7 @@ export class MemoryConsolidationStore {
       SELECT * FROM memory_relations WHERE run_id = ? ORDER BY confidence DESC, weight DESC
     `).all(runId) as Record<string, unknown>[];
 
-    let entities: MemoryEntityRecord[] = entityRows.map(r => ({
-      entityId: String(r.entity_id),
-      runId: String(r.run_id),
-      canonicalName: String(r.canonical_name),
-      entityType: String(r.entity_type) as MemoryEntityType,
-      externalId: r.external_id === null ? null : String(r.external_id),
-      aliases: parseJsonArray(r.aliases_json),
-      description: String(r.description),
-      firstBatchId: String(r.first_batch_id),
-      lastBatchId: String(r.last_batch_id),
-      mentionCount: Number(r.mention_count),
-      evidenceIds: parseJsonArray(r.evidence_ids_json),
-      reason: String(r.reason),
-      updatedAt: String(r.updated_at),
-    }));
+    let entities: MemoryEntityRecord[] = entityRows.map(mapEntityRow);
 
     if (filters?.upToBatchId) {
       entities = entities.filter(e => e.firstBatchId <= filters.upToBatchId!);
@@ -1940,20 +2169,7 @@ export class MemoryConsolidationStore {
     const minConfidence = filters?.minConfidence ?? 0;
 
     let allFilteredRelations: MemoryRelationRecord[] = relationRows
-      .map(r => ({
-        relationId: String(r.relation_id),
-        runId: String(r.run_id),
-        sourceEntityId: String(r.source_entity_id),
-        predicate: String(r.predicate),
-        targetEntityId: String(r.target_entity_id),
-        confidence: Number(r.confidence),
-        weight: Number(r.weight),
-        firstBatchId: String(r.first_batch_id),
-        lastBatchId: String(r.last_batch_id),
-        evidenceIds: parseJsonArray(r.evidence_ids_json),
-        reason: String(r.reason),
-        updatedAt: String(r.updated_at),
-      }))
+      .map(mapRelationRow)
       .filter(rel => rel.confidence >= minConfidence);
 
     if (filters?.upToBatchId) {
@@ -2022,16 +2238,7 @@ export class MemoryConsolidationStore {
     const psRows = this.db.prepare('SELECT * FROM memory_profile_snapshots WHERE run_id = ? ORDER BY person_name ASC, field ASC').all(runId) as Record<string, unknown>[];
     const seRows = this.db.prepare('SELECT * FROM memory_slang_entries WHERE run_id = ? ORDER BY last_batch_id DESC, term ASC').all(runId) as Record<string, unknown>[];
     return {
-      profileSnapshots: psRows.map(r => ({
-        runId: String(r.run_id),
-        personId: String(r.person_id),
-        personName: String(r.person_name),
-        field: String(r.field),
-        value: String(r.value),
-        lastBatchId: String(r.last_batch_id),
-        evidenceIds: parseJsonArray(r.evidence_ids_json),
-        updatedAt: String(r.updated_at),
-      })),
+      profileSnapshots: psRows.map(mapProfileSnapshot),
       slangEntries: seRows.map(r => ({
         runId: String(r.run_id),
         term: String(r.term),
@@ -2052,21 +2259,7 @@ export class MemoryConsolidationStore {
       SELECT * FROM memory_entities WHERE run_id = ? AND entity_id IN (${placeholders})
     `).all(runId, ...ids) as Record<string, unknown>[];
 
-    return rows.map(r => ({
-      entityId: String(r.entity_id),
-      runId: String(r.run_id),
-      canonicalName: String(r.canonical_name),
-      entityType: String(r.entity_type) as MemoryEntityType,
-      externalId: r.external_id === null ? null : String(r.external_id),
-      aliases: parseJsonArray(r.aliases_json),
-      description: String(r.description),
-      firstBatchId: String(r.first_batch_id),
-      lastBatchId: String(r.last_batch_id),
-      mentionCount: Number(r.mention_count),
-      evidenceIds: parseJsonArray(r.evidence_ids_json),
-      reason: String(r.reason),
-      updatedAt: String(r.updated_at),
-    }));
+    return rows.map(mapEntityRow);
   }
 
   querySocial(runId: string, batchId?: string): {
@@ -2089,30 +2282,8 @@ export class MemoryConsolidationStore {
     const seRows = this.db.prepare('SELECT * FROM memory_slang_entries WHERE run_id = ? ORDER BY last_batch_id DESC, term ASC').all(runId) as Record<string, unknown>[];
 
     return {
-      profileDiffs: pdRows.map(r => ({
-        id: String(r.id),
-        runId: String(r.run_id),
-        batchId: String(r.batch_id),
-        personId: String(r.person_id),
-        personName: String(r.person_name),
-        field: String(r.field),
-        op: String(r.op) as MemoryProfileDiffRecord['op'],
-        oldValue: r.old_value === null ? null : String(r.old_value),
-        newValue: r.new_value === null ? null : String(r.new_value),
-        evidenceIds: parseJsonArray(r.evidence_ids_json),
-        reason: String(r.reason),
-        createdAt: String(r.created_at),
-      })),
-      profileSnapshots: psRows.map(r => ({
-        runId: String(r.run_id),
-        personId: String(r.person_id),
-        personName: String(r.person_name),
-        field: String(r.field),
-        value: String(r.value),
-        lastBatchId: String(r.last_batch_id),
-        evidenceIds: parseJsonArray(r.evidence_ids_json),
-        updatedAt: String(r.updated_at),
-      })),
+      profileDiffs: pdRows.map(mapProfileDiff),
+      profileSnapshots: psRows.map(mapProfileSnapshot),
       slangDiffs: sdRows.map(r => ({
         id: String(r.id),
         runId: String(r.run_id),

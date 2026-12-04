@@ -14,6 +14,7 @@ import { numericId, parseMessageContent, positiveId } from '../onebot/protocol.j
 import type { ChatAudioHooks, ChatImageHooks } from './audio.js';
 import { ChatContextStore, type ChatIdentityHooks } from './chat-context-store.js';
 import { ChatMcpServer } from './chat-mcp-server.js';
+import type { PersonMemoryHooks } from './person-memory.js';
 import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import { countVisibleChars } from './reply-format.js';
 import {
@@ -75,6 +76,7 @@ export class AcpBridge {
   private readonly voiceSendQueues = new Map<string, Promise<void>>();
   private sendLifetime = new AbortController();
   private memoryRecallProvider?: MemoryRecallProvider;
+  private personMemoryHooks?: PersonMemoryHooks;
   private scheduledTaskHooks?: ScheduledTaskHooks;
   private audioHooks?: ChatAudioHooks;
   private imageHooks?: ChatImageHooks;
@@ -122,6 +124,7 @@ export class AcpBridge {
       canRecallMemory: scopeId => Boolean(this.memoryRecallProvider)
         && this.configService.getEffectiveGroupConfig(scopeId).firewall.memoryRecallEnabled,
       recallMemory: req => this.memoryRecallProvider?.(req) ?? Promise.resolve(null),
+      getPersonMemoryHooks: () => this.personMemoryHooks,
       getScheduledTaskHooks: () => this.scheduledTaskHooks,
       sendSegments: params => this.sendRichSegments(params),
       sendForwardBundle: params => this.sendForwardBundle(params),
@@ -211,6 +214,10 @@ export class AcpBridge {
 
   setChatIdentityHooks(hooks?: ChatIdentityHooks): void {
     this.contextStore.setIdentityHooks(hooks);
+  }
+
+  setPersonMemoryHooks(hooks?: PersonMemoryHooks): void {
+    this.personMemoryHooks = hooks;
   }
 
   setAudioHooks(hooks?: ChatAudioHooks): void {

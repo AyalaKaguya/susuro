@@ -3,7 +3,9 @@ import type { z } from 'zod';
 import { OpaqueIdMapper } from '../../bridge/opaque-ids.js';
 import { gatewayChatCompletion, gatewayCreateEmbeddings, type GatewayChatMessage } from '../gateway/client.js';
 import { wrapEmbeddingAdapterWithCache } from './embedding-cache.js';
+import { isIdentityAlias, normalizePersonName } from './identities.js';
 import { MemoryModelBoundary } from './model-boundary.js';
+import type { MemoryRecallFocus } from './people.js';
 import { mergeGraphExtraction, type VectorEntityCandidate } from './graph-merger.js';
 import {
   runMockEpisodesStage,
@@ -125,6 +127,10 @@ export interface MemoryPromptRecallInput {
   readonly query: string;
   readonly senderName?: string;
   readonly recentSpeakers?: readonly string[];
+  readonly senderId?: string;
+  readonly recentSpeakerIds?: readonly string[];
+  readonly targetUserId?: string;
+  readonly focus?: MemoryRecallFocus;
   readonly topK?: number;
   readonly minScore?: number;
   readonly maxChars?: number;
@@ -235,13 +241,13 @@ function appendBudgetedBlock(
   heading: string,
   lines: readonly string[],
   remaining: { value: number },
-): void {
-  if (lines.length === 0 || remaining.value <= heading.length + 4) return;
+): number {
+  if (lines.length === 0 || remaining.value <= heading.length + 4) return 0;
   const accepted: string[] = [heading];
   let used = heading.length + 1;
   for (const line of lines) {
     const cost = line.length + 1;
-    if (used + cost > remaining.value) break;
+    if (used + cost > remaining.value) continue;
     accepted.push(line);
     used += cost;
   }
@@ -250,6 +256,7 @@ function appendBudgetedBlock(
     blocks.push(block);
     remaining.value -= block.length + 2;
   }
+  return accepted.length - 1;
 }
 
 function normalizeAndVerifyEpisodes(raw: EpisodesStageOutput, validIds: ReadonlySet<string>): EpisodesStageOutput {
@@ -1500,11 +1507,46 @@ export class MemoryConsolidationEngine {
   ): Promise<MemoryPromptRecallResult> {
     const started = Date.now();
     const cleanQuery = input.query.trim();
-    if (!cleanQuery) {
+    const focus = input.focus ?? 'all';
+    const targetUserId = input.targetUserId ?? (focus === 'profile' ? input.senderId : undefined);
+    if (!cleanQuery && !targetUserId && !input.senderId) {
       return { formattedSection: '', hitCount: 0, degraded: false, mode: 'empty', durationMs: 0 };
     }
 
+    const showProfiles = focus === 'all' || focus === 'profile';
+    const showEpisodes = focus === 'all' || focus === 'episodes';
+    const showGraph = focus === 'all' || focus === 'graph';
+    const topK = Math.max(1, Math.min(8, Math.floor(input.topK ?? 4)));
+    const maxChars = Math.max(200, Math.min(targetUserId || focus === 'profile' ? 10000 : 4000,
+      Math.floor(input.maxChars ?? (targetUserId || focus === 'profile' ? 6500 : 1800))));
+
     const detail = this.store.getRunDetail(runId);
+    if (targetUserId && detail) {
+      const dossier = this.store.queryPersonDossier(runId, targetUserId, {
+        profileLimit: showProfiles ? 24 : 0, diffLimit: 0, episodeLimit: showEpisodes ? topK : 0, relationLimit: showGraph ? 8 : 0,
+      });
+      const mapper = options?.mapper ?? this.modelMapper(detail.run.datasetId);
+      const blocks: string[] = [];
+      const remaining = { value: maxChars };
+      const append = (title: string, lines: readonly string[]) => appendBudgetedBlock(blocks, title, lines.map(line => mapper.sanitizeText(line)), remaining);
+      const userRef = mapper.toUserRef(targetUserId);
+      let hitCount = append('成员印象：', dossier.profiles.map(p => `- ${normalizePersonName(p.personName) || '成员'}(${userRef}) · ${p.field}：${p.value}`));
+      hitCount += append('相关历史情景：', dossier.episodes.map(ep => `- ${ep.title}：${ep.summary}`));
+      const byId = new Map([...dossier.personEntities, ...dossier.neighborEntities].map(entity => [entity.entityId, entity]));
+      const label = (id: string) => {
+        const entity = byId.get(id);
+        return entity?.externalId ? `${normalizePersonName(entity.canonicalName) || '成员'}(${mapper.toUserRef(entity.externalId)})` : entity?.canonicalName ?? '实体';
+      };
+      hitCount += append('关联事实：', [
+        ...dossier.personEntities.map(e => `- ${label(e.entityId)}：${e.description || e.entityType}`),
+        ...dossier.relations.map(r => `- ${label(r.sourceEntityId)} —[${r.predicate}]→ ${label(r.targetEntityId)}`),
+      ]);
+      return {
+        formattedSection: blocks.join('\n\n'), hitCount, degraded: false,
+        mode: hitCount ? 'lexical-fallback' : 'empty', durationMs: Math.max(0, Date.now() - started),
+      };
+    }
+
     const social = detail ? this.store.queryActiveSocial(runId) : undefined;
     if (
       !detail
@@ -1528,14 +1570,14 @@ export class MemoryConsolidationEngine {
 
     let degraded = false;
     let qVec: Float32Array | undefined;
-    if (options?.embeddingAdapter || (detail.run.mode !== 'mock' && options?.embeddingEndpoint)) {
+    const mapper = options?.mapper ?? this.modelMapper(detail.run.datasetId);
+    if (cleanQuery && (showEpisodes || showGraph) && (options?.embeddingAdapter || (detail.run.mode !== 'mock' && options?.embeddingEndpoint))) {
       try {
         const adapter = this.getCachedEmbeddingAdapter(detail.run.mode, detail.run.embeddingModel, {
           embeddingEndpoint: options?.embeddingEndpoint,
           embeddingAdapter: options?.embeddingAdapter,
           embeddingTimeoutMs: options?.embeddingTimeoutMs ?? 1500,
         });
-        const mapper = options?.mapper ?? this.modelMapper(detail.run.datasetId);
         const [vec] = await adapter.embed([mapper.sanitizeText(cleanQuery)]);
         if (vec && vec.length > 0) {
           qVec = vec;
@@ -1547,22 +1589,21 @@ export class MemoryConsolidationEngine {
         degraded = true;
         qVec = localDeterministicEmbed(cleanQuery);
       }
-    } else {
+    } else if (cleanQuery && (showEpisodes || showGraph)) {
       degraded = detail.run.mode !== 'mock';
       qVec = localDeterministicEmbed(cleanQuery);
     }
 
-    const topK = Math.max(1, Math.min(8, Math.floor(input.topK ?? 4)));
     const minScore = Math.max(0, Math.min(0.95, input.minScore ?? 0.22));
-    const maxChars = Math.max(200, Math.min(4000, Math.floor(input.maxChars ?? 1800)));
     const lowerQuery = cleanQuery.toLowerCase();
 
-    const { entities: allEntities, relations: allRelations } = this.store.queryGraph(runId);
+    const { entities: allEntities, relations: allRelations } = showGraph || showEpisodes
+      ? this.store.queryGraph(runId) : { entities: [], relations: [] };
     const entById = new Map(allEntities.map(e => [e.entityId, e]));
 
     // 1. Episode retrieval (semantic vector first, lexical fallback when empty/degraded)
     let episodeHits: MemoryVectorEpisodeHit[] = [];
-    if (detail.stats.episodeCount > 0 && qVec) {
+    if (showEpisodes && detail.stats.episodeCount > 0 && qVec) {
       const vecEp = this.store.vectorIndex.searchTopK(runId, 'episode', qVec, topK, minScore);
       const epMap = new Map(
         this.store.getEpisodesByIds(runId, vecEp.map(h => h.itemId)).map(e => [e.id, e]),
@@ -1578,7 +1619,7 @@ export class MemoryConsolidationEngine {
         .filter((x): x is MemoryVectorEpisodeHit => x !== null);
     }
 
-    if (episodeHits.length === 0 && detail.stats.episodeCount > 0) {
+    if (showEpisodes && episodeHits.length === 0 && detail.stats.episodeCount > 0) {
       const terms = extractLexicalTerms(cleanQuery);
       if (terms.length > 0) {
         const allEpisodes = this.store.queryEpisodesOnly(runId);
@@ -1606,7 +1647,7 @@ export class MemoryConsolidationEngine {
     // 2. Entity vector + exact/alias match + 1-hop graph relations
     let entityHits: MemoryVectorEntityHit[] = [];
     let matchedRelations: MemoryRelationRecord[] = [];
-    if (allEntities.length > 0) {
+    if (showGraph && allEntities.length > 0) {
       const scoreByEntityId = new Map<string, number>();
       if (qVec) {
         const vecEnt = this.store.vectorIndex.searchTopK(runId, 'entity', qVec, topK, minScore);
@@ -1637,32 +1678,38 @@ export class MemoryConsolidationEngine {
     }
 
     // 3. Profiles (prioritize current sender & recent speakers)
-    const senderNeedle = input.senderName?.trim().toLowerCase();
+    const normalize = (name: string) => normalizePersonName(name).toLowerCase();
+    const senderNeedle = input.senderName ? normalize(input.senderName) : undefined;
+    const recentIds = new Set(input.recentSpeakerIds ?? []);
     const recentNeedles = new Set(
       (input.recentSpeakers ?? [])
-        .map(s => s.trim().toLowerCase())
+        .map(normalize)
         .filter(s => s.length > 0),
     );
     const matchedPersonNames = new Set<string>();
+    const matchedPersonIds = new Set<string>();
     for (const hit of entityHits) {
       if (hit.entity.entityType === 'Person') {
-        matchedPersonNames.add(hit.entity.canonicalName.toLowerCase());
-        for (const a of hit.entity.aliases) matchedPersonNames.add(a.toLowerCase());
+        if (hit.entity.externalId) matchedPersonIds.add(hit.entity.externalId);
+        matchedPersonNames.add(normalize(hit.entity.canonicalName));
+        for (const a of hit.entity.aliases) if (!isIdentityAlias(a)) matchedPersonNames.add(normalize(a));
       }
     }
     for (const ep of episodeHits) {
-      for (const p of ep.episode.participants) matchedPersonNames.add(p.toLowerCase());
+      for (const p of ep.episode.participants) matchedPersonNames.add(normalize(p));
     }
 
-    const profiles = social.profileSnapshots
+    const profiles = (showProfiles ? social.profileSnapshots : [])
       .map(snap => {
-        const pName = snap.personName.toLowerCase();
+        const pName = normalize(snap.personName);
         let rank = 0;
-        if (senderNeedle && pName === senderNeedle) rank = 3;
+        if (snap.personId === input.senderId) rank = 6;
+        else if (recentIds.has(snap.personId)) rank = 5;
+        else if (matchedPersonIds.has(snap.personId)) rank = 4;
+        else if (senderNeedle && pName === senderNeedle) rank = 3;
         else if (recentNeedles.has(pName)) rank = 2;
         else if (
-          lowerQuery.includes(pName)
-          || matchedPersonNames.has(pName)
+          (pName && (lowerQuery.includes(pName) || matchedPersonNames.has(pName)))
           || lowerQuery.includes(snap.field.toLowerCase())
           || (snap.value.trim().length >= 3 && lowerQuery.includes(snap.value.trim().toLowerCase().slice(0, 12)))
         ) {
@@ -1671,13 +1718,13 @@ export class MemoryConsolidationEngine {
         return { snap, rank };
       })
       .filter(item => item.rank > 0)
-      .sort((a, b) => b.rank - a.rank)
-      .slice(0, 6)
+      .sort((a, b) => b.rank - a.rank || b.snap.updatedAt.localeCompare(a.snap.updatedAt))
+      .slice(0, focus === 'profile' ? 24 : 6)
       .map(item => item.snap);
 
     // 4. Group slang
     const epCorpus = episodeHits.map(h => `${h.episode.title} ${h.episode.summary}`).join(' ').toLowerCase();
-    const slang = social.slangEntries
+    const slang = (focus === 'all' ? social.slangEntries : [])
       .filter(entry => {
         const term = entry.term.trim().toLowerCase();
         return term.length >= 1 && (lowerQuery.includes(term) || epCorpus.includes(term));
@@ -1688,30 +1735,23 @@ export class MemoryConsolidationEngine {
     const blocks: string[] = [];
     const remaining = { value: maxChars };
 
-    appendBudgetedBlock(
-      blocks,
-      '群内黑话与梗：',
-      slang.map(s => `- 「${s.term}」：${s.meaning}`),
-      remaining,
-    );
-    appendBudgetedBlock(
-      blocks,
+    const append = (heading: string, lines: readonly string[]) => appendBudgetedBlock(blocks, heading, lines.map(line => mapper.sanitizeText(line)), remaining);
+    let hitCount = append(
       '成员印象：',
-      profiles.map(p => `- ${p.personName} · ${p.field}：${p.value}`),
-      remaining,
+      profiles.map(p => `- ${normalizePersonName(p.personName) || '成员'}(${mapper.toUserRef(p.personId)}) · ${p.field}：${p.value}`),
     );
-    appendBudgetedBlock(
-      blocks,
+    hitCount += append('群内黑话与梗：', slang.map(s => `- 「${s.term}」：${s.meaning}`));
+    hitCount += append(
       '相关历史情景：',
       episodeHits.map(h =>
         `- ${h.episode.title}（${h.episode.participants.join('、') || '群聊'}）：${h.episode.summary}`,
       ),
-      remaining,
     );
 
     const factLines: string[] = [];
     for (const h of entityHits.slice(0, 4)) {
-      const aliases = h.entity.aliases.length > 0 ? `（别名：${h.entity.aliases.slice(0, 3).join('/')}）` : '';
+      const names = h.entity.aliases.filter(alias => !isIdentityAlias(alias)).slice(0, 3);
+      const aliases = names.length ? `（别名：${names.join('/')}）` : '';
       factLines.push(`- ${h.entity.canonicalName}${aliases}：${h.entity.description || h.entity.entityType}`);
     }
     for (const r of matchedRelations) {
@@ -1719,10 +1759,9 @@ export class MemoryConsolidationEngine {
       const dst = entById.get(r.targetEntityId)?.canonicalName ?? r.targetEntityId;
       factLines.push(`- ${src} —[${r.predicate}]→ ${dst}`);
     }
-    appendBudgetedBlock(blocks, '关联事实：', factLines, remaining);
+    hitCount += append('关联事实：', factLines);
 
     const formattedSection = blocks.join('\n\n');
-    const hitCount = slang.length + profiles.length + episodeHits.length + entityHits.length + matchedRelations.length;
     if (hitCount === 0 || !formattedSection) {
       return {
         formattedSection: '',

@@ -1,5 +1,10 @@
 export * from './types.js';
 export {
+  personWindowStart,
+  type ArchiveSearchOptions, type ArchiveSearchResult, type MemoryRecallFocus,
+  type PersonDossier, type PersonDossierOptions, type PersonIdentityHint, type PersonStats,
+} from './people.js';
+export {
   shouldAutoConsolidate,
   sliceMessagesIntoBatches,
   type AutoConsolidateTriggerReason,

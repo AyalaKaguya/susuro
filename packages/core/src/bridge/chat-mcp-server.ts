@@ -8,6 +8,7 @@ import { faceNameToId, listKnownFaces } from '../onebot/qq-faces.js';
 import { projectChatAudio, type ChatAudioHooks, type ChatImageHooks } from './audio.js';
 import type { ChatContextStore } from './chat-context-store.js';
 import type { MemoryRecallProvider } from './conversation-loop.js';
+import { archiveMessagesToDtos, projectPersonProfile, type PersonMemoryHooks } from './person-memory.js';
 import type { ScheduledTaskHooks, ScheduledTaskSummary, ScheduledTaskWake } from './scheduled-tasks.js';
 import {
   QQ_SINGLE_MESSAGE_MAX_CHARS,
@@ -44,6 +45,7 @@ export interface ChatMcpOutboundCallbacks {
   canAccessAudio?: (scopeId: string, actor: ActorIdentity | undefined, download: boolean) => boolean;
   canRecallMemory?: (scopeId: string) => boolean;
   recallMemory?: MemoryRecallProvider;
+  getPersonMemoryHooks?: () => PersonMemoryHooks | undefined;
   getScheduledTaskHooks?: () => ScheduledTaskHooks | undefined;
   sendSegments(params: {
     readonly scopeId: string;
@@ -208,9 +210,28 @@ const RECALL_MEMORY_TOOL: ToolDefinition = {
   annotations: READ_ONLY_ANNOTATIONS,
   inputSchema: {
     type: 'object',
-    required: ['query'],
     properties: {
       query: { type: 'string', minLength: 1, maxLength: 1000, description: '要查找的事实、话题或群聊背景' },
+      user_ref: { type: 'string', description: '按成员句柄定向召回' },
+      focus: { type: 'string', enum: ['all', 'profile', 'episodes', 'graph'], default: 'all' },
+    },
+    additionalProperties: false,
+  },
+};
+
+const PERSON_PROFILE_TOOL: ToolDefinition = {
+  name: 'get_person_profile',
+  description: '按成员句柄查当前群的画像、发言统计、参与情景、关系和原话。省略 user_ref 时查当前发言者。可先用 list_chat_members 查外号并区分同名成员。',
+  annotations: READ_ONLY_ANNOTATIONS,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      user_ref: { type: 'string', description: '成员句柄，如 u1' },
+      window_days: { type: 'integer', minimum: 1, maximum: 3650, description: '统计、情景与原话的回看天数，省略时使用全部归档' },
+      include_stats: { type: 'boolean', default: true },
+      include_episodes: { type: 'boolean', default: true },
+      include_relations: { type: 'boolean', default: true },
+      sample_messages: { type: 'integer', minimum: 0, maximum: 30, default: 8 },
     },
     additionalProperties: false,
   },
@@ -264,6 +285,10 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         kind: { type: 'string', enum: ['all', 'text', 'image', 'file', 'forward', 'reply'], default: 'all' },
         before_msg_ref: { type: 'string', description: '向上翻页：仅返回该消息之前的记录' },
         limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
+        source: { type: 'string', enum: ['recent', 'archive'], default: 'recent', description: 'archive 查启用记忆召回的当前群的完整归档，按时间倒序' },
+        after_date: { type: 'string', description: '起始时间（含），YYYY-MM-DD 按北京时间解析，也可传带时区的 ISO 时间' },
+        before_date: { type: 'string', description: '截止时间（不含），YYYY-MM-DD 按北京时间解析，也可传带时区的 ISO 时间' },
+        offset: { type: 'integer', minimum: 0, default: 0 },
       },
       additionalProperties: false,
     },
@@ -290,6 +315,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
       properties: {
         query: { type: 'string', description: '按称呼或角色搜索' },
         only_active: { type: 'boolean', description: '仅看近期活跃成员', default: false },
+        include_aliases: { type: 'boolean', description: '返回历史称呼和图谱外号', default: true },
         limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
       },
       additionalProperties: false,
@@ -580,6 +606,31 @@ function parseScheduledTime(date: string | undefined): number {
   const day = new Date(`${parts[1]}-${parts[2]}-${parts[3]}T00:00:00Z`);
   if (day.getUTCDate() !== Number(parts[3])) return NaN;
   return Date.parse(date);
+}
+
+function parseArchiveDate(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  const date = asStr(value);
+  const ts = parseScheduledTime(date && (/^\d{4}-\d{2}-\d{2}$/u.test(date) ? `${date}T00:00:00+08:00` : date));
+  if (!Number.isFinite(ts)) throw new Error(`${field} 日期无效`);
+  return ts;
+}
+
+function integerOption(value: unknown, field: string, min: number, max: number): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${field} 超出有效整数范围`);
+  }
+  return value;
+}
+
+function sanitizeToolValue(value: unknown, sanitize: (text: string) => string): unknown {
+  if (typeof value === 'string') return sanitize(value);
+  if (Array.isArray(value)) return value.map(item => sanitizeToolValue(item, sanitize));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [sanitize(key), sanitizeToolValue(item, sanitize)]));
+  }
+  return value;
 }
 
 /**
@@ -1029,8 +1080,15 @@ export class ChatMcpServer {
       ...(this.callbacks.getAudioHooks?.() ? AUDIO_TOOLS : []),
       ...(this.callbacks.getImageHooks?.() ? [IMAGE_TOOL] : []),
       ...(this.canRecallMemory(session.scopeId) ? [RECALL_MEMORY_TOOL] : []),
+      ...(this.personMemoryHooks(session.scopeId) ? [PERSON_PROFILE_TOOL] : []),
       ...scheduled,
     ];
+  }
+
+  private personMemoryHooks(scopeId: string): PersonMemoryHooks | undefined {
+    if (!/^[1-9]\d*$/u.test(scopeId)) return undefined;
+    const hooks = this.callbacks.getPersonMemoryHooks?.();
+    return hooks?.enabled(scopeId) ? hooks : undefined;
   }
 
   private scheduledTaskHooks(scopeId: string): ScheduledTaskHooks | undefined {
@@ -1141,7 +1199,7 @@ export class ChatMcpServer {
       }
       return {
         ...block,
-        text: JSON.stringify(value, (_key, item: unknown) => typeof item === 'string' ? mapper.sanitizeText(item) : item),
+        text: JSON.stringify(sanitizeToolValue(value, text => mapper.sanitizeText(text))),
       };
     });
   }
@@ -1268,10 +1326,21 @@ export class ChatMcpServer {
         const recall = this.callbacks.recallMemory;
         if (!recall || !this.canRecallMemory(scopeId)) throw new Error('当前会话未启用长期记忆召回');
         const query = asStr(args.query)?.trim();
-        if (!query || [...query].length > 1000 || Object.keys(args).some(key => key !== 'query')) {
-          throw new Error('只接受 query，长度须为 1 到 1000 字符');
+        const focus = args.focus ?? 'all';
+        if (focus !== 'all' && focus !== 'graph' && focus !== 'episodes' && focus !== 'profile') throw new Error('focus 无效');
+        if (Object.keys(args).some(key => !['query', 'user_ref', 'focus'].includes(key))) throw new Error('召回仅支持当前会话');
+        const targetUserId = args.user_ref === undefined ? undefined : mapper.resolveUserKey(asStr(args.user_ref) ?? '');
+        if (args.user_ref !== undefined && !targetUserId) throw new Error('成员句柄无效');
+        const senderId = session.actor ? String(session.actor.userId) : undefined;
+        if ((args.query !== undefined && (!query || [...query].length > 1000))
+          || (!query && !targetUserId && !(focus === 'profile' && senderId))) {
+          throw new Error('请提供成员句柄，或提供 1 到 1000 字符的 query');
         }
-        const result = await recall({ scopeId, query, senderName: session.actor?.displayName, maxChars: 1800 });
+        const result = await recall({
+          scopeId, query: query ?? '', senderName: session.actor?.displayName,
+          ...(senderId ? { senderId } : {}), ...(targetUserId ? { targetUserId } : {}),
+          ...(args.focus !== undefined ? { focus } : {}), maxChars: targetUserId || focus === 'profile' ? 6500 : 1800,
+        });
         if (!this.canRecallMemory(scopeId)) throw new Error('当前会话未启用长期记忆召回');
         const memory = mapper.sanitizeText(result?.formattedSection.trim() ?? '');
         return [{ type: 'text', text: JSON.stringify({
@@ -1282,17 +1351,66 @@ export class ChatMcpServer {
         }) }];
       }
 
+      case 'get_person_profile': {
+        const hooks = this.personMemoryHooks(scopeId);
+        if (!hooks) throw new Error('当前会话未启用人员记忆查询');
+        if (Object.keys(args).some(key => !['user_ref', 'window_days', 'include_stats', 'include_episodes', 'include_relations', 'sample_messages'].includes(key))) {
+          throw new Error('画像仅支持当前会话成员');
+        }
+        for (const key of ['include_stats', 'include_episodes', 'include_relations']) {
+          if (args[key] !== undefined && typeof args[key] !== 'boolean') throw new Error(`${key} 须为布尔值`);
+        }
+        const userId = args.user_ref === undefined && session.actor?.scopeId === scopeId
+          ? String(session.actor.userId) : mapper.resolveUserKey(asStr(args.user_ref) ?? '');
+        if (!userId) throw new Error('请提供当前群的成员句柄');
+        const profile = hooks.getPersonProfile(scopeId, userId, {
+          windowDays: integerOption(args.window_days, 'window_days', 1, 3650),
+          includeStats: args.include_stats !== false, includeEpisodes: args.include_episodes !== false,
+          includeRelations: args.include_relations !== false,
+          sampleMessages: integerOption(args.sample_messages, 'sample_messages', 0, 30) ?? 8,
+        });
+        const displayName = this.contextStore.getCurrentMemberName(scopeId, userId)
+          ?? (String(session.actor?.userId) === userId ? session.actor?.displayName : undefined);
+        return [{ type: 'text', text: JSON.stringify(projectPersonProfile(mapper, userId, profile, displayName)) }];
+      }
+
       case 'search_chat_messages': {
         const kindRaw = asStr(args.kind);
         const kind = kindRaw === 'text' || kindRaw === 'image' || kindRaw === 'file' || kindRaw === 'forward' || kindRaw === 'reply'
           ? kindRaw
           : 'all';
+        const source = args.source ?? 'recent';
+        if (source !== 'recent' && source !== 'archive') throw new Error('source 无效');
+        if (Object.keys(args).some(key => !['source', 'query', 'user_ref', 'kind', 'before_msg_ref', 'after_date', 'before_date', 'limit', 'offset'].includes(key))) {
+          throw new Error('消息检索仅支持当前会话');
+        }
+        const userRef = asStr(args.user_ref);
+        const userId = userRef ? mapper.resolveUserKey(userRef) : undefined;
+        if (args.user_ref !== undefined && !userId) throw new Error('成员句柄无效');
+        const query = asStr(args.query);
+        const limit = integerOption(args.limit, 'limit', 1, 50);
+        const offset = integerOption(args.offset, 'offset', 0, Number.MAX_SAFE_INTEGER);
+        const afterTs = parseArchiveDate(args.after_date, 'after_date');
+        const beforeTs = parseArchiveDate(args.before_date, 'before_date');
+        if (afterTs !== undefined && beforeTs !== undefined && afterTs >= beforeTs) throw new Error('起始时间须早于截止时间');
+        const beforeRef = asStr(args.before_msg_ref);
+        const beforeMessageId = beforeRef ? mapper.resolveMessageId(beforeRef) : undefined;
+        if (args.before_msg_ref !== undefined && !beforeMessageId) throw new Error('消息游标无效');
+        if (source === 'archive') {
+          const hooks = this.personMemoryHooks(scopeId);
+          if (!hooks) throw new Error('当前会话未启用群聊归档查询');
+          const result = hooks.searchArchiveMessages(scopeId, { userId, query, kind, afterTs, beforeTs, beforeMessageId, limit, offset });
+          const messages = archiveMessagesToDtos(mapper, result.messages);
+          return [{ type: 'text', text: JSON.stringify({
+            count: messages.length, total: result.total, hasMore: result.hasMore,
+            ...(result.hasMore ? { next_offset: (offset ?? 0) + messages.length } : {}), messages,
+          }) }];
+        }
         const rows = this.contextStore.searchMessages(scopeId, {
-          query: asStr(args.query),
-          user_ref: asStr(args.user_ref),
+          query,
+          user_ref: userRef,
           kind,
-          before_msg_ref: asStr(args.before_msg_ref),
-          limit: typeof args.limit === 'number' ? args.limit : undefined,
+          before_msg_ref: beforeRef, limit, offset, afterTs, beforeTs,
         });
         return [{ type: 'text', text: JSON.stringify({ count: rows.length, messages: rows }, null, 2) }];
       }
@@ -1301,6 +1419,11 @@ export class ChatMcpServer {
         const msgRef = asStr(args.msg_ref);
         if (!msgRef) throw new Error('msg_ref is required');
         const detail = await this.contextStore.getMessageAsync(scopeId, msgRef);
+        if (!detail.found) {
+          const id = mapper.resolveMessageId(msgRef);
+          const row = id && !this.contextStore.isMessageRecalled(scopeId, id) && this.personMemoryHooks(scopeId)?.getArchiveMessage?.(scopeId, id);
+          if (row) return [{ type: 'text', text: JSON.stringify({ found: true, message: archiveMessagesToDtos(mapper, [row])[0] }) }];
+        }
         return [{ type: 'text', text: JSON.stringify(detail, null, 2) }];
       }
 
@@ -1308,8 +1431,9 @@ export class ChatMcpServer {
         const members = await this.contextStore.listMembers(scopeId, {
           query: asStr(args.query),
           only_active: args.only_active === true,
+          include_aliases: args.include_aliases !== false,
           limit: typeof args.limit === 'number' ? args.limit : undefined,
-        });
+        }, this.personMemoryHooks(scopeId)?.listPersonIdentityHints(scopeId));
         return [{ type: 'text', text: JSON.stringify({ count: members.length, members }, null, 2) }];
       }
 

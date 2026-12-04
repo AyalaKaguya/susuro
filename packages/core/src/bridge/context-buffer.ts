@@ -193,7 +193,7 @@ export class ContextBuffer {
       readonly recentLimit?: number;
       readonly maxChars?: number;
     },
-  ): { readonly query: string; readonly recentSpeakers: readonly string[] } {
+  ): { readonly query: string; readonly recentSpeakers: readonly string[]; readonly recentSpeakerIds: readonly string[] } {
     const maxChars = options?.maxChars ?? 420;
     const recentLimit = options?.recentLimit ?? 3;
     const cleanSnippet = (raw: string | undefined): string =>
@@ -242,6 +242,7 @@ export class ContextBuffer {
     return {
       query: parts.join(' '),
       recentSpeakers,
+      recentSpeakerIds: [...new Set([quoted, ...recentMsgs].flatMap(msg => msg?.role === 'user' ? [String(msg.userId)] : []))],
     };
   }
 

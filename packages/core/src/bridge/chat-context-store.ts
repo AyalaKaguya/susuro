@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
+import { isIdentityAlias, normalizePersonName } from '../infra/memory/identities.js';
+import type { PersonIdentityHint } from '../infra/memory/people.js';
 import { sanitizeFilenameSegment } from '../infra/sandbox/filename.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
 import type { OneBotClient, QQObservedFileUpload } from '../onebot/client.js';
@@ -133,6 +135,9 @@ export interface ChatMemberDto {
   readonly role: string;
   readonly is_active_5m: boolean;
   readonly recent_message_count: number;
+  readonly aliases: readonly string[];
+  readonly archive_message_count: number;
+  readonly profile_count: number;
 }
 
 export interface ChatAssetDto {
@@ -860,6 +865,9 @@ export class ChatContextStore {
       readonly kind?: 'all' | 'text' | 'image' | 'file' | 'forward' | 'reply';
       readonly before_msg_ref?: string;
       readonly limit?: number;
+      readonly afterTs?: number;
+      readonly beforeTs?: number;
+      readonly offset?: number;
     } = {},
   ): ChatMessageDto[] {
     this.seedFromAwarenessIfNeeded(scopeId);
@@ -879,9 +887,12 @@ export class ChatContextStore {
     }
 
     const matched: ChatMessageDto[] = [];
+    let skip = opts.offset ?? 0;
     for (let i = upperIdx - 1; i >= 0; i--) {
       const msg = archive.messages[i]!;
       if (targetUserRef && msg.userRef !== targetUserRef) continue;
+      if (opts.afterTs !== undefined && msg.ts < opts.afterTs) continue;
+      if (opts.beforeTs !== undefined && msg.ts >= opts.beforeTs) continue;
       if (kind === 'reply' && !msg.replyToMsgId) continue;
       if (kind === 'image' || kind === 'file' || kind === 'forward') {
         const hasKind = msg.assetRefs.some(ref => archive.assetByRef.get(ref)?.kind === kind);
@@ -892,6 +903,10 @@ export class ChatContextStore {
       if (term) {
         const hay = `${dto.speaker}\n${dto.text}\n${dto.assets.map(a => a.name).join(' ')}`.toLowerCase();
         if (!hay.includes(term)) continue;
+      }
+      if (skip > 0) {
+        skip -= 1;
+        continue;
       }
       matched.push(dto);
       if (matched.length >= limit) break;
@@ -940,9 +955,17 @@ export class ChatContextStore {
     return message?.forwardMatchText ?? message?.text;
   }
 
+  getCurrentMemberName(scopeId: string, userId: string): string | undefined {
+    const uid = Number(userId);
+    const member = this.deps.awareness?.roster.getMember(scopeId, uid);
+    const latest = this.getArchive(scopeId).messages.findLast(message => message.userId === uid && message.speakerHint);
+    return member?.card || member?.nickname || latest?.speakerHint;
+  }
+
   async listMembers(
     scopeId: string,
-    opts: { readonly query?: string; readonly only_active?: boolean; readonly limit?: number } = {},
+    opts: { readonly query?: string; readonly only_active?: boolean; readonly limit?: number; readonly include_aliases?: boolean } = {},
+    history: readonly PersonIdentityHint[] = [],
   ): Promise<ChatMemberDto[]> {
     const archive = this.getArchive(scopeId);
     if (this.deps.awareness && /^\d+$/u.test(scopeId)) {
@@ -952,17 +975,20 @@ export class ChatContextStore {
     const roster = this.deps.awareness?.roster.getRoster(scopeId);
     const stats = this.deps.awareness?.getSpeakerStats(scopeId) ?? [];
     const statsMap = new Map(stats.map(s => [s.userId, s]));
+    const hints = new Map(history.map(hint => [Number(hint.userId), hint]));
     const ids = new Set<number>();
     if (roster) {
       for (const uid of roster.members.keys()) ids.add(uid);
     }
     for (const s of stats) ids.add(s.userId);
     for (const m of archive.messages) ids.add(m.userId);
+    for (const uid of hints.keys()) if (Number.isSafeInteger(uid) && uid > 0) ids.add(uid);
     this.getMapper(scopeId).registerSensitiveUserIds(ids);
 
     const now = Date.now();
     const cutoff5m = now - 300_000;
     const term = opts.query?.trim().toLowerCase() ?? '';
+    const targetByRef = term ? archive.mapper.resolveUserId(term) : undefined;
     const limit = Math.max(1, Math.min(100, Math.trunc(opts.limit ?? 50)));
 
     const sortedIds = [...ids].filter(id => id > 0).sort((a, b) => a - b);
@@ -970,26 +996,34 @@ export class ChatContextStore {
     for (const uid of sortedIds) {
       const m = roster?.members.get(uid);
       const statItem = statsMap.get(uid);
+      const identity = hints.get(uid);
       const isBot = uid === this.deps.botId && this.deps.botId > 0;
-      const lastActiveAt = statItem?.lastActiveAt ?? m?.lastActiveAt ?? 0;
+      const lastActiveAt = Math.max(statItem?.lastActiveAt ?? 0, m?.lastActiveAt ?? 0, identity?.lastMessageAt ?? 0);
       const isActive5m = lastActiveAt >= cutoff5m;
       if (opts.only_active && !isActive5m && (statItem?.messageCount ?? 0) === 0) continue;
 
-      const userRef = archive.mapper.toUserRef(uid);
-      const displayName = isBot
+      const label = isBot
         ? 'Susuro(Bot)'
-        : (m?.card || m?.nickname || statItem?.displayName || `成员(${userRef})`);
+        : normalizePersonName(m?.card || m?.nickname || statItem?.displayName || '') || identity?.names[0] || '';
+      const displayName = archive.mapper.sanitizeText(label);
+      const aliases = [...new Set([m?.card, m?.nickname, ...(identity?.names ?? []), ...(identity?.aliases ?? [])]
+        .flatMap(name => name ? [archive.mapper.sanitizeText(normalizePersonName(name))] : []))]
+        .filter(name => name && name !== displayName && !isIdentityAlias(name));
       const role = isBot ? 'bot' : (m?.role ?? statItem?.qqRole ?? 'member');
-      if (term) {
-        const hay = `${userRef} ${displayName} ${role}`.toLowerCase();
+      if (term && uid !== targetByRef) {
+        const hay = `${displayName} ${aliases.join(' ')} ${role}`.toLowerCase();
         if (!hay.includes(term)) continue;
       }
+      const userRef = archive.mapper.toUserRef(uid);
       out.push({
         user_ref: userRef,
-        display_name: archive.mapper.sanitizeText(displayName),
+        display_name: displayName || userRef,
         role,
         is_active_5m: isActive5m,
         recent_message_count: statItem?.messageCount ?? 0,
+        aliases: opts.include_aliases === false ? [] : aliases,
+        archive_message_count: identity?.archiveMessageCount ?? 0,
+        profile_count: identity?.profileCount ?? 0,
       });
       if (out.length >= limit) break;
     }

@@ -42,6 +42,7 @@ import {
   ONEBOT_MAX_MESSAGE_SEGMENTS,
   parseMessageContent,
   parseSender,
+  personWindowStart,
   resolveGatewayRoleEndpoint,
   shouldAutoConsolidate,
   type AutoConsolidateTriggerReason,
@@ -50,6 +51,8 @@ import {
   type MemoryLlmEndpointConfig,
   type MemoryRecallContextRequest,
   type MemoryRecallContextResult,
+  type PersonProfileOptions,
+  type PersonProfileResult,
   type QQInbound,
   type QQInboundAudio,
 } from '@susuro/core';
@@ -173,6 +176,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private readonly hydratedQuoteCache = new Map<string, MemoryRawMessage | null>();
   private readonly scopeGeneration = new Map<string, number>();
   private readonly archivedIdentityCache = new Map<string, ReturnType<MemoryConsolidationStore['listDatasetIdentityIds']>>();
+  private readonly identityHintCache = new Map<string, ReturnType<MemoryConsolidationStore['listPersonIdentityHints']>>();
   private readonly recallCache = new Map<
     string,
     { readonly expiresAt: number; readonly value: MemoryRecallContextResult | null }
@@ -281,6 +285,13 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.settleAudioMessage(scopeId, message.msg_id);
     }
     this.runtime.bridge.setMemoryRecallProvider(req => this.recallForConversation(req));
+    this.runtime.bridge.setPersonMemoryHooks?.({
+      enabled: scopeId => !this.closing && this.runtime.configService.getEffectiveGroupConfig(scopeId).firewall.memoryRecallEnabled,
+      getPersonProfile: (scopeId, userId, options) => this.getPersonProfile(scopeId, userId, options),
+      listPersonIdentityHints: scopeId => this.getPersonIdentityHints(scopeId),
+      searchArchiveMessages: (scopeId, options) => store.searchArchiveMessages(this.runIdForScope(scopeId), options),
+      getArchiveMessage: (scopeId, messageId) => store.getArchiveMessage(this.runIdForScope(scopeId), messageId),
+    });
     this.runtime.setMemoryPipelineBadgesProvider(scopeId => this.getFirewallStageBadges(scopeId));
     this.runtime.configService.on('change', this.onConfigChange);
 
@@ -307,8 +318,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.runtime.firewall.setMemoryIngestHook(undefined);
     }
     this.runtime.bridge.setMemoryRecallProvider(undefined);
+    this.runtime.bridge.setPersonMemoryHooks?.(undefined);
     this.runtime.bridge.setChatIdentityHooks?.(undefined);
     this.archivedIdentityCache.clear();
+    this.identityHintCache.clear();
     this.runtime.setMemoryPipelineBadgesProvider(undefined);
     this.runtime.configService.off('change', this.onConfigChange);
     if (this.autoTimer) {
@@ -361,6 +374,31 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const { botId, groupIds } = this.runtime.configService.get().qq;
     const mapper = this.runtime.bridge.contextStore.getMapper(scopeId);
     return { scopeId, botId, groupIds, userIds: mapper.sensitiveIdentityIds(), messageIds: [...mapper.sensitiveMessageIds()] };
+  }
+
+  private getPersonIdentityHints(scopeId: string) {
+    const cached = this.identityHintCache.get(scopeId);
+    if (cached) return cached;
+    const hints = this.requireStore().listPersonIdentityHints(this.runIdForScope(scopeId));
+    this.identityHintCache.set(scopeId, hints);
+    return hints;
+  }
+
+  getPersonProfile(scopeId: string, userId: string, options: PersonProfileOptions): PersonProfileResult {
+    const store = this.requireStore();
+    const runId = this.runIdForScope(scopeId);
+    const afterTs = personWindowStart(options.windowDays);
+    return {
+      identity: this.getPersonIdentityHints(scopeId).find(hint => hint.userId === userId),
+      dossier: store.queryPersonDossier(runId, userId, {
+        episodeLimit: options.includeEpisodes ? 8 : 0,
+        relationLimit: options.includeRelations ? 16 : 0,
+        afterTs,
+      }),
+      stats: options.includeStats ? store.computePersonStats(runId, userId, options.windowDays) : undefined,
+      sampleMessages: options.sampleMessages > 0
+        ? store.searchArchiveMessages(runId, { userId, afterTs, limit: options.sampleMessages }).messages : [],
+    };
   }
 
   private formatScopeLabel(scopeId: string): string {
@@ -569,6 +607,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const next = this.getScopeGeneration(scopeId) + 1;
     this.scopeGeneration.set(scopeId, next);
     this.archivedIdentityCache.delete(scopeId);
+    this.identityHintCache.delete(scopeId);
     const prefix = `${scopeId}\0`;
     for (const key of this.recallCache.keys()) {
       if (key.startsWith(prefix)) {
@@ -588,6 +627,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
           normalizedQuery,
           req.senderName?.trim() ?? '',
           req.recentSpeakers ?? [],
+          req.senderId ?? '',
+          req.recentSpeakerIds ?? [],
+          req.targetUserId ?? '',
+          req.focus ?? 'all',
           req.maxChars ?? 1800,
         ]),
       )
@@ -1072,20 +1115,26 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.recallCache.delete(cacheKey);
     }
 
-    const audioMessages = this.getAudioMessages(req.scopeId, req.query, 3, true);
+    const generalRecall = !req.targetUserId && (!req.focus || req.focus === 'all');
+    const audioMessages = generalRecall ? this.getAudioMessages(req.scopeId, req.query, 3, true) : [];
     const audioSection = this.formatAudioRecall(req.scopeId, audioMessages, Math.floor((req.maxChars ?? 1800) / 3));
-    const imageMessages = req.query.trim() ? this.runtime.images.listMemoryImages(req.scopeId, req.query, 3).filter(item => item.status === 'ready') : [];
+    const imageMessages = generalRecall && req.query.trim() ? this.runtime.images.listMemoryImages(req.scopeId, req.query, 3).filter(item => item.status === 'ready') : [];
     const imageSection = this.formatImageRecall(req.scopeId, imageMessages, Math.floor((req.maxChars ?? 1800) / 3));
-    const resolved = await this.resolveGatewayEndpoints().catch(() => ({ embeddingEndpoint: undefined }));
+    const resolved = req.targetUserId || req.focus === 'profile' ? { embeddingEndpoint: undefined }
+      : await this.resolveGatewayEndpoints().catch(() => ({ embeddingEndpoint: undefined }));
     const res = await this.engine.recallForPrompt(
       this.runIdForScope(req.scopeId),
       {
         query: req.query,
         senderName: req.senderName,
         recentSpeakers: req.recentSpeakers,
+        senderId: req.senderId,
+        recentSpeakerIds: req.recentSpeakerIds,
+        targetUserId: req.targetUserId,
+        focus: req.focus,
         topK: 4,
         minScore: 0.22,
-        maxChars: (req.maxChars ?? 1800) - audioSection.length - imageSection.length,
+        maxChars: (req.maxChars ?? (req.targetUserId || req.focus === 'profile' ? 6500 : 1800)) - audioSection.length - imageSection.length,
       },
       {
         embeddingEndpoint: resolved.embeddingEndpoint,

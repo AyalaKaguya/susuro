@@ -163,6 +163,7 @@ export {
   type WorkspaceFileEntry,
 } from './bridge/chat-context-store.js';
 export { ChatMcpServer, type ChatMcpOutboundCallbacks } from './bridge/chat-mcp-server.js';
+export type { PersonMemoryHooks, PersonProfileOptions, PersonProfileResult } from './bridge/person-memory.js';
 export { ContextBuffer } from './bridge/context-buffer.js';
 export {
   ConversationLoop,

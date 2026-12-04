@@ -15,6 +15,7 @@ import { ContextBuffer } from './context-buffer.js';
 import type { OpaqueIdMapper } from './opaque-ids.js';
 import type { ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import { resolveGroupPromptMentions } from './reply-format.js';
+import type { MemoryRecallFocus } from '../infra/memory/people.js';
 
 export type ReplySender = (
   scopeId: string,
@@ -27,6 +28,10 @@ export interface MemoryRecallContextRequest {
   readonly query: string;
   readonly senderName?: string;
   readonly recentSpeakers?: readonly string[];
+  readonly senderId?: string;
+  readonly recentSpeakerIds?: readonly string[];
+  readonly targetUserId?: string;
+  readonly focus?: MemoryRecallFocus;
   readonly maxChars?: number;
 }
 
@@ -454,7 +459,7 @@ export class ConversationLoop {
     if (!this.infra.recallMemory) return undefined;
     if (effectiveGroup && !effectiveGroup.firewall.memoryRecallEnabled) return undefined;
 
-    const { query, recentSpeakers } = this.context.buildMemoryRecallQuery(inbound, { speakerLabel });
+    const { query, recentSpeakers, recentSpeakerIds } = this.context.buildMemoryRecallQuery(inbound, { speakerLabel });
     if (!query) return undefined;
 
     const timeoutMs = this.infra.memoryRecallTimeoutMs ?? 2000;
@@ -472,7 +477,9 @@ export class ConversationLoop {
           scopeId: this.scopeId,
           query,
           senderName: speakerLabel,
+          senderId: String(inbound.userId),
           recentSpeakers,
+          recentSpeakerIds,
           maxChars: 1800,
         }),
         timeoutPromise,
