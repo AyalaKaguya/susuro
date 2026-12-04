@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -170,6 +171,11 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private readonly pendingIngestTimers = new Map<string, NodeJS.Timeout>();
   private readonly pendingAutoChecks = new Set<string>();
   private readonly hydratedQuoteCache = new Map<string, MemoryRawMessage | null>();
+  private readonly scopeGeneration = new Map<string, number>();
+  private readonly recallCache = new Map<
+    string,
+    { readonly expiresAt: number; readonly value: MemoryRecallContextResult | null }
+  >();
   private readonly autoFailureAt = new Map<string, number>();
   private readonly manualCancelledAtCount = new Map<string, number>();
   private autoTimer?: NodeJS.Timeout;
@@ -253,6 +259,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         reply_to: inbound.messageId,
       };
       const inserted = this.insertRawMessage(inbound.groupId, msg);
+      if (inserted) this.bumpScopeGeneration(inbound.groupId);
       this.trackIngest(this.finishRawMessageIngest(inbound.groupId, msg.msg_id, inserted));
     });
     this.runtime.images.replayMemoryResults();
@@ -312,6 +319,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.activeScopes.clear();
       this.activeTasks.clear();
       this.inFlightIngests.clear();
+      this.recallCache.clear();
+      this.hydratedQuoteCache.clear();
       this.store = undefined;
       this.engine = undefined;
     }
@@ -520,8 +529,43 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     return result.trim();
   }
 
+  private getScopeGeneration(scopeId: string): number {
+    return this.scopeGeneration.get(scopeId) ?? 0;
+  }
+
+  private bumpScopeGeneration(scopeId: string): void {
+    const next = this.getScopeGeneration(scopeId) + 1;
+    this.scopeGeneration.set(scopeId, next);
+    const prefix = `${scopeId}\0`;
+    for (const key of this.recallCache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.recallCache.delete(key);
+      }
+    }
+  }
+
+  private buildRecallCacheKey(req: MemoryRecallContextRequest): string {
+    const gen = this.getScopeGeneration(req.scopeId);
+    const normalizedQuery = req.query.trim().toLowerCase().replace(/\s+/gu, ' ');
+    const hash = createHash('sha256')
+      .update(
+        JSON.stringify([
+          req.scopeId,
+          gen,
+          normalizedQuery,
+          req.senderName?.trim() ?? '',
+          req.recentSpeakers ?? [],
+          req.maxChars ?? 1800,
+        ]),
+      )
+      .digest('hex');
+    return `${req.scopeId}\0${gen}\0${hash}`;
+  }
+
   private cacheHydratedQuote(replyId: string, value: MemoryRawMessage | null): void {
-    if (this.hydratedQuoteCache.size >= 500) {
+    if (this.hydratedQuoteCache.has(replyId)) {
+      this.hydratedQuoteCache.delete(replyId);
+    } else if (this.hydratedQuoteCache.size >= 2000) {
       const firstKey = this.hydratedQuoteCache.keys().next().value;
       if (firstKey !== undefined) this.hydratedQuoteCache.delete(firstKey);
     }
@@ -776,6 +820,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         const inserted = this.insertRawMessage(scopeId, { ...stored.message, content: materializedText });
         void this.finishRawMessageIngest(scopeId, msgId, inserted).catch(() => {});
       }
+      this.bumpScopeGeneration(scopeId);
     }
     store.finishAudioMessage(scopeId, msgId, ready.length ? 'ready' : 'failed', audioText);
   }
@@ -976,6 +1021,19 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     if (!this.store || !this.engine) return null;
     const fw = this.runtime.configService.getEffectiveGroupConfig(req.scopeId).firewall;
     if (!fw.memoryRecallEnabled) return null;
+
+    const now = Date.now();
+    const cacheKey = this.buildRecallCacheKey(req);
+    const cached = this.recallCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      this.recallCache.delete(cacheKey);
+      this.recallCache.set(cacheKey, cached);
+      return cached.value;
+    }
+    if (cached) {
+      this.recallCache.delete(cacheKey);
+    }
+
     const audioMessages = this.getAudioMessages(req.scopeId, req.query, 3, true);
     const audioSection = this.formatAudioRecall(req.scopeId, audioMessages, Math.floor((req.maxChars ?? 1800) / 3));
     const imageMessages = req.query.trim() ? this.runtime.images.listMemoryImages(req.scopeId, req.query, 3).filter(item => item.status === 'ready') : [];
@@ -998,13 +1056,27 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     );
     const formattedSection = [res.formattedSection, audioSection, imageSection].filter(Boolean).join('\n\n');
     const hitCount = res.hitCount + (audioSection ? audioMessages.length : 0) + (imageSection ? imageMessages.length : 0);
-    if (hitCount === 0 || !formattedSection) return null;
-    return {
-      formattedSection,
-      hitCount,
-      degraded: res.degraded,
-      mode: res.hitCount > 0 ? res.mode : 'lexical-fallback',
-    };
+    const finalResult: MemoryRecallContextResult | null = hitCount === 0 || !formattedSection
+      ? null
+      : {
+          formattedSection,
+          hitCount,
+          degraded: res.degraded,
+          mode: res.hitCount > 0 ? res.mode : 'lexical-fallback',
+        };
+
+    // Only cache non-degraded results so transient embedding timeouts recover immediately.
+    if (!res.degraded) {
+      if (this.recallCache.size >= 512) {
+        const oldestKey = this.recallCache.keys().next().value;
+        if (oldestKey !== undefined) this.recallCache.delete(oldestKey);
+      }
+      this.recallCache.set(cacheKey, {
+        expiresAt: now + 60_000,
+        value: finalResult,
+      });
+    }
+    return finalResult;
   }
 
   private getAudioMessages(scopeId: string, query: string, limit: number, recallOnly = false): MemoryAudioMessage[] {
@@ -1313,7 +1385,9 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
           llmEndpoint,
           embeddingEndpoint,
           replyContextById,
+          allowCombinedPass: true,
         });
+        this.bumpScopeGeneration(scopeId);
         this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
           scopeId,
           batchId: result.batch.batchId,
@@ -1327,6 +1401,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.runtime.emitMemoryEvent(`Started memory consolidation for ${scopeId}`, { scopeId, status: 'running' });
 
       let task!: Promise<void>;
+      let workingSet = engine.createWorkingSet(runId);
       task = (async () => {
         try {
           while (!token.cancelled && !token.shuttingDown) {
@@ -1354,7 +1429,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
               embeddingEndpoint,
               keepRunStatusRunning: true,
               replyContextById,
+              workingSet,
+              allowCombinedPass: true,
             });
+            this.bumpScopeGeneration(scopeId);
             this.runtime.emitMemoryEvent(`Consolidated batch ${result.batch.batchId} for ${scopeId}`, {
               scopeId,
               batchId: result.batch.batchId,
@@ -1432,6 +1510,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const runId = this.runIdForScope(scopeId);
     await this.syncScopeMessages(scopeId);
     this.requireStore().resetRunConsolidation(runId);
+    this.bumpScopeGeneration(scopeId);
     this.runtime.emitMemoryEvent(`Reset consolidated memory for ${scopeId}`, { scopeId });
     return this.getScopeDetail(scopeId);
   }

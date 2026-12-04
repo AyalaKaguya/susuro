@@ -6,7 +6,7 @@ import test from 'node:test';
 import { MemoryLabService } from './memory-lab.service.js';
 import { SandboxAuditService } from './sandbox-audit.service.js';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
-import { parseCodexRolloutChunk, parseCodexRolloutContent } from './token-usage-store.js';
+import { parseCodexRolloutChunk, parseCodexRolloutContent, readMemoryTraceSamples } from './token-usage-store.js';
 
 test('MemoryLabService read endpoints are strictly CQRS read-only and support pagination + on-demand evidence', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'susuro-cqrs-mem-'));
@@ -192,6 +192,115 @@ test('SusuroRuntimeService.readAuditLogs reads newest entries across multiple ch
     await runtime.onModuleDestroy();
     if (prevRoot === undefined) delete process.env.SUSURO_ROOT;
     else process.env.SUSURO_ROOT = prevRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('MemoryLabService recallCache hits on repeated queries, invalidates on generation bump, and exports cachedInputTokens', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'susuro-recall-lru-'));
+  const runtime = {
+    rootDir: dir,
+    configService: {
+      get: () => ({ qq: { groupIds: [909], botId: 1 }, gatewayModels: {}, groups: {} }),
+      getEffectiveGroupConfig: () => ({
+        firewall: { enabled: true, inboundEnabled: true, memoryIngestEnabled: true, memoryAutoConsolidate: false, memoryRecallEnabled: true },
+      }),
+      on: () => {},
+      off: () => {},
+    },
+    firewall: { setMemoryIngestHook: () => {} },
+    audio: { subscribe: () => () => {}, get: () => [] },
+    images: { subscribe: () => () => {}, replayMemoryResults: () => {}, get: () => undefined, listMemoryImages: () => [] },
+    bridge: {
+      setMemoryRecallProvider: () => {},
+      contextStore: {
+        isMessageRecalled: () => false,
+        getMapper: () => ({ toMsgRef: (id: string) => `ref-${id}`, sanitizeText: (t: string) => t }),
+      },
+    },
+    setMemoryPipelineBadgesProvider: () => {},
+    getGatewayModelsConfig: () => ({}),
+    getConfiguredScopeIds: () => ['909'],
+    getAwarenessDir: () => path.join(dir, '.run', 'awareness'),
+    getAwarenessTimeline: () => [],
+    getDirectoryGroupLabel: () => 'CacheGroup',
+    emitMemoryEvent: () => {},
+  } as unknown as SusuroRuntimeService;
+
+  const service = new MemoryLabService(runtime);
+  try {
+    await service.onModuleInit();
+    const svcAny = service as unknown as {
+      store: {
+        upsertDatasetMessages: (input: Record<string, unknown>) => unknown;
+        ensureScopeRun: (input: Record<string, unknown>) => unknown;
+        saveEpisodesStage: (runId: string, batchId: string, eps: unknown[], dis: unknown[]) => unknown;
+        saveTrace: (input: Record<string, unknown>) => unknown;
+      };
+      engine: { recallForPrompt: (...args: unknown[]) => Promise<unknown> };
+      bumpScopeGeneration: (scopeId: string) => void;
+    };
+    const runId = 'scope:909';
+    svcAny.store.upsertDatasetMessages({
+      datasetId: runId,
+      name: 'CacheGroup (909)',
+      sourceType: 'live_scope',
+      sourceRef: '909',
+      messages: [{ msg_id: 'm1', timestamp: Date.now(), sender_id: '10', sender_name: 'Alice', content: 'Rust rewrite', reply_to: null }],
+    });
+    svcAny.store.ensureScopeRun({
+      scopeId: '909',
+      datasetId: runId,
+      mode: 'mock',
+      model: 'mock-v1',
+      embeddingModel: 'local-bigram-128d',
+      promptVersion: 'v2',
+      windowStrategy: 'count',
+      windowSize: 24,
+      silenceGapMs: 1200000,
+    });
+    svcAny.store.saveTrace({
+      runId,
+      batchId: 'batch-001',
+      stage: 'episodes',
+      providerMode: 'gateway',
+      model: 'gpt-test',
+      promptVersion: 'v2',
+      systemPrompt: 'sys',
+      userPrompt: 'usr',
+      rawResponse: '{}',
+      parseStatus: 'ok',
+      retryCount: 0,
+      retries: [],
+      durationMs: 12,
+      promptTokens: 500,
+      cachedPromptTokens: 320,
+      completionTokens: 40,
+      totalTokens: 540,
+      errorMessage: null,
+    });
+
+    const samples = readMemoryTraceSamples(path.join(dir, '.run', 'memory', 'consolidation.sqlite'), 0);
+    assert.equal(samples.samples.length, 1);
+    assert.equal(samples.samples[0]!.cachedInputTokens, 320);
+
+    let recallCalls = 0;
+    svcAny.engine.recallForPrompt = async () => {
+      recallCalls += 1;
+      return { formattedSection: 'hit section', hitCount: 1, degraded: false, mode: 'semantic', durationMs: 1 };
+    };
+
+    const r1 = await service.recallForConversation({ scopeId: '909', query: '  Rust   rewrite ' });
+    const r2 = await service.recallForConversation({ scopeId: '909', query: 'rust rewrite' });
+    assert.equal(r1?.hitCount, 1);
+    assert.equal(r2?.formattedSection, 'hit section');
+    assert.equal(recallCalls, 1, 'normalized repeated recall queries should hit generation LRU cache');
+
+    svcAny.bumpScopeGeneration('909');
+    await service.recallForConversation({ scopeId: '909', query: 'rust rewrite' });
+    assert.equal(recallCalls, 2, 'bumping scope generation must invalidate cached recall results');
+  } finally {
+    await service.onModuleDestroy();
     await rm(dir, { recursive: true, force: true });
   }
 });
