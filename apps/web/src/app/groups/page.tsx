@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { GroupDetail, GroupSummary, GroupTimelineItem } from '@susuro/contracts';
 import { Plus, Trash2 } from 'lucide-react';
@@ -19,7 +20,6 @@ import {
   TextField,
 } from '@/components/ConfigFields';
 import { JsonDialog } from '@/components/JsonDialog';
-import { HumanlikeSettings } from '@/components/HumanlikeSettings';
 import { WakeWordSettings } from '@/components/WakeWordSettings';
 import { GroupListSidebar } from '@/components/groups/GroupListSidebar';
 import { GroupPeoplePanel } from '@/components/groups/GroupPeoplePanel';
@@ -358,8 +358,37 @@ function GroupsContent() {
                         </div>
                           <WakeWordSettings key={selectedId} awareness={selectedGroupAwareness} inherited={awarenessCfg}
                             path={['groups', selectedId, 'awareness']} updateFields={updateFields} />
-                          <HumanlikeSettings key={`hl-${selectedId}`} humanlike={selectedGroupHumanlike} inherited={humanlikeCfg}
-                            path={['groups', selectedId, 'humanlike']} updateFields={updateFields} />
+                          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3">
+                            <div className="flex flex-wrap items-center gap-2 text-sm">
+                              <span className="font-medium">拟人化人格层</span>
+                              <Badge
+                                className={
+                                  (selectedGroupHumanlike.enabled !== undefined
+                                    ? asBool(selectedGroupHumanlike.enabled, false)
+                                    : asBool(humanlikeCfg.enabled, false))
+                                    ? 'status-badge-ok'
+                                    : ''
+                                }
+                              >
+                                {(selectedGroupHumanlike.enabled !== undefined
+                                  ? asBool(selectedGroupHumanlike.enabled, false)
+                                  : asBool(humanlikeCfg.enabled, false))
+                                  ? '已开启'
+                                  : '已关闭'}
+                              </Badge>
+                              <Badge variant="outline">
+                                {Object.keys(selectedGroupHumanlike).length > 0 ? '独立覆写' : '继承全局'}
+                              </Badge>
+                            </div>
+                            <Button
+                              nativeButton={false}
+                              size="sm"
+                              variant="outline"
+                              render={<Link href={`/firewall/humanlike?scope=${encodeURIComponent(selectedId)}`} />}
+                            >
+                              在防火墙流程中配置
+                            </Button>
+                          </div>
                       </>
                     ) : !configError ? <Skeleton aria-label="正在加载群策略" role="status" className="h-24" /> : null}
                       </div>
@@ -487,10 +516,6 @@ function GroupsContent() {
                 {Object.entries(groupOverrides).map(([scopeId, rawGroup]) => {
                   const g = asObj(rawGroup);
                   const gAwareness = asObj(g.awareness);
-                  const gHumanlike = asObj(g.humanlike);
-                  const hlEffectiveEnabled = gHumanlike.enabled !== undefined
-                    ? asBool(gHumanlike.enabled, false)
-                    : asBool(humanlikeCfg.enabled, false);
                   return (
                     <Card key={scopeId}>
                       <CardHeader className="flex flex-row items-center justify-between gap-2">
@@ -517,13 +542,6 @@ function GroupsContent() {
                             checked={asBool(gAwareness.ambient_enabled, false)}
                             onChange={v =>
                               updateField(['groups', scopeId, 'awareness', 'ambient_enabled'], v, true)
-                            }
-                          />
-                          <SwitchField
-                            label={gHumanlike.enabled !== undefined ? 'humanlike.enabled（覆盖）' : 'humanlike.enabled（继承全局）'}
-                            checked={hlEffectiveEnabled}
-                            onChange={v =>
-                              updateField(['groups', scopeId, 'humanlike', 'enabled'], v, true)
                             }
                           />
                         </div>

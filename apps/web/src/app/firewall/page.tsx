@@ -7,7 +7,7 @@ import type {
   FirewallDecisionLogItem,
   FirewallPipelineSimulationResponse,
 } from '@susuro/contracts';
-import { ArrowRight, Bot, Contact, RotateCcw } from 'lucide-react';
+import { ArrowRight, Bot, Contact, RotateCcw, Sparkles } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -195,6 +195,8 @@ function FirewallOverviewContent() {
                                 <div className="flex flex-wrap items-center gap-2">
                                   {isSource ? (
                                     <Contact className="size-4 text-muted-foreground" aria-hidden="true" />
+                                  ) : stage.stageId === 'humanlike' ? (
+                                    <Sparkles className="size-4 text-muted-foreground" aria-hidden="true" />
                                   ) : stage.kind === 'downstream' ? (
                                     <Bot className="size-4 text-muted-foreground" aria-hidden="true" />
                                   ) : null}
@@ -261,13 +263,17 @@ function FirewallOverviewContent() {
                                   <Button size="sm" variant="outline" render={<Link href="/entities" />} nativeButton={false}>
                                     检索与快捷配置
                                   </Button>
+                                ) : stage.stageId === 'humanlike' ? (
+                                  <Button size="sm" variant="outline" render={<Link href="/humanlike" />} nativeButton={false}>
+                                    态势与日志
+                                  </Button>
                                 ) : stage.kind === 'downstream' ? (
                                   <Button size="sm" variant="outline" render={<Link href="/capabilities" />} nativeButton={false}>
                                     功用配置
                                   </Button>
                                 ) : null}
                                 <Button size="sm" variant="secondary" render={<Link href={stageHref} />} nativeButton={false}>
-                                  {stage.isFirewallStage ? '配置阶段' : '查看阶段'}
+                                  {stage.editable ? '配置阶段' : '查看阶段'}
                                   <ArrowRight className="size-3.5" aria-hidden="true" />
                                 </Button>
                               </div>

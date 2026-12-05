@@ -24,6 +24,7 @@ export const SHORT_STAGE_LABEL: Record<FirewallStageId, string> = {
   memory_ingest: '记忆',
   group_prompt: '群提示词',
   inbound_rewrite: '输入重写',
+  humanlike: '拟人',
   agent_downstream: '下游',
   outbound_rewrite: '输出重写',
   outbound_fulltext: '全文匹配',

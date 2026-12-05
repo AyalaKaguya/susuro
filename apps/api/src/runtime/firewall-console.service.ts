@@ -1,6 +1,7 @@
 import { BadRequestException, Inject, Injectable } from '@nestjs/common';
 import {
   OUTBOUND_STAGE_IDS,
+  STYLE_PROFILES,
   countGroupPromptMentions,
   type FirewallEngine,
   type InboundKind,
@@ -129,7 +130,7 @@ export class FirewallConsoleService {
     const cfg = this.runtime.configService.get();
     const meta = this.resolveScopeMeta(scopeId);
     const effectiveGroup = meta.scopeType === 'global'
-      ? { firewall: cfg.firewall, acp: cfg.acp }
+      ? { firewall: cfg.firewall, acp: cfg.acp, humanlike: cfg.humanlike }
       : this.runtime.configService.getEffectiveGroupConfig(meta.effectiveKey);
 
     const fw = effectiveGroup.firewall;
@@ -160,8 +161,11 @@ export class FirewallConsoleService {
       enabled: boolean,
       configKeys: readonly string[],
       badges: readonly FirewallStageBadge[],
+      overrideFlag?: boolean,
     ): FirewallStageDescriptor => {
-      const isFirewallStage = (kind === 'inbound' || kind === 'outbound') && stageId !== 'memory_ingest';
+      const isFirewallStage = (kind === 'inbound' || kind === 'outbound')
+        && stageId !== 'memory_ingest'
+        && stageId !== 'humanlike';
       const stats: FirewallStageStats = (stageId === 'message_source' ? undefined : statsByStage[stageId]) ?? {
         passed: 0,
         blocked: 0,
@@ -177,8 +181,8 @@ export class FirewallConsoleService {
         kind,
         isFirewallStage,
         enabled,
-        editable: isFirewallStage,
-        hasOverride: isFirewallStage && configKeys.some(k => overrideMap[k] !== undefined),
+        editable: isFirewallStage || stageId === 'memory_ingest' || stageId === 'humanlike',
+        hasOverride: overrideFlag ?? (isFirewallStage && configKeys.some(k => overrideMap[k] !== undefined)),
         status: kind === 'upstream' || kind === 'downstream' ? kind : enabled ? 'active' : 'disabled',
         badges,
         configKeys,
@@ -188,6 +192,32 @@ export class FirewallConsoleService {
 
     const inboundActive = fw.enabled && fw.inboundEnabled;
     const outboundActive = fw.enabled && fw.outboundEnabled;
+    const hl = effectiveGroup.humanlike;
+    const humanlikeHasOverride = meta.scopeType === 'group'
+      && Boolean(meta.overrideKey && cfg.groups[meta.overrideKey]?.humanlike !== undefined);
+    const fastModel = cfg.gatewayModels.fast_reply?.model ?? cfg.gatewayModels.decision?.model ?? '回退主模型';
+    const hlSnapshot = meta.scopeType === 'group'
+      ? this.runtime.humanlike?.states?.getSnapshot(meta.effectiveKey)
+      : undefined;
+    const humanlikeEnabled = meta.scopeType !== 'private' && hl.enabled;
+    const humanlikeBadges: FirewallStageBadge[] = meta.scopeType === 'private'
+      ? [
+          { label: '状态', value: '私聊旁路' },
+          { label: '范围', value: '仅群聊生效' },
+        ]
+      : [
+          { label: '状态', value: hl.enabled ? '开启' : '关闭', tone: hl.enabled ? 'ok' : 'default' },
+          {
+            label: 'L2小模型',
+            value: hl.l2FastModelEnabled ? fastModel : '关闭',
+            tone: hl.l2FastModelEnabled && Boolean(cfg.gatewayModels.fast_reply) ? 'ok' : 'default',
+          },
+          { label: '看一眼', value: hl.proactivePeekEnabled ? '开启' : '关闭', tone: hl.proactivePeekEnabled ? 'ok' : 'default' },
+          { label: '防抖', value: `${hl.coalesceWindowMs}ms` },
+          ...(hlSnapshot
+            ? [{ label: '状态机', value: `${hlSnapshot.mode} · ${STYLE_PROFILES[hlSnapshot.styleCluster]?.label ?? hlSnapshot.styleCluster}` }]
+            : []),
+        ];
 
     const stages: FirewallStageDescriptor[] = [
       makeStage(1, 'message_source', '上游', 'upstream', true, [], []),
@@ -378,6 +408,16 @@ export class FirewallConsoleService {
       ),
       makeStage(
         11,
+        'humanlike',
+        '拟人化',
+        'inbound',
+        humanlikeEnabled,
+        ['enabled', 'bot_name', 'coalesce_window_ms', 'l2_fast_model_enabled', 'proactive_peek_enabled'],
+        humanlikeBadges,
+        humanlikeHasOverride,
+      ),
+      makeStage(
+        12,
         'agent_downstream',
         '下游',
         'downstream',
@@ -392,7 +432,7 @@ export class FirewallConsoleService {
         ],
       ),
       makeStage(
-        12,
+        13,
         'outbound_rewrite',
         '输出重写',
         'outbound',
@@ -401,7 +441,7 @@ export class FirewallConsoleService {
         [{ label: '重写规则', value: String(fw.outboundRewriteRules.length) }],
       ),
       makeStage(
-        13,
+        14,
         'outbound_fulltext',
         '全文匹配',
         'outbound',
@@ -422,7 +462,7 @@ export class FirewallConsoleService {
         ],
       ),
       makeStage(
-        14,
+        15,
         'outbound_semantic',
         '语义匹配',
         'outbound',
@@ -439,7 +479,7 @@ export class FirewallConsoleService {
         ],
       ),
       makeStage(
-        15,
+        16,
         'outbound_processing',
         '输出处理',
         'outbound',
@@ -617,6 +657,34 @@ export class FirewallConsoleService {
       },
       ...(inboundVerdict.stages ?? []),
     ];
+    stages.push({
+      stageId: 'humanlike',
+      isFirewallStage: false,
+      status: !inboundVerdict.allowed
+        ? 'not_reached'
+        : effectiveScopeId.startsWith('private:') || !effGroup.humanlike.enabled
+          ? 'skipped'
+          : 'pass',
+      reason: !inboundVerdict.allowed
+        ? 'blocked_upstream'
+        : effectiveScopeId.startsWith('private:')
+          ? 'private_bypass'
+          : !effGroup.humanlike.enabled
+            ? 'humanlike_disabled'
+            : 'humanlike_active',
+      durationMs: 0,
+      ...(inboundVerdict.allowed && !effectiveScopeId.startsWith('private:') && effGroup.humanlike.enabled
+        ? {
+            detail: {
+              botName: effGroup.humanlike.botName,
+              l2FastModelEnabled: effGroup.humanlike.l2FastModelEnabled,
+              proactivePeekEnabled: effGroup.humanlike.proactivePeekEnabled,
+              coalesceWindowMs: effGroup.humanlike.coalesceWindowMs,
+              fastReplyModel: cfg.gatewayModels.fast_reply?.model ?? null,
+            },
+          }
+        : {}),
+    });
     stages.push({
       stageId: 'agent_downstream',
       isFirewallStage: false,

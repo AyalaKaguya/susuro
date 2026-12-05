@@ -173,8 +173,8 @@ function HumanlikeContent() {
           <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/models" />}>
             模型列表配置
           </Button>
-          <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/groups" />}>
-            单群策略管理
+          <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/firewall/humanlike?scope=global" />}>
+            防火墙流程配置
           </Button>
         </div>
       </div>
@@ -298,6 +298,14 @@ function HumanlikeContent() {
                       <span>
                         上次发言：{scope.lastSpokeAt > 0 ? new Date(scope.lastSpokeAt).toLocaleTimeString('zh-CN') : '尚未发言'}
                       </span>
+                      <Button
+                        nativeButton={false}
+                        size="xs"
+                        variant="outline"
+                        render={<Link href={`/firewall/humanlike?scope=${encodeURIComponent(scope.scopeId)}`} />}
+                      >
+                        防火墙中配置
+                      </Button>
                     </div>
                   </CardContent>
                 </Card>
@@ -462,11 +470,26 @@ function HumanlikeContent() {
       <TabsContent value="config" className="mt-0 flex min-h-0 flex-1 flex-col">
         {draft ? (
           <ScrollArea className="min-h-0 flex-1">
-            <HumanlikeSettings
-              humanlike={asObj(draft.humanlike)}
-              path={['humanlike']}
-              updateFields={updateFields}
-            />
+            <div className="space-y-4">
+              <Alert>
+                <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                  <span>拟人化现已接入防火墙处理链路（第 11 阶段）。如需为单个群覆盖规则或核对上下游防火墙顺序，请前往防火墙流程页。</span>
+                  <Button
+                    nativeButton={false}
+                    size="sm"
+                    variant="outline"
+                    render={<Link href="/firewall/humanlike?scope=global" />}
+                  >
+                    在防火墙流程中配置
+                  </Button>
+                </AlertDescription>
+              </Alert>
+              <HumanlikeSettings
+                humanlike={asObj(draft.humanlike)}
+                path={['humanlike']}
+                updateFields={updateFields}
+              />
+            </div>
           </ScrollArea>
         ) : !configError ? (
           <Skeleton aria-label="正在加载拟人化全局配置" role="status" className="h-48" />

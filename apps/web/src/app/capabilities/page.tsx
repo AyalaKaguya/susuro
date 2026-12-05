@@ -168,6 +168,9 @@ export default function CapabilitiesPage() {
                 <Button nativeButton={false} size="sm" variant="outline" render={<Link href="/models" />}>
                   配置 Fast Reply 小模型
                 </Button>
+                <Button nativeButton={false} size="sm" variant="outline" render={<Link href="/firewall/humanlike?scope=global" />}>
+                  防火墙流程配置
+                </Button>
                 <Button nativeButton={false} size="sm" render={<Link href="/humanlike" />}>
                   打开拟人化控制台
                 </Button>

@@ -239,6 +239,7 @@ export class FirewallEngine {
     const bucket = this.stageTelemetry.get(statsBucketScope(scopeId));
     const allIds: readonly FirewallStageId[] = [
       ...INBOUND_STAGE_IDS,
+      'humanlike',
       'agent_downstream',
       ...OUTBOUND_STAGE_IDS,
     ];

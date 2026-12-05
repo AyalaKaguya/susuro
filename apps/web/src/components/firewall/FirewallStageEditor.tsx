@@ -152,6 +152,7 @@ export function traceStatusLabel(status: FirewallStageStatus, stageId?: Firewall
   if (stageId === 'message_source' && status === 'downstream') return '上游';
   if (stageId === 'memory_ingest' && status === 'pass') return '已摄取';
   if (stageId === 'group_prompt' && status === 'pass') return '已注入';
+  if (stageId === 'humanlike' && status === 'pass') return '已接入';
   if (status === 'sanitize' || status === 'redact') {
     if (stageId === 'inbound_rewrite' || stageId === 'outbound_rewrite') return '已重写';
     if (stageId === 'outbound_processing') return '已处理';

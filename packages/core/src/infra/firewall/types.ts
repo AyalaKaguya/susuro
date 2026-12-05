@@ -14,6 +14,7 @@ export type FirewallStageId =
   | 'memory_ingest'
   | 'group_prompt'
   | 'inbound_rewrite'
+  | 'humanlike'
   | 'agent_downstream'
   | 'outbound_fulltext'
   | 'outbound_semantic'
