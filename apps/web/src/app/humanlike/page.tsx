@@ -170,10 +170,10 @@ function HumanlikeContent() {
               {syncState === 'synced' ? '已同步' : syncState === 'error' ? '校验失败' : '同步中'}
             </Badge>
           ) : null}
-          <Button type="button" variant="outline" size="sm" render={<Link href="/models" />}>
+          <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/models" />}>
             模型列表配置
           </Button>
-          <Button type="button" variant="outline" size="sm" render={<Link href="/groups" />}>
+          <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/groups" />}>
             单群策略管理
           </Button>
         </div>
@@ -235,11 +235,20 @@ function HumanlikeContent() {
 
       <TabsContent value="status" className="mt-0 flex min-h-0 flex-1 flex-col">
         {!statusData ? (
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3" aria-label="正在加载拟人化状态" role="status">
-            <Skeleton className="h-48" />
-            <Skeleton className="h-48" />
-            <Skeleton className="h-48" />
-          </div>
+          error ? (
+            <Card className="flex flex-col items-start gap-3 p-6 text-sm text-muted-foreground">
+              <span>读取拟人化运行态势失败：{error}</span>
+              <Button type="button" size="sm" variant="outline" onClick={() => void syncStatus()}>
+                重新加载
+              </Button>
+            </Card>
+          ) : (
+            <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3" aria-label="正在加载拟人化状态" role="status">
+              <Skeleton className="h-48" />
+              <Skeleton className="h-48" />
+              <Skeleton className="h-48" />
+            </div>
+          )
         ) : statusData.scopes.length === 0 ? (
           <Card className="p-6 text-sm text-muted-foreground">暂无已配置的 QQ 群会话。</Card>
         ) : (

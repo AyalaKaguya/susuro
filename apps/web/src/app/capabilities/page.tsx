@@ -165,10 +165,10 @@ export default function CapabilitiesPage() {
                 <span>主动看一眼：{asBool(humanlike.proactive_peek_enabled, false) ? '开启' : '关闭'}</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button type="button" size="sm" variant="outline" render={<Link href="/models" />}>
+                <Button nativeButton={false} size="sm" variant="outline" render={<Link href="/models" />}>
                   配置 Fast Reply 小模型
                 </Button>
-                <Button type="button" size="sm" render={<Link href="/humanlike" />}>
+                <Button nativeButton={false} size="sm" render={<Link href="/humanlike" />}>
                   打开拟人化控制台
                 </Button>
               </div>
