@@ -19,6 +19,7 @@ import {
   TextField,
 } from '@/components/ConfigFields';
 import { JsonDialog } from '@/components/JsonDialog';
+import { HumanlikeSettings } from '@/components/HumanlikeSettings';
 import { WakeWordSettings } from '@/components/WakeWordSettings';
 import { GroupListSidebar } from '@/components/groups/GroupListSidebar';
 import { GroupPeoplePanel } from '@/components/groups/GroupPeoplePanel';
@@ -181,9 +182,11 @@ function GroupsContent() {
   };
 
   const awarenessCfg = asObj(draft?.awareness);
+  const humanlikeCfg = asObj(draft?.humanlike);
   const groupOverrides = asObj(draft?.groups);
   const selectedGroupCfg = asObj(groupOverrides[selectedId]);
   const selectedGroupAwareness = asObj(selectedGroupCfg.awareness);
+  const selectedGroupHumanlike = asObj(selectedGroupCfg.humanlike);
   const currentDetailError = detailError?.scopeId === selectedId ? detailError.message : null;
   const error = listError ?? currentDetailError ?? (editingConfig ? configError : null);
 
@@ -355,6 +358,8 @@ function GroupsContent() {
                         </div>
                           <WakeWordSettings key={selectedId} awareness={selectedGroupAwareness} inherited={awarenessCfg}
                             path={['groups', selectedId, 'awareness']} updateFields={updateFields} />
+                          <HumanlikeSettings key={`hl-${selectedId}`} humanlike={selectedGroupHumanlike} inherited={humanlikeCfg}
+                            path={['groups', selectedId, 'humanlike']} updateFields={updateFields} />
                       </>
                     ) : !configError ? <Skeleton aria-label="正在加载群策略" role="status" className="h-24" /> : null}
                       </div>
@@ -482,6 +487,10 @@ function GroupsContent() {
                 {Object.entries(groupOverrides).map(([scopeId, rawGroup]) => {
                   const g = asObj(rawGroup);
                   const gAwareness = asObj(g.awareness);
+                  const gHumanlike = asObj(g.humanlike);
+                  const hlEffectiveEnabled = gHumanlike.enabled !== undefined
+                    ? asBool(gHumanlike.enabled, false)
+                    : asBool(humanlikeCfg.enabled, false);
                   return (
                     <Card key={scopeId}>
                       <CardHeader className="flex flex-row items-center justify-between gap-2">
@@ -508,6 +517,13 @@ function GroupsContent() {
                             checked={asBool(gAwareness.ambient_enabled, false)}
                             onChange={v =>
                               updateField(['groups', scopeId, 'awareness', 'ambient_enabled'], v, true)
+                            }
+                          />
+                          <SwitchField
+                            label={gHumanlike.enabled !== undefined ? 'humanlike.enabled（覆盖）' : 'humanlike.enabled（继承全局）'}
+                            checked={hlEffectiveEnabled}
+                            onChange={v =>
+                              updateField(['groups', scopeId, 'humanlike', 'enabled'], v, true)
                             }
                           />
                         </div>

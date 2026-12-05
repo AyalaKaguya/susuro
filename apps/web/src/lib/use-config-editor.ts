@@ -103,6 +103,7 @@ export function mergeEditableConfig(parsed: PlainRecord, effective: PlainRecord)
       user_roles: { ...asObj(effPerms.user_roles), ...asObj(parsedPerms.user_roles) },
     },
     awareness: { ...asObj(effective.awareness), ...asObj(parsed.awareness) },
+    humanlike: { ...asObj(effective.humanlike), ...asObj(parsed.humanlike) },
     sandbox: { ...asObj(effective.sandbox), ...asObj(parsed.sandbox) },
     firewall: { ...asObj(effective.firewall), ...asObj(parsed.firewall) },
     groups: { ...asObj(effective.groups), ...asObj(parsed.groups) },

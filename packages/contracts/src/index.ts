@@ -732,3 +732,64 @@ export interface ScheduledTasksResponse {
   readonly asOf: number;
   readonly tasks: readonly ScheduledTask[];
 }
+
+export interface HumanlikeBypassCounts {
+  readonly total: number;
+  readonly l0_drop: number;
+  readonly l1_pool: number;
+  readonly l2_fast_reply: number;
+  readonly none: number;
+}
+
+export interface HumanlikeScopeStatusItem {
+  readonly scopeId: string;
+  readonly groupName: string | null;
+  readonly enabled: boolean;
+  readonly hasGroupOverride: boolean;
+  readonly proactivePeekEnabled: boolean;
+  readonly mode: 'sleeping' | 'busy' | 'lurking' | 'chatting' | 'peeking' | 'cooldown';
+  readonly styleCluster: 'sleepy_slacker' | 'casual' | 'hyper_talker' | 'cold' | 'sarcastic';
+  readonly styleLabel: string;
+  readonly energy: number;
+  readonly valence: number;
+  readonly socialBattery: number;
+  readonly proactiveCountToday: number;
+  readonly proactiveDailyBudget: number;
+  readonly peekArmed: boolean;
+  readonly lastSpokeAt: number;
+}
+
+export interface HumanlikeStatusResponse {
+  readonly asOf: number;
+  readonly globalEnabled: boolean;
+  readonly botName: string;
+  readonly fastReplyModel: string | null;
+  readonly fastReplyProvider: string | null;
+  readonly decisionFallbackModel: string | null;
+  readonly enabledGroupCount: number;
+  readonly totalGroupCount: number;
+  readonly todaySummary: HumanlikeBypassCounts;
+  readonly scopes: readonly HumanlikeScopeStatusItem[];
+}
+
+export interface HumanlikeDecisionRow {
+  readonly ts: number;
+  readonly scopeId: string;
+  readonly seed: string;
+  readonly triggerMode: string;
+  readonly mode: string;
+  readonly style: string;
+  readonly effort: string;
+  readonly intention: string | null;
+  readonly utility: number | null;
+  readonly bypass: 'none' | 'l0_drop' | 'l1_pool' | 'l2_fast_reply';
+  readonly delayMs: number;
+  readonly note?: string;
+}
+
+export interface HumanlikeDecisionsResponse {
+  readonly availableDates: readonly string[];
+  readonly selectedDate: string | null;
+  readonly summary: HumanlikeBypassCounts;
+  readonly items: readonly HumanlikeDecisionRow[];
+}

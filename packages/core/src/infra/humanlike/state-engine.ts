@@ -284,6 +284,52 @@ export class HumanlikeStateEngine {
     return this.states.get(scopeId)?.patience[userKey] ?? 0.9;
   }
 
+  getSnapshot(scopeId: string): HumanlikeScopeState | undefined {
+    const state = this.states.get(scopeId);
+    if (!state) return undefined;
+    return {
+      ...state,
+      patience: { ...state.patience },
+      perPersonCooldownUntil: { ...state.perPersonCooldownUntil },
+    };
+  }
+
+  async readOrHydrateSnapshot(
+    scopeId: string,
+    now = Date.now(),
+    timezoneOffsetHours = 8,
+  ): Promise<HumanlikeScopeState> {
+    await this.hydrate(scopeId);
+    const existing = this.states.get(scopeId);
+    if (existing) {
+      return {
+        ...existing,
+        patience: { ...existing.patience },
+        perPersonCooldownUntil: { ...existing.perPersonCooldownUntil },
+      };
+    }
+    const { hour, dayKey } = localHourAndDayKey(now, timezoneOffsetHours);
+    const initEnergy = circadianTarget(hour);
+    return {
+      mode: initEnergy < 0.25 ? 'sleeping' : initEnergy >= 0.65 ? 'chatting' : 'lurking',
+      energy: initEnergy,
+      valence: 0.15,
+      arousal: 0.35,
+      socialBattery: 0.75,
+      patience: {},
+      styleCluster: initEnergy < 0.35 ? 'sleepy_slacker' : 'casual',
+      styleUntil: now + 90 * 60_000,
+      lastEvolvedAt: now,
+      lastSpokeAt: 0,
+      lastProactiveAt: 0,
+      proactiveDayKey: dayKey,
+      proactiveCountToday: 0,
+      peekArmed: true,
+      consecutiveBotTurns: 0,
+      perPersonCooldownUntil: {},
+    };
+  }
+
   formatStateFacts(state: HumanlikeScopeState, userKey: string): string {
     const style = STYLE_PROFILES[state.styleCluster];
     const patience = state.patience[userKey] ?? 0.9;

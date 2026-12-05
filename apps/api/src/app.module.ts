@@ -6,6 +6,7 @@ import { ConfigController } from './controllers/config.controller.js';
 import { DirectoryController } from './controllers/directory.controller.js';
 import { FirewallController } from './controllers/firewall.controller.js';
 import { GroupsController } from './controllers/groups.controller.js';
+import { HumanlikeController } from './controllers/humanlike.controller.js';
 import { MemoryController } from './controllers/memory.controller.js';
 import { ModelsController } from './controllers/models.controller.js';
 import { OverviewController } from './controllers/overview.controller.js';
@@ -17,6 +18,7 @@ import { ConsoleEventBusService } from './runtime/console-event-bus.service.js';
 import { FirewallConsoleService } from './runtime/firewall-console.service.js';
 import { GroupConsoleService } from './runtime/group-console.service.js';
 import { GroupMessageMediaService } from './runtime/group-message-media.js';
+import { HumanlikeConsoleService } from './runtime/humanlike-console.service.js';
 import { MemoryLabService } from './runtime/memory-lab.service.js';
 import { SandboxAuditService } from './runtime/sandbox-audit.service.js';
 import { ScheduledTaskService } from './runtime/scheduled-task.service.js';
@@ -32,6 +34,7 @@ import { TokenUsageService } from './runtime/token-usage.service.js';
     ScheduledTasksController,
     DirectoryController,
     GroupsController,
+    HumanlikeController,
     FirewallController,
     PermissionsController,
     SandboxesController,
@@ -43,6 +46,7 @@ import { TokenUsageService } from './runtime/token-usage.service.js';
     SusuroRuntimeService,
     GroupMessageMediaService,
     GroupConsoleService,
+    HumanlikeConsoleService,
     FirewallConsoleService,
     SandboxAuditService,
     ScheduledTaskService,

@@ -16,6 +16,7 @@ import {
   Radio,
   ScrollText,
   ShieldAlert,
+  Sparkles,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -39,6 +40,7 @@ export const CONSOLE_NAV_ITEMS = [
   { href: '/tokens', label: '用量', icon: BarChart3 },
   { href: '/memory', label: '记忆', icon: Brain },
   { href: '/scheduled-tasks', label: '定时任务', icon: CalendarClock },
+  { href: '/humanlike', label: '拟人化', icon: Sparkles },
   { href: '/capabilities', label: '功用', icon: Cpu },
   { href: '/sandboxes', label: '沙箱', icon: FolderLock },
   { href: '/audit', label: '审计', icon: ScrollText },
