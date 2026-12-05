@@ -109,7 +109,7 @@ function HumanlikeContent() {
   }, [decisionsPath]);
 
   useLiveSync(syncStatus, {
-    enabled: tab === 'status',
+    enabled: tab === 'status' || !statusData,
     eventTypes: ['config', 'runtime', 'inbound', 'outbound'],
     intervalMs: 15_000,
   });
@@ -398,71 +398,87 @@ function HumanlikeContent() {
               </form>
             </search>
 
-            <DataTable
-              fillHeight
-              caption="拟人化决策日志"
-              rowKey={(row, idx) => `${row.ts}-${row.seed}-${idx}`}
-              rows={decisionsData?.items ?? []}
-              emptyText="暂无匹配的决策记录（群消息触发后将实时记录在此）"
-              columns={[
-                {
-                  key: 'ts',
-                  label: '时间',
-                  render: row => (
-                    <span className="font-mono text-xs tabular-nums">
-                      {new Date(row.ts).toLocaleTimeString('zh-CN')}
-                    </span>
-                  ),
-                },
-                {
-                  key: 'scopeId',
-                  label: '群聊',
-                  render: row => <span className="font-mono text-xs">{row.scopeId}</span>,
-                },
-                {
-                  key: 'trigger',
-                  label: '触发 / 意图',
-                  render: row => (
-                    <span className="text-xs">
-                      {row.triggerMode}
-                      {row.intention ? <span className="text-muted-foreground"> · {row.intention}</span> : null}
-                    </span>
-                  ),
-                },
-                {
-                  key: 'style',
-                  label: '风格 / 档位',
-                  render: row => (
-                    <span className="inline-flex flex-wrap items-center gap-1.5">
-                      <Badge variant="outline">{row.style}</Badge>
-                      <Badge variant="secondary">{row.effort}</Badge>
-                    </span>
-                  ),
-                },
-                {
-                  key: 'bypass',
-                  label: '出口旁路',
-                  render: row => {
-                    const bypassMeta = BYPASS_LABELS[row.bypass] ?? BYPASS_LABELS.none!;
-                    return <Badge className={bypassMeta.className}>{bypassMeta.label}</Badge>;
+            {!decisionsData ? (
+              error ? (
+                <div className="flex flex-col items-start gap-3 py-4 text-sm text-muted-foreground">
+                  <span>读取决策日志失败：{error}</span>
+                  <Button type="button" size="sm" variant="outline" onClick={() => void syncDecisions()}>
+                    重新加载
+                  </Button>
+                </div>
+              ) : (
+                <div className="space-y-3" aria-label="正在加载决策日志" role="status">
+                  <Skeleton className="h-10" />
+                  <Skeleton className="h-32" />
+                </div>
+              )
+            ) : (
+              <DataTable
+                fillHeight
+                caption="拟人化决策日志"
+                rowKey={(row, idx) => `${row.ts}-${row.seed}-${idx}`}
+                rows={decisionsData.items}
+                emptyText="暂无匹配的决策记录（群消息触发后将实时记录在此）"
+                columns={[
+                  {
+                    key: 'ts',
+                    label: '时间',
+                    render: row => (
+                      <span className="font-mono text-xs tabular-nums">
+                        {new Date(row.ts).toLocaleTimeString('zh-CN')}
+                      </span>
+                    ),
                   },
-                },
-                {
-                  key: 'delay',
-                  label: '延迟',
-                  render: row => <span className="font-mono text-xs tabular-nums">{row.delayMs}ms</span>,
-                },
-                {
-                  key: 'detail',
-                  label: '详情',
-                  render: row => (
-                    <Button type="button" size="sm" variant="outline" onClick={() => setInspectRow(row)}>
-                      JSON
-                    </Button>
-                  ),
-                },
-              ]}
-            />
+                  {
+                    key: 'scopeId',
+                    label: '群聊',
+                    render: row => <span className="font-mono text-xs">{row.scopeId}</span>,
+                  },
+                  {
+                    key: 'trigger',
+                    label: '触发 / 意图',
+                    render: row => (
+                      <span className="text-xs">
+                        {row.triggerMode}
+                        {row.intention ? <span className="text-muted-foreground"> · {row.intention}</span> : null}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'style',
+                    label: '风格 / 档位',
+                    render: row => (
+                      <span className="inline-flex flex-wrap items-center gap-1.5">
+                        <Badge variant="outline">{row.style}</Badge>
+                        <Badge variant="secondary">{row.effort}</Badge>
+                      </span>
+                    ),
+                  },
+                  {
+                    key: 'bypass',
+                    label: '出口旁路',
+                    render: row => {
+                      const bypassMeta = BYPASS_LABELS[row.bypass] ?? BYPASS_LABELS.none!;
+                      return <Badge className={bypassMeta.className}>{bypassMeta.label}</Badge>;
+                    },
+                  },
+                  {
+                    key: 'delay',
+                    label: '延迟',
+                    render: row => <span className="font-mono text-xs tabular-nums">{row.delayMs}ms</span>,
+                  },
+                  {
+                    key: 'detail',
+                    label: '详情',
+                    render: row => (
+                      <Button type="button" size="sm" variant="outline" onClick={() => setInspectRow(row)}>
+                        JSON
+                      </Button>
+                    ),
+                  },
+                ]}
+              />
+            )}
           </CardContent>
         </Card>
       </TabsContent>
