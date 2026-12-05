@@ -7,6 +7,7 @@ import { ConfigService } from './infra/config/service.js';
 import { ContactDirectory } from './infra/directory/directory.js';
 import { DomainEventBus } from './infra/events/domain-event-bus.js';
 import { FirewallEngine, type FirewallMessageBlock } from './infra/firewall/engine.js';
+import { HumanlikeEngine } from './infra/humanlike/engine.js';
 import { PermissionEngine } from './infra/permission/engine.js';
 import { SandboxManager } from './infra/sandbox/manager.js';
 import { OneBotClient } from './onebot/client.js';
@@ -31,6 +32,7 @@ export interface CoreRuntimeBundle {
   readonly permission: PermissionEngine;
   readonly firewall: FirewallEngine;
   readonly awareness: AwarenessEngine;
+  readonly humanlike: HumanlikeEngine;
   readonly directory: ContactDirectory;
   readonly sandbox: SandboxManager;
   readonly acp: StdioAcpClient;
@@ -58,6 +60,11 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
   const awareness = new AwarenessEngine(configService, onebot, {
     storageDir: options.awarenessStorageDir ?? path.join(rootDir, '.run', 'awareness'),
   });
+  const humanlike = new HumanlikeEngine({
+    stateDir: path.join(rootDir, '.run', 'humanlike'),
+    auditDir: initial.permissions.auditEnabled ? initial.permissions.auditDir : undefined,
+    awareness,
+  });
   const directory = new ContactDirectory({
     storageDir: options.directoryStorageDir ?? path.join(rootDir, '.run', 'directory'),
     botId: initial.qq.botId,
@@ -73,7 +80,17 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
       ...(options.onAcpRuntimeStateChange ? { onRuntimeStateChange: options.onAcpRuntimeStateChange } : {}),
     },
   );
-  const bridge = new AcpBridge(configService, onebot, acp, awareness, permission, sandbox, firewall);
+  const bridge = new AcpBridge(
+    configService,
+    onebot,
+    acp,
+    awareness,
+    permission,
+    sandbox,
+    firewall,
+    undefined,
+    humanlike,
+  );
 
   return {
     rootDir,
@@ -83,6 +100,7 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
     permission,
     firewall,
     awareness,
+    humanlike,
     directory,
     sandbox,
     acp,

@@ -23,6 +23,7 @@ const MODELS_API = '/api/models';
 
 const ROLES = [
   { id: 'decision', name: 'Decision', purpose: '判断是否介入对话' },
+  { id: 'fast_reply', name: 'Fast Reply（轻量闲聊）', purpose: 'L2 短回复与日常轻量水群直出（可配任意廉价小模型，未配置时回退 Decision / 主模型）' },
   { id: 'bert', name: 'BERT', purpose: '防火墙语义匹配与记忆向量编码共用' },
   { id: 'memory', name: 'Memory', purpose: '记忆梳理、情景聚类与图谱抽取' },
   { id: 'vision', name: 'Vision', purpose: '异步提取聊天图片内容' },

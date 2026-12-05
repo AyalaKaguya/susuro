@@ -26,6 +26,7 @@ import {
   DomainEventBus,
   FirewallEngine,
   GatewayModelTomlSchema,
+  HumanlikeEngine,
   OneBotClient,
   ONEBOT_MAX_MESSAGE_SEGMENTS,
   PermissionEngine,
@@ -63,7 +64,7 @@ import type {
   MessageTrafficResponse,
 } from '@susuro/contracts';
 import { AudioPipeline, audioMessageId } from './audio-pipeline.js';
-import { firewallConfigToTomlMap, stripUndefined } from './config-toml-utils.js';
+import { firewallConfigToTomlMap, humanlikeConfigToTomlMap, stripUndefined } from './config-toml-utils.js';
 import { ConsoleEventBusService } from './console-event-bus.service.js';
 import { ImagePipeline } from './image-pipeline.js';
 import { readTrafficBackfill } from './traffic-backfill.js';
@@ -102,6 +103,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   readonly permission: PermissionEngine;
   readonly firewall: FirewallEngine;
   readonly awareness: AwarenessEngine;
+  readonly humanlike: HumanlikeEngine;
   readonly directory: ContactDirectory;
   readonly sandbox: SandboxManager;
   readonly acp: StdioAcpClient;
@@ -171,6 +173,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.permission = core.permission;
     this.firewall = core.firewall;
     this.awareness = core.awareness;
+    this.humanlike = core.humanlike;
     this.directory = core.directory;
     this.sandbox = core.sandbox;
     this.acp = core.acp;
@@ -260,6 +263,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     await this.awareness.flush().catch(() => {
       process.stderr.write('[susuro:awareness] unable to flush message timelines on shutdown\n');
     });
+    await this.humanlike.flush().catch(() => {});
     await this.permission.audit.flush();
     this.traffic?.close();
     if (this.ownsConsoleEvents) {
@@ -513,6 +517,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
               persona_wake_words: g.awareness.personaWakeWords,
             }
           : undefined,
+        humanlike: g.humanlike ? humanlikeConfigToTomlMap(g.humanlike) : undefined,
         acp: g.acp
           ? {
               model: g.acp.model,
@@ -595,6 +600,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         wake_words: cfg.awareness.wakeWords,
         persona_wake_words: cfg.awareness.personaWakeWords,
       },
+      humanlike: humanlikeConfigToTomlMap(cfg.humanlike),
       sandbox: {
         root_dir: cfg.sandbox.rootDir,
         executor: cfg.sandbox.executor,

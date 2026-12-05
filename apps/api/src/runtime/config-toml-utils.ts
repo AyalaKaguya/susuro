@@ -1,4 +1,4 @@
-import type { FirewallConfig } from '@susuro/core';
+import type { FirewallConfig, HumanlikeConfig } from '@susuro/core';
 
 export function stripUndefined(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -82,5 +82,32 @@ export function firewallConfigToTomlMap(fw?: Partial<FirewallConfig>): Record<st
     outbound_rewrite_rules: fw.outboundRewriteRules,
     outbound_trim_whitespace: fw.outboundTrimWhitespace,
     outbound_drop_empty: fw.outboundDropEmpty,
+  }) as Record<string, unknown>;
+}
+
+export function humanlikeConfigToTomlMap(hl?: Partial<HumanlikeConfig>): Record<string, unknown> {
+  if (!hl) return {};
+  return stripUndefined({
+    enabled: hl.enabled,
+    coalesce_window_ms: hl.coalesceWindowMs,
+    coalesce_max_wait_ms: hl.coalesceMaxWaitMs,
+    typing_base_pause_ms: hl.typingBasePauseMs,
+    typing_jitter_ratio: hl.typingJitterRatio,
+    effort_bypass_enabled: hl.effortBypassEnabled,
+    l2_fast_model_enabled: hl.l2FastModelEnabled,
+    postprocess_enabled: hl.postprocessEnabled,
+    strip_trailing_period: hl.stripTrailingPeriod,
+    typo_rate: hl.typoRate,
+    few_shot_enabled: hl.fewShotEnabled,
+    few_shot_count: hl.fewShotCount,
+    proactive_peek_enabled: hl.proactivePeekEnabled,
+    peek_heat_enter: hl.peekHeatEnter,
+    peek_heat_exit: hl.peekHeatExit,
+    proactive_daily_budget: hl.proactiveDailyBudget,
+    proactive_cooldown_ms: hl.proactiveCooldownMs,
+    decision_log_enabled: hl.decisionLogEnabled,
+    timezone_offset_hours: hl.timezoneOffsetHours,
+    bot_name: hl.botName,
+    l1_phrases: hl.l1Phrases ? [...hl.l1Phrases] : undefined,
   }) as Record<string, unknown>;
 }

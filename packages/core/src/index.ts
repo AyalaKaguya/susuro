@@ -17,6 +17,7 @@ export {
   type FirewallConfig,
   type GatewayModelConfig,
   type GroupOverrideConfig,
+  type HumanlikeConfig,
   type InboundKind,
   type InboundOversizeAction,
   type PersonaWakeWord,
@@ -231,3 +232,4 @@ export {
   type CoreRuntimeOptions,
 } from './runtime-factory.js';
 export * from './infra/memory/index.js';
+export * from './infra/humanlike/index.js';

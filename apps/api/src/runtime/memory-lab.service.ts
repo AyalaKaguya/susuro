@@ -293,6 +293,24 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       searchArchiveMessages: (scopeId, options) => store.searchArchiveMessages(this.runIdForScope(scopeId), options),
       getArchiveMessage: (scopeId, messageId) => store.getArchiveMessage(this.runIdForScope(scopeId), messageId),
     });
+    this.runtime.humanlike?.setMemoryHooks({
+      getGroupSlang: scopeId => {
+        if (this.closing || !this.store) return [];
+        const { slang } = this.store.getTopHints(this.runIdForScope(scopeId), 1, 12);
+        return slang;
+      },
+      getPersonAffinity: (scopeId, userId) => {
+        if (this.closing || !this.store) return 0.55;
+        const dossier = this.store.queryPersonDossier(this.runIdForScope(scopeId), String(userId), {
+          profileLimit: 8,
+          diffLimit: 0,
+          episodeLimit: 3,
+          relationLimit: 0,
+        });
+        const score = 0.4 + Math.min(0.4, dossier.profiles.length * 0.05) + Math.min(0.2, dossier.episodes.length * 0.07);
+        return Math.min(1, Number(score.toFixed(2)));
+      },
+    });
     this.runtime.setMemoryPipelineBadgesProvider(scopeId => this.getFirewallStageBadges(scopeId));
     this.runtime.configService.on('change', this.onConfigChange);
 
@@ -321,6 +339,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     this.runtime.bridge.setMemoryRecallProvider(undefined);
     this.runtime.bridge.setPersonMemoryHooks?.(undefined);
     this.runtime.bridge.setChatIdentityHooks?.(undefined);
+    this.runtime.humanlike?.setMemoryHooks(undefined);
     this.archivedIdentityCache.clear();
     this.identityHintCache.clear();
     this.runtime.setMemoryPipelineBadgesProvider(undefined);

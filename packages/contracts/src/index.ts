@@ -106,6 +106,7 @@ export interface GatewayModelProvider {
 
 export interface GatewayModelConfig {
   readonly decision?: GatewayModelSelection;
+  readonly fast_reply?: GatewayModelSelection;
   readonly bert?: GatewayModelSelection;
   readonly memory?: GatewayModelSelection;
   readonly vision?: GatewayModelSelection;

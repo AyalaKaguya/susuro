@@ -2,9 +2,13 @@ import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import type { AcpDriver } from '../acp/client.js';
 import type { ConfigService } from '../infra/config/service.js';
+import type { HumanlikeConfig } from '../infra/config/schema.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
+import type { TriggerMode } from '../infra/awareness/types.js';
 import { findWakeWord } from '../infra/awareness/wake-words.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
+import type { HumanlikeEngine } from '../infra/humanlike/engine.js';
+import type { HumanlikeTurnPlan } from '../infra/humanlike/types.js';
 import type { PermissionEngine } from '../infra/permission/engine.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
@@ -65,6 +69,15 @@ function splitMessageChunks(text: string, maxChars: number): string[] {
  * backed by ConfigService, AwarenessEngine, PermissionEngine, and SandboxManager.
  * Contains ZERO slash-command interception.
  */
+interface PendingCoalesceTurn {
+  timer: NodeJS.Timeout;
+  firstEnqueuedAt: number;
+  inbound: QQInbound;
+  triggerMode: TriggerMode | 'peek_hot_chat';
+  meta: InboundTurnMeta;
+  cfg: HumanlikeConfig;
+}
+
 export class AcpBridge {
   private readonly loops = new Map<string, ConversationLoop>();
   private readonly activePendingReactions = new Set<string>();
@@ -74,6 +87,8 @@ export class AcpBridge {
   private readonly firewall: FirewallEngine;
   private readonly textSendQueues = new Map<string, Promise<void>>();
   private readonly voiceSendQueues = new Map<string, Promise<void>>();
+  private readonly coalescePending = new Map<string, PendingCoalesceTurn>();
+  private readonly activeHumanlikeTurns = new Set<Promise<void>>();
   private sendLifetime = new AbortController();
   private memoryRecallProvider?: MemoryRecallProvider;
   private personMemoryHooks?: PersonMemoryHooks;
@@ -96,6 +111,7 @@ export class AcpBridge {
     private readonly sandbox: SandboxManager,
     firewall?: FirewallEngine,
     private readonly waitBeforeTextSend = (ms: number, signal: AbortSignal) => wait(ms, undefined, { signal }),
+    private readonly humanlike?: HumanlikeEngine,
   ) {
     this.firewall = firewall ?? new FirewallEngine(configService, permission.audit);
     this.contextStore = new ChatContextStore({
@@ -196,6 +212,13 @@ export class AcpBridge {
 
   async stop(): Promise<void> {
     this.sendLifetime.abort();
+    for (const pending of this.coalescePending.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.coalescePending.clear();
+    if (this.activeHumanlikeTurns.size > 0) {
+      await Promise.allSettled([...this.activeHumanlikeTurns]);
+    }
     this.textSendQueues.clear();
     this.voiceSendQueues.clear();
     this.pendingAudioWakes.clear();
@@ -205,6 +228,7 @@ export class AcpBridge {
     this.loops.clear();
     this.activePendingReactions.clear();
     this.pendingReactionSetOps.clear();
+    await this.humanlike?.flush();
     await this.chatMcp.stop();
   }
 
@@ -426,8 +450,55 @@ export class AcpBridge {
       this.audioHooks.ingest?.(inbound);
     }
 
+    const effectiveGroup = this.configService.getEffectiveGroupConfig(inbound.groupId);
+    const hlCfg = effectiveGroup.humanlike;
+    const isGroupScope = !inbound.groupId.startsWith('private:');
+
+    if (hlCfg.enabled && this.humanlike && isGroupScope) {
+      const textBody = inbound.directText || inbound.text;
+      void this.humanlike.recordInboundMessage(inbound.groupId, inbound.userId, textBody, inbound.ts, hlCfg.timezoneOffsetHours)
+        .catch(() => {});
+    }
+
     if (!intervention.trigger || intervention.mode === 'none') {
       loop.recordPassiveMessage(inbound, displayName);
+      if (
+        !uploadedAudio
+        && hlCfg.enabled
+        && hlCfg.proactivePeekEnabled
+        && isGroupScope
+        && this.humanlike
+        && !this.coalescePending.has(inbound.groupId)
+        && actorRole !== 'blocked'
+        && !effectiveGroup.readOnly
+      ) {
+        const activity = this.awareness.getActivityMetrics(inbound.groupId, inbound.ts);
+        const track = this.runTrackedHumanlike(async () => {
+          const shouldPeek = await this.humanlike!.evaluateProactivePeek({
+            scopeId: inbound.groupId,
+            activity,
+            cfg: hlCfg,
+            now: inbound.ts,
+          });
+          if (!shouldPeek || this.sendLifetime.signal.aborted) return;
+          if (!this.permission.checkTrigger(actor, 'ambient', inbound.ts).allowed) return;
+          this.coalesceHumanlikeTurn({
+            inbound,
+            triggerMode: 'peek_hot_chat',
+            cfg: hlCfg,
+            meta: {
+              allowSilentSkip: true,
+              nameMention: false,
+              actor,
+              riskNote: fwVerdict.riskNote,
+              groupPrompt: fwVerdict.groupPrompt,
+              assetRefs: recorded.assetRefs,
+              alreadyRecorded: true,
+            },
+          });
+        });
+        void track;
+      }
       return;
     }
 
@@ -444,7 +515,7 @@ export class AcpBridge {
       this.awareness.recordProactiveTriggered(inbound.groupId, intervention.mode, inbound.ts);
     }
 
-    loop.enqueueInbound(inbound, {
+    const turnMeta: InboundTurnMeta = {
       allowSilentSkip: intervention.allowSilentSkip,
       wakeWord: intervention.wakeWord,
       nameMention: intervention.mode === 'name_mention',
@@ -452,6 +523,176 @@ export class AcpBridge {
       riskNote: fwVerdict.riskNote,
       groupPrompt: fwVerdict.groupPrompt,
       assetRefs: recorded.assetRefs,
+    };
+
+    if (hlCfg.enabled && isGroupScope && this.humanlike) {
+      loop.recordPassiveMessage(inbound, displayName);
+      this.coalesceHumanlikeTurn({
+        inbound,
+        triggerMode: intervention.mode,
+        cfg: hlCfg,
+        meta: { ...turnMeta, alreadyRecorded: true },
+      });
+      return;
+    }
+
+    loop.enqueueInbound(inbound, turnMeta);
+  }
+
+  private runTrackedHumanlike(fn: () => Promise<void>): Promise<void> {
+    const p = fn().catch(err => {
+      process.stderr.write(`[susuro:humanlike] turn error: ${err instanceof Error ? err.message : String(err)}\n`);
+    });
+    this.activeHumanlikeTurns.add(p);
+    void p.finally(() => {
+      this.activeHumanlikeTurns.delete(p);
+    });
+    return p;
+  }
+
+  private coalesceHumanlikeTurn(params: {
+    readonly inbound: QQInbound;
+    readonly triggerMode: TriggerMode | 'peek_hot_chat';
+    readonly meta: InboundTurnMeta;
+    readonly cfg: HumanlikeConfig;
+  }): void {
+    const scopeId = params.inbound.groupId;
+    const baseWindow = params.triggerMode === 'explicit'
+      ? Math.min(1200, params.cfg.coalesceWindowMs)
+      : params.cfg.coalesceWindowMs;
+
+    if (baseWindow <= 0) {
+      void this.runTrackedHumanlike(() => this.executeHumanlikeTurn(params.inbound, params.triggerMode, params.meta, params.cfg));
+      return;
+    }
+
+    const now = Date.now();
+    const existing = this.coalescePending.get(scopeId);
+    const firstEnqueuedAt = existing?.firstEnqueuedAt ?? now;
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+
+    // Keep stronger trigger priority (explicit beats proactive/reactive)
+    const shouldReplaceTrigger = !existing
+      || params.triggerMode === 'explicit'
+      || existing.triggerMode !== 'explicit';
+
+    const chosenInbound = shouldReplaceTrigger ? params.inbound : existing!.inbound;
+    const chosenMode = shouldReplaceTrigger ? params.triggerMode : existing!.triggerMode;
+    const chosenMeta = shouldReplaceTrigger ? params.meta : existing!.meta;
+
+    const remainingCap = Math.max(0, params.cfg.coalesceMaxWaitMs - (now - firstEnqueuedAt));
+    const delayMs = Math.min(baseWindow, remainingCap);
+
+    const timer = setTimeout(() => {
+      this.coalescePending.delete(scopeId);
+      if (this.sendLifetime.signal.aborted) return;
+      void this.runTrackedHumanlike(() => this.executeHumanlikeTurn(chosenInbound, chosenMode, chosenMeta, params.cfg));
+    }, delayMs);
+    timer.unref?.();
+
+    this.coalescePending.set(scopeId, {
+      timer,
+      firstEnqueuedAt,
+      inbound: chosenInbound,
+      triggerMode: chosenMode,
+      meta: chosenMeta,
+      cfg: params.cfg,
+    });
+  }
+
+  private async executeHumanlikeTurn(
+    inbound: QQInbound,
+    triggerMode: TriggerMode | 'peek_hot_chat',
+    meta: InboundTurnMeta,
+    cfg: HumanlikeConfig,
+  ): Promise<void> {
+    if (!this.humanlike || this.sendLifetime.signal.aborted) return;
+    const scopeId = inbound.groupId;
+    const mapper = this.contextStore.getMapper(scopeId);
+    const activity = this.awareness.getActivityMetrics(scopeId, inbound.ts);
+    const hasAttachments = Boolean(
+      (inbound.images && inbound.images.length > 0)
+      || (inbound.audios && inbound.audios.length > 0)
+      || (inbound.files && inbound.files.length > 0)
+      || (meta.assetRefs && meta.assetRefs.length > 0),
+    );
+
+    const plan = await this.humanlike.planTurn({
+      scopeId,
+      inbound,
+      triggerMode,
+      config: cfg,
+      activity,
+      mapper,
+      now: Date.now(),
+      hasAttachments,
+      allowSilentSkip: meta.allowSilentSkip,
+      nameMention: meta.nameMention,
+    });
+
+    if (this.sendLifetime.signal.aborted) return;
+
+    if (plan.effort === 'L0') {
+      this.humanlike.logDecision({ cfg, scopeId, plan, bypass: 'l0_drop' });
+      return;
+    }
+
+    const isProactive = triggerMode === 'ambient' || triggerMode === 'peek_hot_chat';
+    if (plan.effort === 'L1' && plan.l1Candidate) {
+      this.humanlike.logDecision({ cfg, scopeId, plan, bypass: 'l1_pool' });
+      const sentId = await this.sendReply(scopeId, plan.l1Candidate, undefined, plan, isProactive);
+      if (sentId) {
+        this.awareness.recordBotReply(scopeId, sentId, inbound.userId, plan.l1Candidate);
+        this.loops.get(scopeId)?.context.appendAssistant(plan.l1Candidate, sentId, cfg.botName);
+      }
+      return;
+    }
+
+    if (plan.effort === 'L2' && plan.canUseFastReply) {
+      const effectiveGroup = this.configService.getEffectiveGroupConfig(scopeId);
+      const speaker = meta.actor?.displayName ?? mapper.toUserRef(inbound.userId);
+      const fastText = await this.humanlike.tryFastReply({
+        scopeId,
+        plan,
+        cfg,
+        gatewayModels: this.configService.get().gatewayModels,
+        triggerSpeaker: speaker,
+        triggerText: inbound.directText || inbound.text,
+        allowSilentSkip: Boolean(meta.allowSilentSkip),
+        persona: effectiveGroup.persona,
+        mapper,
+      });
+      if (this.sendLifetime.signal.aborted) return;
+      if (fastText === 'NO_REPLY') {
+        this.humanlike.logDecision({ cfg, scopeId, plan, bypass: 'l0_drop', note: 'fast_reply_no_reply' });
+        return;
+      }
+      if (fastText) {
+        this.humanlike.logDecision({ cfg, scopeId, plan, bypass: 'l2_fast_reply' });
+        const sentId = await this.sendReply(scopeId, fastText, undefined, plan, isProactive);
+        if (sentId) {
+          this.awareness.recordBotReply(scopeId, sentId, inbound.userId, fastText);
+          this.loops.get(scopeId)?.context.appendAssistant(fastText, sentId, cfg.botName);
+        }
+        return;
+      }
+    }
+
+    this.humanlike.logDecision({ cfg, scopeId, plan, bypass: 'none' });
+    this.getOrCreateLoop(scopeId).enqueueInbound(inbound, {
+      ...meta,
+      alreadyRecorded: true,
+      humanlikeContext: {
+        enabled: true,
+        botName: cfg.botName,
+        effort: plan.effort,
+        styleId: plan.style.id,
+        stateFacts: plan.stateFacts,
+        fewShotSection: plan.fewShotSection,
+        seed: plan.seed,
+      },
     });
   }
 
@@ -521,10 +762,16 @@ export class AcpBridge {
     messageId?: string,
     replyToMsgId?: string,
     targetUserId = 0,
+    isProactive = false,
   ): void {
+    const hlCfg = this.configService.getEffectiveGroupConfig(scopeId).humanlike;
+    const botLabel = hlCfg.enabled ? hlCfg.botName : 'Susuro(Bot)';
     this.contextStore.recordBotOutbound(scopeId, text, messageId, replyToMsgId);
     this.awareness.recordBotReply(scopeId, messageId, targetUserId, text);
-    this.loops.get(scopeId)?.context.appendAssistant(text, messageId);
+    this.loops.get(scopeId)?.context.appendAssistant(text, messageId, botLabel);
+    if (hlCfg.enabled && this.humanlike) {
+      this.humanlike.recordBotSent(scopeId, text, hlCfg, isProactive);
+    }
   }
 
   private async sendMessageWithPacing(
@@ -532,6 +779,7 @@ export class AcpBridge {
     action: QQAction,
     segments: readonly QQSendSegment[],
     canSend?: () => boolean,
+    planSeed?: string,
   ): Promise<QQActionResult> {
     const text = segments.map(segment => segment.type === 'text' ? String(segment.data.text ?? '') : '').join('');
     const chars = countVisibleChars(text);
@@ -539,11 +787,16 @@ export class AcpBridge {
       return this.onebot.send(scopeId, action);
     }
 
+    const hlCfg = this.configService.getEffectiveGroupConfig(scopeId).humanlike;
+    const pauseMs = hlCfg.enabled && this.humanlike
+      ? this.humanlike.computeTypingDelayMs(scopeId, chars, hlCfg, planSeed)
+      : TEXT_SEND_PAUSE_MS + Math.ceil(chars * 1000 / TYPING_CHARS_PER_SECOND);
+
     const { signal } = this.sendLifetime;
     const previous = this.textSendQueues.get(scopeId) ?? Promise.resolve();
     const sending = previous.then(async () => {
       signal.throwIfAborted();
-      await this.waitBeforeTextSend(TEXT_SEND_PAUSE_MS + Math.ceil(chars * 1000 / TYPING_CHARS_PER_SECOND), signal);
+      await this.waitBeforeTextSend(pauseMs, signal);
       if (canSend && !canSend()) throw new Error('定时提醒已停用、取消或过期');
       return this.onebot.send(scopeId, action, signal);
     });
@@ -568,16 +821,82 @@ export class AcpBridge {
     const target = this.resolveOneBotTarget(params.scopeId);
     if (!target) return { sent: false, reason: 'invalid_scope' };
 
+    let effectiveSegments = params.segments;
+    let effectiveSummaryText = params.summaryText;
     const outboundAction = target.isPrivate ? 'send_private_msg' : 'send_group_msg';
+    const hlCfg = this.configService.getEffectiveGroupConfig(params.scopeId).humanlike;
+    const isPlainTextOnly = params.segments.length > 0 && params.segments.every(seg => seg.type === 'text');
+    if (
+      !params.canSend
+      && !target.isPrivate
+      && hlCfg.enabled
+      && hlCfg.postprocessEnabled
+      && this.humanlike
+      && isPlainTextOnly
+    ) {
+      const joined = params.segments.map(seg => String(seg.data.text ?? '')).join('');
+      const processedParts = this.humanlike.postProcessText({
+        scopeId: params.scopeId,
+        text: joined,
+        cfg: hlCfg,
+        allowDestructiveTransforms: true,
+      });
+      if (processedParts.length > 1) {
+        let firstMsgId: string | undefined;
+        let lastReason: string | undefined;
+        for (let i = 0; i < processedParts.length; i++) {
+          const partText = processedParts[i]!;
+          const partSegs: QQSendSegment[] = [];
+          if (i === 0 && params.replyToMsgId) {
+            partSegs.push({ type: 'reply', data: { id: params.replyToMsgId } });
+          }
+          partSegs.push({ type: 'text', data: { text: partText } });
+          const verdict = this.firewall.inspectOutbound({
+            scopeId: params.scopeId,
+            action: outboundAction,
+            text: partText,
+            segments: partSegs,
+          });
+          if (!verdict.allowed) {
+            lastReason = `firewall_${verdict.reason}`;
+            continue;
+          }
+          const finalSegs = verdict.segments;
+          if (!finalSegs?.some(seg => seg.type !== 'reply')) continue;
+          const receipt = await this.sendMessageWithPacing(params.scopeId, {
+            action: 'send_group_msg',
+            params: { group_id: target.groupId, message: finalSegs },
+          }, finalSegs);
+          if (receipt.outcome === 'confirmed') {
+            if (!firstMsgId) firstMsgId = receipt.messageId;
+            this.recordBotMessageEverywhere(
+              params.scopeId,
+              this.contextStore.getMapper(params.scopeId).sanitizeText(verdict.text),
+              receipt.messageId,
+              i === 0 ? params.replyToMsgId : undefined,
+              params.targetUserId ?? 0,
+            );
+          } else {
+            lastReason = `onebot_${receipt.outcome}`;
+          }
+        }
+        return firstMsgId ? { sent: true, messageId: firstMsgId } : { sent: false, reason: lastReason ?? 'empty_payload' };
+      }
+      if (processedParts.length === 1) {
+        effectiveSegments = [{ type: 'text', data: { text: processedParts[0]! } }];
+        effectiveSummaryText = processedParts[0]!;
+      }
+    }
+
     const segments: QQSendSegment[] = [];
     if (!target.isPrivate && params.replyToMsgId) {
       segments.push({ type: 'reply', data: { id: params.replyToMsgId } });
     }
-    segments.push(...params.segments);
+    segments.push(...effectiveSegments);
     const outVerdict = this.firewall.inspectOutbound({
       scopeId: params.scopeId,
       action: outboundAction,
-      text: params.summaryText,
+      text: effectiveSummaryText,
       segments,
     });
     if (!outVerdict.allowed) {
@@ -790,12 +1109,30 @@ export class AcpBridge {
     scopeId: string,
     text: string,
     replyToMessageId?: string,
+    plan?: HumanlikeTurnPlan,
+    isProactive = false,
   ): Promise<string | undefined> {
     const outboundAction = scopeId.startsWith('private:') ? 'send_private_msg' : 'send_group_msg';
+    const hlCfg = this.configService.getEffectiveGroupConfig(scopeId).humanlike;
+    let candidateText = text;
+    if (hlCfg.enabled && hlCfg.postprocessEnabled && this.humanlike && !scopeId.startsWith('private:')) {
+      const parts = this.humanlike.postProcessText({
+        scopeId,
+        text,
+        cfg: hlCfg,
+        seed: plan?.seed,
+        styleId: plan?.style.id,
+        effort: plan?.effort,
+        allowDestructiveTransforms: plan?.effort !== 'L1',
+      });
+      if (parts.length === 0) return undefined;
+      candidateText = parts.join('\n');
+    }
+
     const outVerdict = this.firewall.inspectOutbound({
       scopeId,
       action: outboundAction,
-      text,
+      text: candidateText,
     });
     if (!outVerdict.allowed) {
       process.stderr.write(
@@ -805,7 +1142,9 @@ export class AcpBridge {
     }
 
     const replyMaxChars = this.configService.get().bridge.replyMaxChars;
-    const chunks = splitMessageChunks(outVerdict.text, replyMaxChars);
+    const chunks = (hlCfg.enabled && hlCfg.postprocessEnabled && outVerdict.text.includes('\n') && outVerdict.text.length <= replyMaxChars)
+      ? outVerdict.text.split('\n').map(line => line.trim()).filter(Boolean)
+      : splitMessageChunks(outVerdict.text, replyMaxChars);
     let firstSentId: string | undefined;
 
     for (let i = 0; i < chunks.length; i++) {
@@ -824,14 +1163,14 @@ export class AcpBridge {
           result = await this.sendMessageWithPacing(scopeId, {
             action: 'send_private_msg',
             params: { user_id: userId, message: segments },
-          }, segments);
+          }, segments, undefined, plan?.seed);
         } else {
           const groupId = positiveId(scopeId);
           if (!groupId) return firstSentId;
           result = await this.sendMessageWithPacing(scopeId, {
             action: 'send_group_msg',
             params: { group_id: groupId, message: segments },
-          }, segments);
+          }, segments, undefined, plan?.seed);
         }
 
         if (i === 0 && result.outcome === 'confirmed') {
@@ -853,6 +1192,9 @@ export class AcpBridge {
 
     if (firstSentId) {
       this.contextStore.recordBotOutbound(scopeId, outVerdict.text, firstSentId, replyToMessageId);
+      if (hlCfg.enabled && this.humanlike) {
+        this.humanlike.recordBotSent(scopeId, outVerdict.text, hlCfg, isProactive);
+      }
     }
     return firstSentId;
   }

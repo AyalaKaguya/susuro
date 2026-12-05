@@ -16,6 +16,7 @@ import type { OpaqueIdMapper } from './opaque-ids.js';
 import type { ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import { resolveGroupPromptMentions } from './reply-format.js';
 import type { MemoryRecallFocus } from '../infra/memory/people.js';
+import type { EffortLevel, StyleClusterId } from '../infra/humanlike/types.js';
 
 export type ReplySender = (
   scopeId: string,
@@ -72,6 +73,15 @@ export interface InboundTurnMeta {
   readonly assetRefs?: readonly string[];
   readonly spokenTrigger?: boolean;
   readonly alreadyRecorded?: boolean;
+  readonly humanlikeContext?: {
+    readonly enabled: boolean;
+    readonly botName: string;
+    readonly effort: EffortLevel;
+    readonly styleId: StyleClusterId;
+    readonly stateFacts: string;
+    readonly fewShotSection?: string;
+    readonly seed: string;
+  };
 }
 
 export interface LoopStatus {
@@ -92,6 +102,7 @@ interface PrimarySessionState {
   busy: boolean;
   systemInjected: boolean;
   lastMemorySection?: string;
+  lastStyleClusterId?: StyleClusterId;
 }
 
 type SessionModelOptions = Pick<AcpSessionCreateOptions, 'model' | 'reasoningEffort'>;
@@ -618,6 +629,19 @@ export class ConversationLoop {
         }).slice(0, 4);
       })(),
       spokenTrigger: meta.spokenTrigger,
+      humanlike: meta.humanlikeContext
+        ? {
+            enabled: meta.humanlikeContext.enabled,
+            botName: meta.humanlikeContext.botName,
+            stateFacts: meta.humanlikeContext.stateFacts,
+            effort: meta.humanlikeContext.effort,
+            fewShotSection: (
+              isNewSession || !isPrimary || this.primarySession?.lastStyleClusterId !== meta.humanlikeContext.styleId
+            )
+              ? meta.humanlikeContext.fewShotSection
+              : undefined,
+          }
+        : undefined,
     });
 
     if (isPrimary && this.primarySession) {
@@ -627,6 +651,9 @@ export class ConversationLoop {
       this.primarySession.lastUsedAt = Date.now();
       if (recalledMemory) {
         this.primarySession.lastMemorySection = recalledMemory;
+      }
+      if (meta.humanlikeContext?.styleId) {
+        this.primarySession.lastStyleClusterId = meta.humanlikeContext.styleId;
       }
       this.context.markPrimaryDeliveredUpTo(maxSeqIncluded);
     }

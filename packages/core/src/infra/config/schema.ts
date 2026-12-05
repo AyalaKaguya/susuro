@@ -109,6 +109,7 @@ const GatewayTtsSchema = z.object({
 
 export const GatewayModelTomlSchema = z.object({
   decision: GatewayModelSelectionSchema.optional(),
+  fast_reply: GatewayModelSelectionSchema.optional(),
   bert: GatewayModelSelectionSchema.optional(),
   memory: GatewayModelSelectionSchema.optional(),
   vision: GatewayModelSelectionSchema.optional(),
@@ -116,7 +117,7 @@ export const GatewayModelTomlSchema = z.object({
   tts: GatewayTtsSchema.optional(),
   providers: z.record(GatewayProviderIdSchema, GatewayProviderSchema).optional(),
 }).strict().superRefine((config, context) => {
-  for (const role of ['decision', 'bert', 'memory', 'vision'] as const) {
+  for (const role of ['decision', 'fast_reply', 'bert', 'memory', 'vision'] as const) {
     const model = config[role];
     if (model && !Object.hasOwn(config.providers ?? {}, model.provider)) {
       context.addIssue({ code: 'custom', path: [role, 'provider'], message: 'Provider is not configured' });
@@ -224,6 +225,30 @@ const AwarenessTomlSchema = z.object({
   persona_wake_words: PersonaWakeWordsSchema.optional(),
 }).strict();
 
+const HumanlikeTomlSchema = z.object({
+  enabled: z.boolean().optional(),
+  coalesce_window_ms: z.number().int().min(0).max(30_000).optional(),
+  coalesce_max_wait_ms: z.number().int().min(0).max(60_000).optional(),
+  typing_base_pause_ms: z.number().int().min(0).max(30_000).optional(),
+  typing_jitter_ratio: z.number().min(0).max(0.8).optional(),
+  effort_bypass_enabled: z.boolean().optional(),
+  l2_fast_model_enabled: z.boolean().optional(),
+  postprocess_enabled: z.boolean().optional(),
+  strip_trailing_period: z.boolean().optional(),
+  typo_rate: z.number().min(0).max(0.1).optional(),
+  few_shot_enabled: z.boolean().optional(),
+  few_shot_count: z.number().int().min(0).max(12).optional(),
+  proactive_peek_enabled: z.boolean().optional(),
+  peek_heat_enter: z.number().int().min(2).max(500).optional(),
+  peek_heat_exit: z.number().int().min(1).max(500).optional(),
+  proactive_daily_budget: z.number().int().min(0).max(100).optional(),
+  proactive_cooldown_ms: z.number().int().min(10_000).max(86_400_000).optional(),
+  decision_log_enabled: z.boolean().optional(),
+  timezone_offset_hours: z.number().int().min(-12).max(14).optional(),
+  bot_name: z.string().trim().min(1).max(32).optional(),
+  l1_phrases: z.array(z.string().trim().min(1).max(64)).max(100).optional(),
+}).strict();
+
 const SandboxTomlSchema = z.object({
   root_dir: z.string().min(1).optional(),
   executor: SandboxExecutorTypeSchema.optional(),
@@ -311,6 +336,7 @@ const GroupOverrideTomlSchema = z.object({
   read_only: z.boolean().optional(),
   persona: z.string().min(1).optional(),
   awareness: AwarenessTomlSchema.optional(),
+  humanlike: HumanlikeTomlSchema.optional(),
   permissions: PermissionsTomlSchema.omit({ audit_enabled: true, audit_dir: true }).optional(),
   sandbox: SandboxTomlSchema.omit({ root_dir: true }).optional(),
   firewall: FirewallTomlSchema.optional(),
@@ -327,6 +353,7 @@ export const TomlConfigSchema = z.object({
   bridge: BridgeTomlSchema.optional(),
   permissions: PermissionsTomlSchema.optional(),
   awareness: AwarenessTomlSchema.optional(),
+  humanlike: HumanlikeTomlSchema.optional(),
   sandbox: SandboxTomlSchema.optional(),
   firewall: FirewallTomlSchema.optional(),
   groups: z.record(z.string().min(1), GroupOverrideTomlSchema).optional(),
@@ -437,6 +464,30 @@ export interface PersonaWakeWord {
   readonly persona: string;
 }
 
+export interface HumanlikeConfig {
+  readonly enabled: boolean;
+  readonly coalesceWindowMs: number;
+  readonly coalesceMaxWaitMs: number;
+  readonly typingBasePauseMs: number;
+  readonly typingJitterRatio: number;
+  readonly effortBypassEnabled: boolean;
+  readonly l2FastModelEnabled: boolean;
+  readonly postprocessEnabled: boolean;
+  readonly stripTrailingPeriod: boolean;
+  readonly typoRate: number;
+  readonly fewShotEnabled: boolean;
+  readonly fewShotCount: number;
+  readonly proactivePeekEnabled: boolean;
+  readonly peekHeatEnter: number;
+  readonly peekHeatExit: number;
+  readonly proactiveDailyBudget: number;
+  readonly proactiveCooldownMs: number;
+  readonly decisionLogEnabled: boolean;
+  readonly timezoneOffsetHours: number;
+  readonly botName: string;
+  readonly l1Phrases: readonly string[];
+}
+
 export interface SandboxConfig {
   readonly rootDir: string;
   readonly executor: SandboxExecutorType;
@@ -517,6 +568,7 @@ export interface GroupOverrideConfig {
   readonly readOnly?: boolean;
   readonly persona?: string;
   readonly awareness?: Partial<AwarenessConfig>;
+  readonly humanlike?: Partial<HumanlikeConfig>;
   readonly permissions?: {
     readonly rateLimit?: Partial<RateLimitConfig>;
     readonly roles?: Partial<Record<RoleName, Partial<RolePolicy>>>;
@@ -539,6 +591,7 @@ export interface SusuroConfig {
   readonly bridge: BridgeConfig;
   readonly permissions: PermissionsConfig;
   readonly awareness: AwarenessConfig;
+  readonly humanlike: HumanlikeConfig;
   readonly sandbox: SandboxConfig;
   readonly firewall: FirewallConfig;
   readonly groups: Readonly<Record<string, GroupOverrideConfig>>;
@@ -549,6 +602,7 @@ export interface EffectiveGroupConfig {
   readonly readOnly: boolean;
   readonly persona?: string;
   readonly awareness: AwarenessConfig;
+  readonly humanlike: HumanlikeConfig;
   readonly permissions: PermissionsConfig;
   readonly sandbox: SandboxConfig;
   readonly firewall: FirewallConfig;

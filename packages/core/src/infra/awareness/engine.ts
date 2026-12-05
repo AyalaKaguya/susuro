@@ -898,6 +898,30 @@ export class AwarenessEngine {
     await this.roster.ensureFresh(scopeId, false, now);
   }
 
+  /**
+   * Read-only view of recent non-recalled human messages for few-shot sampling.
+   */
+  getRecentHumanMessages(
+    scopeId: string,
+    limit = 60,
+  ): Array<{ readonly userId: number; readonly displayName?: string; readonly text: string; readonly ts: number }> {
+    const state = this.states.get(scopeId);
+    if (!state || state.timeline.length === 0) return [];
+    const out: Array<{ readonly userId: number; readonly displayName?: string; readonly text: string; readonly ts: number }> = [];
+    for (let i = state.timeline.length - 1; i >= 0 && out.length < limit; i--) {
+      const item = state.timeline[i]!;
+      if (item.kind !== 'message' || item.isBot || item.recalled || !item.text.trim()) continue;
+      out.push({
+        userId: item.userId,
+        displayName: this.resolveMemberName(scopeId, item.userId, item.senderLabelHint, false),
+        text: item.text,
+        ts: item.ts,
+      });
+    }
+    out.reverse();
+    return out;
+  }
+
   getActivityMetrics(scopeId: string, now = Date.now()): ActivityMetrics {
     const state = this.getState(scopeId);
     const effective = this.configProvider.getEffectiveGroupConfig(scopeId).awareness;

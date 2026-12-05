@@ -1,6 +1,7 @@
 import type { AcpToolCallInfo } from '../acp/client.js';
 import type { BridgeConfig } from '../config.js';
 import type { WakeWordMatch } from '../infra/awareness/types.js';
+import type { EffortLevel } from '../infra/humanlike/types.js';
 import type { QQInbound } from '../onebot/protocol.js';
 import { replaceFaceIdsInText } from '../onebot/qq-faces.js';
 import type { OpaqueIdMapper } from './opaque-ids.js';
@@ -12,6 +13,13 @@ const REPLY_STYLE_GUIDANCE = [
   '2. 严禁使用任何 Markdown 符号（如 **粗体**、*斜体*、# 标题、`代码块`、[文本](链接)、无序列表 -/*、引用 >、表格 | 等），一律输出自然纯文本。',
   '3. 严禁主动发送链接/URL：除非群友明确主动要求提供链接、来源网址或访问地址，否则不要附带任何链接。',
   '4. 像真人群友一样说话：口语短句直奔重点，拒绝“首先/其次/综上所述/希望帮到你”等 AI 客服腔与多余客套，先给结论再按需展开。',
+].join('\n');
+
+const HUMANLIKE_STYLE_GUIDANCE = [
+  '[群聊习惯]',
+  '1. 单条 send_message 上限 100 字；简短聊天一两句话说完，长说明用 send_forward_bundle。',
+  '2. 全程纯文本，禁止 Markdown 符号与无要求的外链。',
+  '3. 顺着群友语境和自己的当前状态直接接话，不要用客服腔。',
 ].join('\n');
 
 const GROUP_CONTEXT_LOOKBACK = 8;
@@ -107,11 +115,11 @@ export class ContextBuffer {
     });
   }
 
-  appendAssistant(text: string, messageId?: string): ContextMessage {
+  appendAssistant(text: string, messageId?: string, botDisplayName = 'Susuro(Bot)'): ContextMessage {
     return this.push({
       messageId,
       userId: this.botId,
-      displayName: 'Susuro(Bot)',
+      displayName: botDisplayName,
       role: 'assistant',
       text,
       ts: Date.now(),
@@ -165,10 +173,10 @@ export class ContextBuffer {
     return undefined;
   }
 
-  private formatLine(msg: ContextMessage): string {
+  private formatLine(msg: ContextMessage, botDisplayName?: string): string {
     const userRef = this.mapper?.toUserRef(msg.userId);
     const speaker = msg.role === 'assistant'
-      ? (msg.displayName ?? 'Susuro(Bot)')
+      ? (botDisplayName ?? msg.displayName ?? 'Susuro(Bot)')
       : msg.displayName
         ? (userRef ? `${msg.displayName}(${userRef})` : msg.displayName)
         : (userRef ?? `QQ:${msg.userId}`);
@@ -271,19 +279,34 @@ export class ContextBuffer {
       audioContext?: readonly unknown[];
       imageContext?: readonly unknown[];
       spokenTrigger?: boolean;
+      humanlike?: {
+        readonly enabled: boolean;
+        readonly botName?: string;
+        readonly stateFacts?: string;
+        readonly fewShotSection?: string;
+        readonly effort?: EffortLevel;
+      };
     },
   ): { prompt: string; maxSeqIncluded: number } {
     this.mapper?.registerSensitiveUserIds([inbound.userId, inbound.botId, ...inbound.mentionedUserIds]);
     this.mapper?.registerSensitiveMessageIds([inbound.messageId, inbound.replyToMsgId].filter((id): id is string => Boolean(id)));
     const userRef = this.mapper?.toUserRef(inbound.userId);
     const msgRef = this.mapper && inbound.messageId ? this.mapper.toMsgRef(inbound.messageId) : undefined;
-    const sections: string[] = [REPLY_STYLE_GUIDANCE];
+    const hl = options.humanlike?.enabled ? options.humanlike : undefined;
+    const botLabel = hl?.botName || undefined;
+    const sections: string[] = [hl ? HUMANLIKE_STYLE_GUIDANCE : REPLY_STYLE_GUIDANCE];
     if (options.includeSystem) {
       const systemLines = [this.config.systemPrompt];
       if (options.persona) {
         systemLines.push(`群聊专属人设: ${options.persona}`);
       }
       sections.push(`[系统指令]\n${systemLines.join('\n')}`);
+    }
+    if (hl?.stateFacts) {
+      sections.push(`[当前状态]\n${this.sanitize(hl.stateFacts)}`);
+    }
+    if (hl?.fewShotSection) {
+      sections.push(`[群内近期画风参考]\n${this.sanitize(hl.fewShotSection)}`);
     }
 
     if (options.groupPrompt?.trim()) {
@@ -324,7 +347,7 @@ export class ContextBuffer {
 
     if (historyPool.length > 0) {
       const historyText = trimLinesByChars(
-        historyPool.map(msg => this.formatLine(msg)),
+        historyPool.map(msg => this.formatLine(msg, botLabel)),
         this.config.contextMaxChars,
       );
       if (historyText) {
@@ -353,7 +376,7 @@ export class ContextBuffer {
     const quoteRefTag = quoted?.messageId && this.mapper ? ` ${this.mapper.toMsgRef(quoted.messageId)}` : '';
     const quoteSpeaker = quoted
       ? quoted.role === 'assistant'
-        ? 'Susuro(Bot)'
+        ? (botLabel ?? 'Susuro(Bot)')
         : quoted.displayName
           ? (this.mapper ? `${quoted.displayName}(${this.mapper.toUserRef(quoted.userId)})` : quoted.displayName)
           : (this.mapper ? this.mapper.toUserRef(quoted.userId) : `QQ:${quoted.userId}`)

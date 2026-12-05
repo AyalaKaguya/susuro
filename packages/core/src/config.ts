@@ -22,6 +22,7 @@ export {
   type FirewallConfig,
   type GatewayModelConfig,
   type GroupOverrideConfig,
+  type HumanlikeConfig,
   type InboundKind,
   type InboundOversizeAction,
   type PersonaWakeWord,

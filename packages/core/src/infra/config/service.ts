@@ -15,6 +15,7 @@ import {
   type EffectiveGroupConfig,
   type FirewallConfig,
   type GroupOverrideConfig,
+  type HumanlikeConfig,
   type PermissionsConfig,
   type RoleName,
   type RolePolicy,
@@ -144,6 +145,47 @@ function mapAwarenessSection(raw?: NonNullable<TomlConfig['awareness']>): Partia
     ...(raw.persona_wake_words !== undefined
       ? { personaWakeWords: Object.freeze(raw.persona_wake_words.map(entry => Object.freeze(entry))) }
       : {}),
+  };
+}
+
+export const DEFAULT_HUMANLIKE_L1_PHRASES: readonly string[] = Object.freeze([
+  '哈哈',
+  '草',
+  '6',
+  '确实',
+  '啊这',
+  '笑死',
+  '好家伙',
+  '懂了',
+  '[表情:doge]',
+  '[表情:吃瓜]',
+  '[表情:捂脸]',
+]);
+
+function mapHumanlikeSection(raw?: NonNullable<TomlConfig['humanlike']>): Partial<HumanlikeConfig> {
+  if (!raw) return {};
+  return {
+    ...(raw.enabled !== undefined ? { enabled: raw.enabled } : {}),
+    ...(raw.coalesce_window_ms !== undefined ? { coalesceWindowMs: raw.coalesce_window_ms } : {}),
+    ...(raw.coalesce_max_wait_ms !== undefined ? { coalesceMaxWaitMs: raw.coalesce_max_wait_ms } : {}),
+    ...(raw.typing_base_pause_ms !== undefined ? { typingBasePauseMs: raw.typing_base_pause_ms } : {}),
+    ...(raw.typing_jitter_ratio !== undefined ? { typingJitterRatio: raw.typing_jitter_ratio } : {}),
+    ...(raw.effort_bypass_enabled !== undefined ? { effortBypassEnabled: raw.effort_bypass_enabled } : {}),
+    ...(raw.l2_fast_model_enabled !== undefined ? { l2FastModelEnabled: raw.l2_fast_model_enabled } : {}),
+    ...(raw.postprocess_enabled !== undefined ? { postprocessEnabled: raw.postprocess_enabled } : {}),
+    ...(raw.strip_trailing_period !== undefined ? { stripTrailingPeriod: raw.strip_trailing_period } : {}),
+    ...(raw.typo_rate !== undefined ? { typoRate: raw.typo_rate } : {}),
+    ...(raw.few_shot_enabled !== undefined ? { fewShotEnabled: raw.few_shot_enabled } : {}),
+    ...(raw.few_shot_count !== undefined ? { fewShotCount: raw.few_shot_count } : {}),
+    ...(raw.proactive_peek_enabled !== undefined ? { proactivePeekEnabled: raw.proactive_peek_enabled } : {}),
+    ...(raw.peek_heat_enter !== undefined ? { peekHeatEnter: raw.peek_heat_enter } : {}),
+    ...(raw.peek_heat_exit !== undefined ? { peekHeatExit: raw.peek_heat_exit } : {}),
+    ...(raw.proactive_daily_budget !== undefined ? { proactiveDailyBudget: raw.proactive_daily_budget } : {}),
+    ...(raw.proactive_cooldown_ms !== undefined ? { proactiveCooldownMs: raw.proactive_cooldown_ms } : {}),
+    ...(raw.decision_log_enabled !== undefined ? { decisionLogEnabled: raw.decision_log_enabled } : {}),
+    ...(raw.timezone_offset_hours !== undefined ? { timezoneOffsetHours: raw.timezone_offset_hours } : {}),
+    ...(raw.bot_name !== undefined ? { botName: raw.bot_name } : {}),
+    ...(raw.l1_phrases !== undefined ? { l1Phrases: Object.freeze([...raw.l1_phrases]) } : {}),
   };
 }
 
@@ -393,6 +435,31 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     ...mapAwarenessSection(toml.awareness),
   });
 
+  const humanlike: HumanlikeConfig = Object.freeze({
+    enabled: false,
+    coalesceWindowMs: 2800,
+    coalesceMaxWaitMs: 6000,
+    typingBasePauseMs: 2400,
+    typingJitterRatio: 0.35,
+    effortBypassEnabled: true,
+    l2FastModelEnabled: true,
+    postprocessEnabled: true,
+    stripTrailingPeriod: true,
+    typoRate: 0.02,
+    fewShotEnabled: true,
+    fewShotCount: 6,
+    proactivePeekEnabled: false,
+    peekHeatEnter: 8,
+    peekHeatExit: 4,
+    proactiveDailyBudget: 6,
+    proactiveCooldownMs: 1_800_000,
+    decisionLogEnabled: true,
+    timezoneOffsetHours: 8,
+    botName: '苏苏洛',
+    l1Phrases: DEFAULT_HUMANLIKE_L1_PHRASES,
+    ...mapHumanlikeSection(toml.humanlike),
+  });
+
   const sandbox: SandboxConfig = Object.freeze({
     rootDir: path.resolve(baseDir, toml.sandbox?.root_dir ?? defaults.sandboxRootDir),
     executor: toml.sandbox?.executor ?? 'none',
@@ -510,6 +577,7 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
         ...(rawGroup.read_only !== undefined ? { readOnly: rawGroup.read_only } : {}),
         ...(rawGroup.persona !== undefined ? { persona: rawGroup.persona } : {}),
         ...(rawGroup.awareness ? { awareness: mapAwarenessSection(rawGroup.awareness) } : {}),
+        ...(rawGroup.humanlike ? { humanlike: mapHumanlikeSection(rawGroup.humanlike) } : {}),
         ...(rawGroup.permissions
           ? {
               permissions: Object.freeze({
@@ -638,6 +706,7 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     }),
     permissions,
     awareness,
+    humanlike,
     sandbox,
     firewall,
     groups: Object.freeze(groups),
@@ -722,6 +791,11 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
       ...(override?.awareness ?? {}),
     });
 
+    const effectiveHumanlike: HumanlikeConfig = Object.freeze({
+      ...cfg.humanlike,
+      ...(override?.humanlike ?? {}),
+    });
+
     const effectiveSandbox: SandboxConfig = Object.freeze({
       ...cfg.sandbox,
       ...(override?.sandbox ?? {}),
@@ -743,6 +817,7 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
       readOnly,
       persona: override?.persona,
       awareness: effectiveAwareness,
+      humanlike: effectiveHumanlike,
       permissions: effectivePermissions,
       sandbox: effectiveSandbox,
       firewall: effectiveFirewall,
