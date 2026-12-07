@@ -5,10 +5,11 @@ import type { EffortLevel } from '../infra/humanlike/types.js';
 import type { QQInbound } from '../onebot/protocol.js';
 import { replaceFaceIdsInText } from '../onebot/qq-faces.js';
 import type { OpaqueIdMapper } from './opaque-ids.js';
+import { GROUP_SHORT_REPLY_GUIDANCE, QQ_SINGLE_MESSAGE_MAX_CHARS } from './reply-format.js';
 
 const REPLY_STYLE_GUIDANCE = [
   '[回复规则]',
-  '1. 优先简洁口语回话：单条 send_message 正文不得超过 100 字；若内容较多，优先压缩精简，其次拆成多条短句分次发送，或使用 send_forward_bundle 创建合并转发回复容器。',
+  `1. 优先简洁口语回话，单条 send_message 正文不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字。私聊的较长说明可精简、分条发送或用 send_forward_bundle。`,
   '日常对话中，如提供 send_voice_reply 工具，可以用语音简短回复；语音文字请控制在 20 字以下，包含标点。复杂说明使用文字。',
   '2. 严禁使用任何 Markdown 符号（如 **粗体**、*斜体*、# 标题、`代码块`、[文本](链接)、无序列表 -/*、引用 >、表格 | 等），一律输出自然纯文本。',
   '3. 严禁主动发送链接/URL：除非群友明确主动要求提供链接、来源网址或访问地址，否则不要附带任何链接。',
@@ -17,10 +18,12 @@ const REPLY_STYLE_GUIDANCE = [
 
 const HUMANLIKE_STYLE_GUIDANCE = [
   '[群聊习惯]',
-  '1. 单条 send_message 上限 100 字；简短聊天一两句话说完，长说明用 send_forward_bundle。',
+  `1. 单条 send_message 正文不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字。`,
   '2. 全程纯文本，禁止 Markdown 符号与无要求的外链。',
   '3. 顺着群友语境和自己的当前状态直接接话，不要用客服腔。',
 ].join('\n');
+
+const GROUP_MESSAGE_STYLE = `[群聊消息拆分]\n${GROUP_SHORT_REPLY_GUIDANCE} 需要整组阅读的内容可用 send_forward_bundle，完整代码或文档可用 send_file。`;
 
 const GROUP_CONTEXT_LOOKBACK = 8;
 const GROUP_CONTEXT_GUIDANCE = [
@@ -302,6 +305,9 @@ export class ContextBuffer {
       }
       sections.push(`[系统指令]\n${systemLines.join('\n')}`);
     }
+    if (!this.scopeId.startsWith('private:')) {
+      sections.push(GROUP_MESSAGE_STYLE);
+    }
     if (hl?.stateFacts) {
       sections.push(`[当前状态]\n${this.sanitize(hl.stateFacts)}`);
     }
@@ -436,6 +442,9 @@ export class ContextBuffer {
     const sections: string[] = [REPLY_STYLE_GUIDANCE];
     if (includeSystem) {
       sections.push(`[系统指令]\n${this.config.systemPrompt}`);
+    }
+    if (!this.scopeId.startsWith('private:')) {
+      sections.push(GROUP_MESSAGE_STYLE);
     }
     appendWakeContext(sections, input.triggerInbound, input.wakeWord, input.nameMention);
 

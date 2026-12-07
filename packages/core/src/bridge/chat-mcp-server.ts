@@ -11,6 +11,7 @@ import type { MemoryRecallProvider } from './conversation-loop.js';
 import { archiveMessagesToDtos, projectPersonProfile, type PersonMemoryHooks } from './person-memory.js';
 import type { ScheduledTaskHooks, ScheduledTaskSummary, ScheduledTaskWake } from './scheduled-tasks.js';
 import {
+  GROUP_SHORT_REPLY_GUIDANCE,
   QQ_SINGLE_MESSAGE_MAX_CHARS,
   countVisibleChars,
   formatMarkdownKindsZh,
@@ -502,7 +503,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'send_message',
-    description: `向当前会话发送消息（send_message / send_voice_reply / send_forward_bundle / send_file 是发言渠道；不调用发消息工具则代表本轮选择不回复、保持沉默）。规则：1) 优先简洁口语回话，单条 send_message 纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝；确需长回复时请拆成多条短句分次调用 send_message，或改用 send_forward_bundle 回复容器；2) 严禁使用任何 Markdown 符号，工具会自动清理并提示；3) 除非群友明确要求，否则不要主动发送链接。日常聊天默认不要填写 reply_to_msg_ref。`,
+    description: `向当前会话发送一条消息。单条纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝。${GROUP_SHORT_REPLY_GUIDANCE} 全程使用纯文本，Markdown 会被自动清理。除非群友明确要求，否则不要主动发送链接。日常聊天默认不填 reply_to_msg_ref。决定保持沉默时，直接结束本轮。`,
     annotations: OUTBOUND_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -534,7 +535,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'send_forward_bundle',
-    description: '构建并发送一条合并转发批量消息回复容器（用于容纳超过 100 字的长说明、代码块、多条总结或转发已有 msg_ref），最多 30 个节点。同样禁止使用 Markdown 符号（将自动清理为纯文本）且非明确需求不要主动附带链接。',
+    description: '将需要整组阅读的长文、代码或已有 msg_ref 打包成合并转发，最多 30 个节点。普通群聊里的几个要点用 send_message 分条发送。同样禁止使用 Markdown 符号（将自动清理为纯文本）且非明确需求不要主动附带链接。',
     annotations: OUTBOUND_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -1679,8 +1680,11 @@ export class ChatMcpServer {
           const mdSuffix = resolved.markdownStripped
             ? ` 另外检测到并禁止使用 Markdown 符号（${formatMarkdownKindsZh(resolved.detectedMarkdownKinds)}），请一律改用纯文本。`
             : '';
+          const rewriteAdvice = scopeId.startsWith('private:')
+            ? '请精简为短句、按完整意思拆开分次发送，或用 send_forward_bundle 发送完整长文。'
+            : `${GROUP_SHORT_REPLY_GUIDANCE} 需要整组阅读的长文可用 send_forward_bundle。`;
           throw new Error(
-            `单条 send_message 回复正文共 ${resolved.plainTextChars} 字，超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字上限，本次消息未发送。请优先精简为 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字以内的简洁口语回复；如确实需要表达较多内容，请拆成多条短消息分次调用 send_message，或改用 send_forward_bundle 创建回复容器发送。${mdSuffix}`,
+            `单条 send_message 回复正文共 ${resolved.plainTextChars} 字，超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字上限，本次消息未发送。${rewriteAdvice}${mdSuffix}`,
           );
         }
         const sendRes = await this.callbacks.sendSegments({

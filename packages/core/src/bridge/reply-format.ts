@@ -8,6 +8,8 @@ export { countGroupPromptMentions };
 
 export const QQ_SINGLE_MESSAGE_MAX_CHARS = 100;
 
+export const GROUP_SHORT_REPLY_GUIDANCE = '群聊回复有多个要点时，按意思拆成多条短消息。先发结论，再分别发理由、数字或关键限制。每条讲清一个要点，通常 20～40 字，能更短就更短。每条分别调用一次 send_message 并按顺序发送。保留完整句意，数字和单位放在同一条。';
+
 export interface MarkdownStripResult {
   readonly text: string;
   readonly stripped: boolean;

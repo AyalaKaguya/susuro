@@ -78,6 +78,7 @@ test('group turns include nearby messages already delivered to the primary sessi
   const options = { includeSystem: false, fullSnapshot: false };
   const { prompt } = buffer.formatInboundPrompt(question, options);
   const [context, trigger] = prompt.split('[当前触发消息 - 当前群聊]');
+  assert.match(prompt, /\[群聊消息拆分\].*20～40 字/su);
   assert.ok(context?.includes('[本轮上下文判断]'));
   assert.ok(context?.includes('[近期会话上下文 - 当前群聊]'));
   for (const text of [...delivered, latestDiscussion]) {
@@ -88,8 +89,21 @@ test('group turns include nearby messages already delivered to the primary sessi
   assert.ok(trigger?.includes(`内容: ${question.text}`));
 
   const quotedQuestion = { ...question, replyToMsgId: '100' };
-  const quoted = buffer.formatInboundPrompt(quotedQuestion, options).prompt;
+  const quoted = buffer.formatInboundPrompt(quotedQuestion, {
+    ...options,
+    humanlike: { enabled: true },
+  }).prompt;
+  assert.match(quoted, /\[群聊消息拆分\].*20～40 字/su);
   assert.match(quoted, /引用原消息 .*VR 头显选购和体验/u);
+
+  const continued = buffer.formatAsyncContinuation({
+    taskId: 'T1',
+    triggerInbound: question,
+    toolCalls: [],
+    outputText: '',
+    missedSinceDetach: [],
+  }, false);
+  assert.match(continued, /\[群聊消息拆分\].*20～40 字/su);
 });
 
 test('private turns retain incremental history in a reused session', () => {
@@ -106,6 +120,7 @@ test('private turns retain incremental history in a reused session', () => {
   assert.ok(prompt.includes(latest.text));
   assert.ok(!prompt.includes(earlier.text));
   assert.ok(!prompt.includes('[本轮上下文判断]'));
+  assert.ok(!prompt.includes('[群聊消息拆分]'));
 });
 
 test('buildSanitizedCodexConfig preserves provider and strips desktop plugins/hooks/MCPs', () => {

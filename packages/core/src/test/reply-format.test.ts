@@ -174,6 +174,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
     const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
 
     let capturedPrompt = '';
+    let sendToolDescription: string | undefined;
     let rejectLongMsgRes: Record<string, unknown> | undefined;
     let stripMarkdownRes: Record<string, unknown> | undefined;
     let forwardBundleRes: Record<string, unknown> | undefined;
@@ -192,6 +193,9 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       },
       async promptSession(_id: string, text: string): Promise<AcpPromptResult> {
         capturedPrompt = text;
+        const listed = await invokeMcp(mcpUrl, mcpHeaders, 'tools/list', {}, bridge?.chatMcp);
+        const tools = listed.result as { tools?: Array<{ name: string; description: string }> };
+        sendToolDescription = tools.tools?.find(tool => tool.name === 'send_message')?.description;
 
         // 1. Over 100 chars -> rejected, NOT sent
         rejectLongMsgRes = await invokeMcp(mcpUrl, mcpHeaders, 'tools/call', {
@@ -269,6 +273,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       // Prompt contains rules and converted group_prompt without raw QQ IDs
       assert.ok(capturedPrompt.includes('[回复规则]'));
       assert.ok(capturedPrompt.includes('不得超过 100 字'));
+      assert.match(sendToolDescription ?? '', /20～40 字.*分别调用一次 send_message/u);
       assert.ok(capturedPrompt.includes('严禁使用任何 Markdown 符号'));
       assert.ok(capturedPrompt.includes('严禁主动发送链接'));
       assert.ok(capturedPrompt.includes('[群聊特定提示词]'));
@@ -283,6 +288,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       assert.equal(longResult?.isError, true);
       const longErrText = longResult?.content?.[0]?.text ?? '';
       assert.ok(longErrText.includes('100 字上限'));
+      assert.match(longErrText, /20～40 字.*分别调用一次 send_message/u);
       assert.ok(longErrText.includes('send_forward_bundle'));
 
       // 2. Markdown auto-stripped & model notified

@@ -4,10 +4,10 @@ import path from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import {
   DEFAULT_ROLE_POLICIES,
-  DEFAULT_SYSTEM_PROMPT,
   AcpModelTomlSchema,
   TomlConfigSchema,
   defaultBaseDirs,
+  resolveBridgeSystemPrompt,
   toPlainObject,
   type AcpConfig,
   type AwarenessConfig,
@@ -653,7 +653,7 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     }))),
     gatewayModels: Object.freeze(toml.gateway_models ?? {}),
     bridge: Object.freeze({
-      systemPrompt: env.ACP_SYSTEM_PROMPT?.trim() || toml.bridge?.system_prompt || DEFAULT_SYSTEM_PROMPT,
+      systemPrompt: env.ACP_SYSTEM_PROMPT?.trim() || resolveBridgeSystemPrompt(toml.bridge?.system_prompt),
       contextMaxMessages: env.ACP_CONTEXT_MAX_MESSAGES !== undefined
         ? integer('ACP_CONTEXT_MAX_MESSAGES', env.ACP_CONTEXT_MAX_MESSAGES, 1, 200)
         : (toml.bridge?.context_max_messages ?? 20),
