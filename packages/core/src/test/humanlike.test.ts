@@ -14,14 +14,13 @@ import { resolveGatewayRoleEndpoint } from '../infra/gateway/models.js';
 import {
   HumanlikeEngine,
   HumanlikeStateEngine,
-  RecentUtteranceGuard,
   STYLE_PROFILES,
   arbitrateIntention,
   buildDynamicFewShotSection,
   checkPeekHysteresis,
   createSeededRng,
+  pickEffort,
   postprocessReplyText,
-  runFastReply,
 } from '../infra/humanlike/index.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
@@ -43,7 +42,7 @@ class MockOneBot extends EventEmitter {
     };
   }
 
-  isOwnMessage(): boolean {
+  isOwnMessage(_scopeId: string, _messageId: string): boolean {
     return false;
   }
 
@@ -65,8 +64,9 @@ function makeInbound(overrides: Partial<QQInbound> = {}): QQInbound {
     segments: parsed.segments,
     text: parsed.text,
     directText: overrides.directText ?? parsed.directText,
+    replyToMsgId: parsed.replyToMsgId,
     mentionedUserIds: overrides.mentionedUserIds ?? parsed.mentionedUserIds,
-    isAtBot: overrides.isAtBot ?? true,
+    isAtBot: parsed.isAtBot,
     hasForward: false,
     imageCount: 0,
     faceIds: parsed.faceIds,
@@ -84,34 +84,22 @@ test('deterministic RNG produces identical sequence for identical seed', () => {
   assert.deepEqual(seq1, seq2);
 });
 
-test('gateway_models.fast_reply schema validates and falls back to decision', async () => {
+test('retired short reply settings are ignored when loading existing configuration', async () => {
   const parsed = TomlConfigSchema.parse({
     gateway_models: {
       providers: {
         local: { name: 'Local', base_url: 'http://127.0.0.1:18080/v1' },
       },
       decision: { provider: 'local', model: 'decision-mini' },
-      fast_reply: { provider: 'local', model: 'google/gemma-4-E4B-it-qat-q4_0' },
+      fast_reply: { provider: 'removed-provider', model: 'retired-model' },
     },
-    humanlike: {
-      enabled: true,
-      proactive_peek_enabled: true,
-    },
+    humanlike: { enabled: true, l1_phrases: ['草'], l2_fast_model_enabled: true },
+    groups: { '100000001': { humanlike: { l1_phrases: ['6'], l2_fast_model_enabled: false } } },
   });
-  const fast = await resolveGatewayRoleEndpoint(parsed.gateway_models!, 'fast_reply', 'decision');
-  assert.equal(fast?.model, 'google/gemma-4-E4B-it-qat-q4_0');
-
-  const parsedFallback = TomlConfigSchema.parse({
-    gateway_models: {
-      providers: {
-        local: { name: 'Local', base_url: 'http://127.0.0.1:18080/v1' },
-      },
-      decision: { provider: 'local', model: 'decision-mini' },
-    },
-  });
-  const fallback = await resolveGatewayRoleEndpoint(parsedFallback.gateway_models!, 'fast_reply', 'decision');
-  assert.equal(fallback?.model, 'decision-mini');
-  assert.equal(fallback?.resolvedFromRole, 'decision');
+  assert.equal(Object.hasOwn(parsed.gateway_models!, 'fast_reply'), false);
+  assert.deepEqual(parsed.humanlike, { enabled: true });
+  assert.deepEqual(parsed.groups?.['100000001']?.humanlike, {});
+  assert.equal((await resolveGatewayRoleEndpoint(parsed.gateway_models!, 'decision'))?.model, 'decision-mini');
 });
 
 test('state engine tracks frustration feedback and sticky style dwell', () => {
@@ -192,7 +180,31 @@ test('intention engine enforces hysteresis, daily budget, and affinity guardrail
   assert.equal(dec.chosen, null);
 });
 
-test('postprocess removes AI phrasing, trailing periods, protects code/URLs, and guards repetition', () => {
+test('casual effort sampling allows ACP replies and optional silence', () => {
+  const cfg = new ConfigService({
+    baseDir: os.tmpdir(),
+    env: { QQ_BOT_ID: '100000005', ONEBOT_URL: 'ws://127.0.0.1:3001/' },
+  }).get().humanlike;
+  const state = new HumanlikeStateEngine().getOrInit('g1', Date.UTC(2026, 5, 1, 6), 8);
+  const params = {
+    cfg: { ...cfg, effortBypassEnabled: true },
+    state,
+    userKey: 'u1',
+    text: '周末去哪儿？',
+    hasAttachments: false,
+    isPrivate: false,
+  };
+  const sample = (allowSilentSkip: boolean) => new Set(Array.from({ length: 100 }, (_, index) => pickEffort({
+    ...params,
+    allowSilentSkip,
+    rng: () => index / 100,
+  })));
+
+  assert.deepEqual(sample(true), new Set(['L0', 'L2', 'L3']));
+  assert.deepEqual(sample(false), new Set(['L2', 'L3']));
+});
+
+test('postprocess removes AI phrasing and trailing periods while protecting URLs', () => {
   const cfg = {
     ...new ConfigService({
       baseDir: os.tmpdir(),
@@ -222,12 +234,6 @@ test('postprocess removes AI phrasing, trailing periods, protects code/URLs, and
     rng: createSeededRng('pp-url'),
   });
   assert.ok(codeParts.join(' ').includes('https://example.com/a_b_c'));
-
-  const guard = new RecentUtteranceGuard();
-  guard.record('g1', '哈哈');
-  guard.record('g1', '确实');
-  const picked = guard.pickLeastRepeated('g1', ['哈哈', '确实', '6'], createSeededRng('dedup'));
-  assert.equal(picked, '6');
 });
 
 test('dynamic few-shot strictly redacts all real QQ numbers via OpaqueIdMapper', () => {
@@ -247,52 +253,6 @@ test('dynamic few-shot strictly redacts all real QQ numbers via OpaqueIdMapper',
   assert.ok(!section.includes('291837465'));
   assert.ok(!section.includes('869825646'));
   assert.ok(section.includes('u1') || section.includes('u2'));
-});
-
-test('runFastReply returns sanitized short text on success and null on error', async () => {
-  const mapper = new OpaqueIdMapper('869825646', 100000005);
-  let capturedPrompt = '';
-  const okRes = await runFastReply({
-    scopeId: '869825646',
-    botName: '苏苏洛',
-    gatewayModels: {
-      providers: { local: { name: 'Local', base_url: 'http://127.0.0.1:18080/v1' } },
-      fast_reply: { provider: 'local', model: 'google/gemma-4-E4B-it-qat-q4_0' },
-    },
-    stateFacts: '当前状态：精力不错',
-    style: STYLE_PROFILES.casual,
-    recentMessages: [{ userId: 391827364, displayName: '张三', text: '晚上吃火锅', ts: 1000 }],
-    triggerSpeaker: '张三(u1)',
-    triggerText: '去不去',
-    allowSilentSkip: false,
-    mapper,
-    completionFn: async opts => {
-      capturedPrompt = `${opts.systemPrompt}\n${opts.userPrompt}`;
-      return { content: '「走起啊」', rawBody: '{}', durationMs: 4 };
-    },
-  });
-  assert.equal(okRes, '走起啊');
-  assert.ok(!capturedPrompt.includes('391827364'));
-  assert.ok(!capturedPrompt.includes('869825646'));
-
-  const errRes = await runFastReply({
-    scopeId: '869825646',
-    botName: '苏苏洛',
-    gatewayModels: {
-      providers: { local: { name: 'Local', base_url: 'http://127.0.0.1:18080/v1' } },
-      fast_reply: { provider: 'local', model: 'google/gemma-4-E4B-it-qat-q4_0' },
-    },
-    stateFacts: '当前状态：精力不错',
-    style: STYLE_PROFILES.casual,
-    recentMessages: [],
-    triggerSpeaker: '张三(u1)',
-    triggerText: '在吗',
-    allowSilentSkip: false,
-    completionFn: async () => {
-      throw new Error('upstream timeout');
-    },
-  });
-  assert.equal(errRes, null);
 });
 
 test('AcpBridge coalesces burst messages when humanlike enabled and keeps legacy behavior when disabled', async () => {
@@ -370,16 +330,16 @@ enabled = false
     );
     bridge.start();
 
-    // Group 100000001 (humanlike enabled): 3 burst messages coalesce into exactly 1 ACP turn
-    onebot.emit('inbound', makeInbound({ groupId: '100000001', messageId: 'b1', text: '[CQ:at,qq=100000005] 一' }));
-    onebot.emit('inbound', makeInbound({ groupId: '100000001', messageId: 'b2', text: '[CQ:at,qq=100000005] 二' }));
-    onebot.emit('inbound', makeInbound({ groupId: '100000001', messageId: 'b3', text: '[CQ:at,qq=100000005] 三' }));
+    // Group 100000001: 3 wake-word messages coalesce into exactly 1 ACP turn.
+    onebot.emit('inbound', makeInbound({ groupId: '100000001', messageId: 'b1', text: '苏苏洛 一' }));
+    onebot.emit('inbound', makeInbound({ groupId: '100000001', messageId: 'b2', text: '苏苏洛 二' }));
+    onebot.emit('inbound', makeInbound({ groupId: '100000001', messageId: 'b3', text: '苏苏洛 三' }));
     await new Promise(resolve => setTimeout(resolve, 250));
     assert.equal(acpScopes.length, 1);
 
-    // Group 100000002 (humanlike disabled): 2 messages trigger 2 separate ACP turns directly
-    onebot.emit('inbound', makeInbound({ groupId: '100000002', messageId: 'l1', text: '[CQ:at,qq=100000005]甲' }));
-    onebot.emit('inbound', makeInbound({ groupId: '100000002', messageId: 'l2', text: '[CQ:at,qq=100000005]乙' }));
+    // Group 100000002: 2 wake-word messages trigger separate ACP turns with humanlike disabled.
+    onebot.emit('inbound', makeInbound({ groupId: '100000002', messageId: 'l1', text: '苏苏洛 甲' }));
+    onebot.emit('inbound', makeInbound({ groupId: '100000002', messageId: 'l2', text: '苏苏洛 乙' }));
     await new Promise(resolve => setTimeout(resolve, 250));
     assert.equal(acpScopes.length, 3);
 
@@ -395,7 +355,7 @@ enabled = false
   }
 });
 
-test('AcpBridge bypasses L1 zero-LLM, fast_reply on L2, and falls back to ACP when fast_reply fails', async () => {
+test('AcpBridge routes accepted humanlike turns through the main ACP and skips L0', async t => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-hl-bypass-'));
   let bridge: AcpBridge | undefined;
   let awareness: AwarenessEngine | undefined;
@@ -416,14 +376,18 @@ model = "google/gemma-4-E4B-it-qat-q4_0"
 [firewall]
 outbound_dedup_window_ms = 0
 
+[awareness]
+ambient_enabled = true
+ambient_keywords = ["徒步"]
+
 [humanlike]
 enabled = true
+proactive_peek_enabled = true
 coalesce_window_ms = 30
 coalesce_max_wait_ms = 60
 typing_base_pause_ms = 0
 typing_jitter_ratio = 0
 typo_rate = 0
-l1_phrases = ["6", "确实"]
 `,
       'utf8',
     );
@@ -445,24 +409,38 @@ l1_phrases = ["6", "确实"]
     const firewall = new FirewallEngine(cfgSvc, perm.audit);
     const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
 
-    let failFastReply = false;
     const humanlike = new HumanlikeEngine({
       stateDir: path.join(tmpDir, 'humanlike'),
       auditDir: path.join(tmpDir, 'audit'),
       awareness,
-      completionFn: async () => {
-        if (failFastReply) throw new Error('down');
-        return { content: '确实啊哈哈。', rawBody: '{}', durationMs: 2 };
-      },
     });
 
-    let acpCalls = 0;
+    const planTurn = humanlike.planTurn.bind(humanlike);
+    const planner = t.mock.method(humanlike, 'planTurn');
+    const logDecision = t.mock.method(humanlike, 'logDecision');
+    const start = Date.now();
+    const cases = [
+      { effort: 'L2', triggerMode: 'name_mention', text: '那去哪吃', ts: start, proactiveCount: 0 },
+      { effort: 'L3', triggerMode: 'ambient', text: '聊聊周末徒步', ts: start + 1000, proactiveCount: 1 },
+      { effort: 'L4', triggerMode: 'peek_hot_chat', text: '周日下午还有活动', ts: start + 2000, proactiveCount: 2 },
+      { effort: 'L0', triggerMode: 'peek_hot_chat', text: '下周也有人报名', ts: start + 3000, proactiveCount: 2 },
+    ] as const;
+    t.mock.method(humanlike, 'evaluateProactivePeek').mock.mockImplementation(async ({ now }) => (
+      cases.some(turn => turn.ts === now && turn.triggerMode === 'peek_hot_chat')
+    ));
+    let effort: 'L0' | 'L2' | 'L3' | 'L4' = 'L2';
+    planner.mock.mockImplementation(async input => ({
+      ...await planTurn(input),
+      effort,
+    }));
+
+    const prompts: string[] = [];
     const mockAcp: AcpDriver = {
       async createSession(): Promise<AcpSessionHandle> {
-        return { sessionId: `sess-${acpCalls + 1}` };
+        return { sessionId: 'main-acp' };
       },
-      async promptSession(): Promise<AcpPromptResult> {
-        acpCalls += 1;
+      async promptSession(_sessionId, prompt): Promise<AcpPromptResult> {
+        prompts.push(prompt);
         return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
       },
       async cancelSession() {},
@@ -483,26 +461,125 @@ l1_phrases = ["6", "确实"]
     );
     bridge.start();
 
-    // Casual turns -> handled by L1/L2 without invoking ACP or hitting outbound
-    for (let i = 0; i < 4; i++) {
-      onebot.emit('inbound', makeInbound({ messageId: `c-${i}`, text: `[CQ:at,qq=100000005] 哈哈${i}` }));
-      await new Promise(resolve => setTimeout(resolve, 90));
+    onebot.emit('inbound', makeInbound({ messageId: 'context-1', text: '火锅店今晚关门了', ts: start - 1000 }));
+    let expectedPrompts = 0;
+    for (const [index, turn] of cases.entries()) {
+      effort = turn.effort;
+      if (effort !== 'L0') expectedPrompts++;
+      onebot.emit('inbound', makeInbound({
+        messageId: String(2001 + index),
+        text: turn.triggerMode === 'name_mention' ? `苏苏洛 ${turn.text}` : turn.text,
+        ts: turn.ts,
+      }));
+      for (let attempt = 0; attempt < 50 && (logDecision.mock.callCount() <= index || prompts.length < expectedPrompts); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(planner.mock.callCount(), index + 1);
+      assert.equal(planner.mock.calls[index]!.arguments[0].triggerMode, turn.triggerMode);
+      assert.equal(logDecision.mock.calls[index]!.arguments[0].bypass, effort === 'L0' ? 'l0_drop' : 'none');
+      assert.equal(prompts.length, expectedPrompts);
+      if (effort !== 'L0') assert.ok(prompts.at(-1)!.includes(turn.text));
+      const state = humanlike.states.getOrInit('100000001', Date.now(), cfgSvc.get().humanlike.timezoneOffsetHours);
+      assert.equal(state.proactiveCountToday, turn.proactiveCount);
     }
-    assert.ok(onebot.sent.length >= 1, 'Expected L1 or L2 fast_reply to deliver at least once without ACP');
+    assert.match(prompts[0]!, /火锅店今晚关门了/u);
+    assert.equal(onebot.sent.filter(entry => entry.action.action === 'send_group_msg').length, 0);
+  } finally {
+    await bridge?.stop();
+    await awareness?.flush();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
 
-    // Complex turn -> always bypasses L1/L2 directly to ACP
-    const preAcp = acpCalls;
-    onebot.emit('inbound', makeInbound({ messageId: 'cx-1', text: '[CQ:at,qq=100000005] 帮我查一下这段代码报错' }));
-    await new Promise(resolve => setTimeout(resolve, 120));
-    assert.equal(acpCalls, preAcp + 1);
+test('AcpBridge sends explicit mentions and quoted replies directly to ACP with humanlike enabled', async t => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-hl-explicit-'));
+  let bridge: AcpBridge | undefined;
+  let awareness: AwarenessEngine | undefined;
+  let perm: PermissionEngine | undefined;
+  try {
+    const tomlPath = path.join(tmpDir, 'susuro.toml');
+    await writeFile(tomlPath, `
+[bridge]
+group_reply_triggers = true
 
-    // When fast_reply fails across several turns, turns gracefully succeed (via L1 or ACP fallback) without throwing
-    failFastReply = true;
-    for (let i = 0; i < 4; i++) {
-      onebot.emit('inbound', makeInbound({ messageId: `fb-${i}`, text: `[CQ:at,qq=100000005] 今晚吃点啥呢朋友${i}` }));
-      await new Promise(resolve => setTimeout(resolve, 90));
-    }
-    assert.ok(acpCalls >= preAcp + 1);
+[humanlike]
+enabled = true
+effort_bypass_enabled = true
+coalesce_window_ms = 60
+coalesce_max_wait_ms = 120
+typing_base_pause_ms = 0
+typing_jitter_ratio = 0
+`, 'utf8');
+    const cfgSvc = new ConfigService({
+      baseDir: tmpDir,
+      configPath: tomlPath,
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const onebot = new MockOneBot();
+    t.mock.method(onebot, 'isOwnMessage', (scopeId: string, messageId: string) => (
+      scopeId === '100000001' && messageId === '9001'
+    ));
+    awareness = new AwarenessEngine(cfgSvc, onebot as unknown as OneBotClient, {
+      storageDir: path.join(tmpDir, 'awareness'),
+    });
+    perm = new PermissionEngine(cfgSvc);
+    const firewall = new FirewallEngine(cfgSvc, perm.audit);
+    const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
+    const humanlike = new HumanlikeEngine({
+      stateDir: path.join(tmpDir, 'humanlike'),
+      auditDir: path.join(tmpDir, 'audit'),
+      awareness,
+    });
+    const planTurn = humanlike.planTurn.bind(humanlike);
+    const planner = t.mock.method(humanlike, 'planTurn');
+    planner.mock.mockImplementation(async input => ({
+      ...await planTurn(input),
+      effort: 'L0',
+    }));
+    const prompts: string[] = [];
+    const mockAcp: AcpDriver = {
+      async createSession(): Promise<AcpSessionHandle> {
+        return { sessionId: 'main-acp' };
+      },
+      async promptSession(_sessionId, prompt): Promise<AcpPromptResult> {
+        prompts.push(prompt);
+        return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+    bridge = new AcpBridge(
+      cfgSvc,
+      onebot as unknown as OneBotClient,
+      mockAcp,
+      awareness,
+      perm,
+      sandbox,
+      firewall,
+      async () => {},
+      humanlike,
+    );
+    bridge.start();
+
+    onebot.emit('inbound', makeInbound({ messageId: '1001', text: '法院允许这起诉讼继续审理' }));
+    onebot.emit('inbound', makeInbound({ messageId: '1002', text: '苏苏洛 这条新闻你看了吗' }));
+    onebot.emit('inbound', makeInbound({ messageId: '1003', text: '[CQ:at,qq=100000005] 最后怎么判的？' }));
+    onebot.emit('inbound', makeInbound({ messageId: '1004', text: '[CQ:reply,id=9001] 后来有新进展吗？' }));
+
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal(planner.mock.callCount(), 0);
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[0]!, /法院允许这起诉讼继续审理/u);
+    assert.match(prompts[0]!, /这条新闻你看了吗/u);
+    assert.match(prompts[0]!, /最后怎么判的？/u);
+    assert.match(prompts[1]!, /后来有新进展吗？/u);
+    assert.equal(onebot.sent.filter(entry => entry.action.action === 'send_group_msg').length, 0);
   } finally {
     await bridge?.stop();
     await awareness?.flush();

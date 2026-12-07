@@ -7,7 +7,7 @@ import type {
   FirewallDecisionLogItem,
   FirewallStageId,
 } from '@susuro/contracts';
-import { ArrowLeft, Bot, Brain, Contact, Cpu, RotateCcw, Sparkles } from 'lucide-react';
+import { ArrowLeft, Bot, Brain, Contact, RotateCcw, Sparkles } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -229,12 +229,12 @@ function FirewallStageContent() {
             ) : currentDescriptor.stageId === 'humanlike' ? (
               <div className="space-y-4">
                 <p className="text-sm text-muted-foreground">
-                  位于「10 输入重写」之后、「12 下游」之前。消息须先通过入站防火墙全部安全检查（准入、黑名单、注入防护、语义过滤），再进入拟人化合并防抖、L0/L1/L2 省流旁路与状态演化；所有拟人化回复仍须经过「13–16 输出处理与 DLP 检查」。
+                  入站检查通过后，显式 @ 和可触发的引用回复直接进入主 Agent。群聊拟人化负责合并其余触发并判断是否介入，选中的回合也由主 Agent 处理。回复须经过「13–16 输出处理与 DLP 检查」。
                 </p>
                 {pipeline.scopeType === 'private' ? (
                   <Alert>
                     <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                      <span>私聊默认旁路群聊拟人化行为（合并防抖、L0/L1/L2 省流旁路、主动看一眼、多气泡切分仅对群聊生效）。</span>
+                      <span>私聊直接进入主 Agent。合并防抖、概率静默、主动看一眼和多气泡切分适用于群聊。</span>
                       <Button type="button" size="sm" variant="outline" onClick={() => selectScope('global')}>
                         切换到全局默认配置
                       </Button>
@@ -268,10 +268,6 @@ function FirewallStageContent() {
                     ))}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button size="sm" variant="outline" render={<Link href="/models" />} nativeButton={false}>
-                      <Cpu className="size-3.5" aria-hidden="true" />
-                      配置 Fast Reply 模型
-                    </Button>
                     <Button size="sm" variant="outline" render={<Link href="/humanlike" />} nativeButton={false}>
                       <Sparkles className="size-3.5" aria-hidden="true" />
                       打开拟人化态势与日志

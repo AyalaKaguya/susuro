@@ -148,20 +148,6 @@ function mapAwarenessSection(raw?: NonNullable<TomlConfig['awareness']>): Partia
   };
 }
 
-export const DEFAULT_HUMANLIKE_L1_PHRASES: readonly string[] = Object.freeze([
-  '哈哈',
-  '草',
-  '6',
-  '确实',
-  '啊这',
-  '笑死',
-  '好家伙',
-  '懂了',
-  '[表情:doge]',
-  '[表情:吃瓜]',
-  '[表情:捂脸]',
-]);
-
 function mapHumanlikeSection(raw?: NonNullable<TomlConfig['humanlike']>): Partial<HumanlikeConfig> {
   if (!raw) return {};
   return {
@@ -171,7 +157,6 @@ function mapHumanlikeSection(raw?: NonNullable<TomlConfig['humanlike']>): Partia
     ...(raw.typing_base_pause_ms !== undefined ? { typingBasePauseMs: raw.typing_base_pause_ms } : {}),
     ...(raw.typing_jitter_ratio !== undefined ? { typingJitterRatio: raw.typing_jitter_ratio } : {}),
     ...(raw.effort_bypass_enabled !== undefined ? { effortBypassEnabled: raw.effort_bypass_enabled } : {}),
-    ...(raw.l2_fast_model_enabled !== undefined ? { l2FastModelEnabled: raw.l2_fast_model_enabled } : {}),
     ...(raw.postprocess_enabled !== undefined ? { postprocessEnabled: raw.postprocess_enabled } : {}),
     ...(raw.strip_trailing_period !== undefined ? { stripTrailingPeriod: raw.strip_trailing_period } : {}),
     ...(raw.typo_rate !== undefined ? { typoRate: raw.typo_rate } : {}),
@@ -185,7 +170,6 @@ function mapHumanlikeSection(raw?: NonNullable<TomlConfig['humanlike']>): Partia
     ...(raw.decision_log_enabled !== undefined ? { decisionLogEnabled: raw.decision_log_enabled } : {}),
     ...(raw.timezone_offset_hours !== undefined ? { timezoneOffsetHours: raw.timezone_offset_hours } : {}),
     ...(raw.bot_name !== undefined ? { botName: raw.bot_name } : {}),
-    ...(raw.l1_phrases !== undefined ? { l1Phrases: Object.freeze([...raw.l1_phrases]) } : {}),
   };
 }
 
@@ -442,7 +426,6 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     typingBasePauseMs: 2400,
     typingJitterRatio: 0.35,
     effortBypassEnabled: true,
-    l2FastModelEnabled: true,
     postprocessEnabled: true,
     stripTrailingPeriod: true,
     typoRate: 0.02,
@@ -456,7 +439,6 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     decisionLogEnabled: true,
     timezoneOffsetHours: 8,
     botName: '苏苏洛',
-    l1Phrases: DEFAULT_HUMANLIKE_L1_PHRASES,
     ...mapHumanlikeSection(toml.humanlike),
   });
 

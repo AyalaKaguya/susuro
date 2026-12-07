@@ -9,6 +9,7 @@ import {
   buildEpisodesPrompt,
   buildGraphPrompt,
   buildSocialPrompt,
+  createGatewayChatAdapter,
   localDeterministicEmbed,
   selectScopedSocialContext,
   type MemoryChatCompletionAdapter,
@@ -16,6 +17,33 @@ import {
   type MemoryProfileSnapshotRecord,
   type MemorySlangEntryRecord,
 } from '../infra/memory/index.js';
+
+test('memory gateway sends valid Unicode when quotes truncate emoji or imported text has unpaired surrogates', async t => {
+  const quoted = {
+    ...BUILTIN_SAMPLE_MESSAGES[0]!,
+    content: `${'中'.repeat(219)}😀后续`,
+  };
+  const reply = {
+    ...BUILTIN_SAMPLE_MESSAGES[1]!,
+    reply_to: quoted.msg_id,
+    content: '中文😀 \uD800中\uDC00 \\ud800 "引号"',
+  };
+  const prompt = buildEpisodesPrompt('batch-unicode', [reply], { [quoted.msg_id]: quoted });
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    const body = init?.body;
+    assert.ok(typeof body === 'string');
+    const payload = JSON.parse(body);
+    assert.match(payload.messages[1].content, /中{219}…/u);
+    assert.ok(payload.messages[1].content.includes('中文😀 \uFFFD中\uFFFD \\ud800 "引号"'));
+    assert.doesNotMatch(payload.messages[1].content, /[\uD800-\uDFFF]/u);
+    return Response.json({ choices: [{ message: { content: '{}' } }] });
+  });
+  const adapter = createGatewayChatAdapter({ baseUrl: 'https://gateway.example/v1', model: 'test' });
+
+  await adapter.complete({ ...prompt, stage: 'episodes', batchId: 'batch-unicode', model: 'test' });
+
+  assert.equal(fetchMock.mock.callCount(), 1);
+});
 
 test('Iter 1: episodes / graph / social prompts share identical system & batch user prefix for KV cache', () => {
   const sample = BUILTIN_SAMPLE_MESSAGES.slice(0, 6);

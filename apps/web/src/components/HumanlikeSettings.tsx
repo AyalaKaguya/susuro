@@ -1,6 +1,5 @@
 'use client';
 
-import Link from 'next/link';
 import { useId, useState } from 'react';
 import { NumberField, SwitchField, TextField } from '@/components/ConfigFields';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -9,7 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { asArr, asBool, asNum, asObj, asStr, type PlainRecord } from '@/lib/use-config-editor';
+import { asBool, asNum, asStr, type PlainRecord } from '@/lib/use-config-editor';
 
 interface HumanlikeFormValues {
   readonly enabled: boolean;
@@ -21,13 +20,11 @@ interface HumanlikeFormValues {
   readonly typing_base_pause_ms: number;
   readonly typing_jitter_ratio: string;
   readonly effort_bypass_enabled: boolean;
-  readonly l2_fast_model_enabled: boolean;
   readonly postprocess_enabled: boolean;
   readonly strip_trailing_period: boolean;
   readonly typo_rate: string;
   readonly few_shot_enabled: boolean;
   readonly few_shot_count: number;
-  readonly l1_phrases: string;
   readonly proactive_peek_enabled: boolean;
   readonly peek_heat_enter: number;
   readonly peek_heat_exit: number;
@@ -35,15 +32,12 @@ interface HumanlikeFormValues {
   readonly proactive_cooldown_ms: number;
 }
 
-const DEFAULT_L1_PHRASES = ['哈哈', '草', '6', '确实', '啊这', '笑死', '好家伙', '懂了', '[表情:doge]', '[表情:吃瓜]', '[表情:捂脸]'];
-
 function toFloatValue(raw: unknown, fallback: number): string {
   return typeof raw === 'number' && Number.isFinite(raw) ? String(raw) : String(fallback);
 }
 
 function buildValues(source: PlainRecord, fallback?: PlainRecord): HumanlikeFormValues {
   const merged = { ...(fallback ?? {}), ...source };
-  const phrasesRaw = Array.isArray(merged.l1_phrases) ? asArr<string>(merged.l1_phrases) : DEFAULT_L1_PHRASES;
   return {
     enabled: asBool(merged.enabled, false),
     bot_name: asStr(merged.bot_name, '苏苏洛'),
@@ -54,13 +48,11 @@ function buildValues(source: PlainRecord, fallback?: PlainRecord): HumanlikeForm
     typing_base_pause_ms: asNum(merged.typing_base_pause_ms, 2400) ?? 2400,
     typing_jitter_ratio: toFloatValue(merged.typing_jitter_ratio, 0.35),
     effort_bypass_enabled: asBool(merged.effort_bypass_enabled, true),
-    l2_fast_model_enabled: asBool(merged.l2_fast_model_enabled, true),
     postprocess_enabled: asBool(merged.postprocess_enabled, true),
     strip_trailing_period: asBool(merged.strip_trailing_period, true),
     typo_rate: toFloatValue(merged.typo_rate, 0.02),
     few_shot_enabled: asBool(merged.few_shot_enabled, true),
     few_shot_count: asNum(merged.few_shot_count, 6) ?? 6,
-    l1_phrases: phrasesRaw.join(', '),
     proactive_peek_enabled: asBool(merged.proactive_peek_enabled, false),
     peek_heat_enter: asNum(merged.peek_heat_enter, 8) ?? 8,
     peek_heat_exit: asNum(merged.peek_heat_exit, 4) ?? 4,
@@ -146,7 +138,6 @@ export function HumanlikeSettings({
   const validateForm = (candidate: HumanlikeFormValues): string | null => {
     const jitter = Number(candidate.typing_jitter_ratio);
     const typo = Number(candidate.typo_rate);
-    const phrases = candidate.l1_phrases.split(/[,，\n]/u).map(s => s.trim()).filter(Boolean);
     if (!candidate.bot_name.trim() || candidate.bot_name.trim().length > 32) {
       return '群内昵称需为 1–32 个字符。';
     }
@@ -161,9 +152,6 @@ export function HumanlikeSettings({
     }
     if (candidate.peek_heat_exit >= candidate.peek_heat_enter) {
       return '热点退出阈值（peek_heat_exit）必须小于进入阈值（peek_heat_enter），以形成滞回保护。';
-    }
-    if (phrases.length > 100 || phrases.some(item => item.length > 64)) {
-      return 'L1 短语池最多 100 条，单条不超过 64 字。';
     }
     return null;
   };
@@ -193,7 +181,6 @@ export function HumanlikeSettings({
       return;
     }
 
-    const nextPhrases = values.l1_phrases.split(/[,，\n]/u).map(s => s.trim()).filter(Boolean);
     const payload = {
       enabled: values.enabled,
       bot_name: values.bot_name.trim(),
@@ -204,13 +191,11 @@ export function HumanlikeSettings({
       typing_base_pause_ms: values.typing_base_pause_ms,
       typing_jitter_ratio: Number(values.typing_jitter_ratio),
       effort_bypass_enabled: values.effort_bypass_enabled,
-      l2_fast_model_enabled: values.l2_fast_model_enabled,
       postprocess_enabled: values.postprocess_enabled,
       strip_trailing_period: values.strip_trailing_period,
       typo_rate: Number(values.typo_rate),
       few_shot_enabled: values.few_shot_enabled,
       few_shot_count: values.few_shot_count,
-      l1_phrases: nextPhrases,
       proactive_peek_enabled: values.proactive_peek_enabled,
       peek_heat_enter: values.peek_heat_enter,
       peek_heat_exit: values.peek_heat_exit,
@@ -231,7 +216,7 @@ export function HumanlikeSettings({
         <div>
           <CardTitle id={headingId}>{isGroupScope ? '本群拟人化策略' : '全局拟人化配置'}</CardTitle>
           <CardDescription>
-            控制消息合并防抖、打字延迟抖动、L0/L1/L2 省流旁路、出站去 AI 味后处理与热点滞回主动看一眼。
+            设置群聊介入、回复节奏和出站后处理。拟人化选中的回合由主 Agent 处理。
           </CardDescription>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -331,17 +316,12 @@ export function HumanlikeSettings({
             </fieldset>
 
             <fieldset className="space-y-3 rounded-lg border p-4">
-              <legend className="px-1 text-sm font-medium">3. 省流旁路、小模型与去 AI 味后处理</legend>
+              <legend className="px-1 text-sm font-medium">3. 静默与回复后处理</legend>
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 <SwitchField
-                  label="effort_bypass_enabled（L0/L1 省流）"
+                  label="effort_bypass_enabled（允许 L0 概率静默）"
                   checked={effectiveShown.effort_bypass_enabled}
                   onChange={effort_bypass_enabled => updatePatch({ effort_bypass_enabled })}
-                />
-                <SwitchField
-                  label="l2_fast_model_enabled（L2 小模型直出）"
-                  checked={effectiveShown.l2_fast_model_enabled}
-                  onChange={l2_fast_model_enabled => updatePatch({ l2_fast_model_enabled })}
                 />
                 <SwitchField
                   label="postprocess_enabled（出站去套话）"
@@ -377,21 +357,7 @@ export function HumanlikeSettings({
                   onBlur={() => setValidationError(validateForm(effectiveShown))}
                   onChange={typo_rate => updatePatch({ typo_rate })}
                 />
-                <div className="flex flex-col justify-end gap-1.5 rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
-                  <span>L2 轻量闲聊优先调用「Fast Reply」网关小模型，失败或复杂任务自动无感回退主 ACP。</span>
-                  <Link href="/models" className="font-medium text-primary hover:underline">
-                    前往「模型」页配置或切换 Fast Reply 小模型 →
-                  </Link>
-                </div>
               </div>
-              <TextField
-                label="l1_phrases（L1 零成本短语池，逗号或换行分隔，自动合并记忆模块群黑话）"
-                value={effectiveShown.l1_phrases}
-                multiline
-                rows={2}
-                placeholder="哈哈, 草, 6, 确实, 啊这, [表情:doge]"
-                onChange={l1_phrases => updatePatch({ l1_phrases })}
-              />
             </fieldset>
 
             <fieldset className="space-y-3 rounded-lg border p-4">

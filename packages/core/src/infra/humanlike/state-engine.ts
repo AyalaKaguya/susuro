@@ -271,12 +271,30 @@ export class HumanlikeStateEngine {
     state.energy = clamp(state.energy - 0.025, 0.05, 1);
     state.consecutiveBotTurns += 1;
     if (isProactive) {
-      state.lastProactiveAt = now;
-      state.proactiveCountToday += 1;
-      state.lastProactiveAttemptAt = now;
-      state.proactiveAttemptAnswered = false;
-      state.socialBattery = clamp(state.socialBattery - 0.12, 0, 1);
+      this.recordProactiveTrigger(scopeId, now, timezoneOffsetHours);
+      this.recordProactiveReply(scopeId, now, timezoneOffsetHours);
     }
+    this.schedulePersist(scopeId);
+  }
+
+  recordProactiveTrigger(scopeId: string, now: number, timezoneOffsetHours = 8): void {
+    const state = this.getOrInit(scopeId, now, timezoneOffsetHours);
+    const { dayKey } = localHourAndDayKey(now, timezoneOffsetHours);
+    if (state.proactiveDayKey !== dayKey) {
+      state.proactiveDayKey = dayKey;
+      state.proactiveCountToday = 0;
+      state.perPersonCooldownUntil = {};
+    }
+    state.lastProactiveAt = now;
+    state.proactiveCountToday += 1;
+    this.schedulePersist(scopeId);
+  }
+
+  recordProactiveReply(scopeId: string, now: number, timezoneOffsetHours = 8): void {
+    const state = this.getOrInit(scopeId, now, timezoneOffsetHours);
+    state.lastProactiveAttemptAt = now;
+    state.proactiveAttemptAnswered = false;
+    state.socialBattery = clamp(state.socialBattery - 0.12, 0, 1);
     this.schedulePersist(scopeId);
   }
 

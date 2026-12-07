@@ -216,6 +216,60 @@ async function callMcpHttp(
   }
 }
 
+test('MCP notifies the turn once on confirmed delivery and attributes late receipts to the sending turn', async () => {
+  let markSendStarted!: () => void;
+  const sendStarted = new Promise<void>(resolve => { markSendStarted = resolve; });
+  let confirmSend!: () => void;
+  const allowConfirmation = new Promise<void>(resolve => { confirmSend = resolve; });
+  const server = new ChatMcpServer(new ChatContextStore({ botId: 100000005 }), {
+    async sendSegments({ summaryText }) {
+      if (summaryText === '发送失败') return { sent: false };
+      if (summaryText === '延迟确认') {
+        markSendStarted();
+        await allowConfirmation;
+      }
+      return { sent: true };
+    },
+    async sendForwardBundle() { return { sent: false }; },
+    async sendFile() { return { sent: false }; },
+  });
+  await server.start();
+  try {
+    const scopeId = '100000001';
+    const actor = { scopeId, userId: 20001 };
+    const token = server.registerSession(scopeId);
+    const declaration = server.getMcpDeclaration(token);
+    const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
+    const send = (text: string) => callMcpHttp(declaration.url, headers, 'tools/call', {
+      name: 'send_message',
+      arguments: { segments: [{ type: 'text', text }] },
+    }, server);
+    const notified: string[] = [];
+
+    server.beginTurn(token, { actor, onFirstDelivery: () => notified.push('first') });
+    const failed = await send('发送失败');
+    assert.match(JSON.stringify(failed.body), /"isError":true/u);
+    assert.equal(notified.length, 0);
+    assert.equal(server.getTurnSentCount(token), 0);
+
+    const delayed = send('延迟确认');
+    await Promise.race([sendStarted, delayed.then(() => assert.fail('Expected the send to wait for confirmation'))]);
+    server.beginTurn(token, { actor, onFirstDelivery: () => notified.push('second') });
+    confirmSend();
+    assert.match(JSON.stringify((await delayed).body), /"isError":false/u);
+    assert.deepEqual(notified, ['first']);
+    assert.equal(server.getTurnSentCount(token), 0);
+
+    assert.match(JSON.stringify((await send('第一句')).body), /"isError":false/u);
+    assert.match(JSON.stringify((await send('第二句')).body), /"isError":false/u);
+    assert.deepEqual(notified, ['first', 'second']);
+    assert.equal(server.getTurnSentCount(token), 2);
+  } finally {
+    confirmSend();
+    await server.stop();
+  }
+});
+
 test('voice replies work in groups and private chat, pass long text, and enforce the outbound firewall', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'susuro-voice-reply-'));
   const configPath = path.join(directory, 'susuro.toml');

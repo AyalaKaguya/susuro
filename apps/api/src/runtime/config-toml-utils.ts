@@ -94,7 +94,6 @@ export function humanlikeConfigToTomlMap(hl?: Partial<HumanlikeConfig>): Record<
     typing_base_pause_ms: hl.typingBasePauseMs,
     typing_jitter_ratio: hl.typingJitterRatio,
     effort_bypass_enabled: hl.effortBypassEnabled,
-    l2_fast_model_enabled: hl.l2FastModelEnabled,
     postprocess_enabled: hl.postprocessEnabled,
     strip_trailing_period: hl.stripTrailingPeriod,
     typo_rate: hl.typoRate,
@@ -108,6 +107,5 @@ export function humanlikeConfigToTomlMap(hl?: Partial<HumanlikeConfig>): Record<
     decision_log_enabled: hl.decisionLogEnabled,
     timezone_offset_hours: hl.timezoneOffsetHours,
     bot_name: hl.botName,
-    l1_phrases: hl.l1Phrases ? [...hl.l1Phrases] : undefined,
   }) as Record<string, unknown>;
 }

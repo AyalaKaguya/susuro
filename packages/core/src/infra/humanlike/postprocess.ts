@@ -20,65 +20,6 @@ const COMMON_TYPOS: readonly [string, string][] = [
   ['东西', '东东'],
 ];
 
-const RECENT_HISTORY_LIMIT = 30;
-
-function extractBigrams(text: string): Set<string> {
-  const clean = text.replace(/\s+/gu, '').toLowerCase();
-  const out = new Set<string>();
-  for (let i = 0; i < clean.length - 1; i++) {
-    out.add(clean.slice(i, i + 2));
-  }
-  return out;
-}
-
-/**
- * Tracks recent bot utterances per scope to avoid repetitive openers and phrases.
- */
-export class RecentUtteranceGuard {
-  private readonly historyByScope = new Map<string, string[]>();
-
-  record(scopeId: string, text: string): void {
-    const clean = text.trim();
-    if (!clean) return;
-    const list = this.historyByScope.get(scopeId) ?? [];
-    list.push(clean);
-    if (list.length > RECENT_HISTORY_LIMIT) list.shift();
-    this.historyByScope.set(scopeId, list);
-  }
-
-  similarityToRecent(scopeId: string, candidate: string): number {
-    const list = this.historyByScope.get(scopeId);
-    if (!list || list.length === 0) return 0;
-    const clean = candidate.trim();
-    if (!clean) return 0;
-    const candGrams = extractBigrams(clean);
-    let maxSim = 0;
-    for (const prev of list) {
-      if (prev === clean) return 1;
-      if (candGrams.size === 0) continue;
-      const prevGrams = extractBigrams(prev);
-      if (prevGrams.size === 0) continue;
-      let hit = 0;
-      for (const g of candGrams) {
-        if (prevGrams.has(g)) hit++;
-      }
-      const sim = (2 * hit) / (candGrams.size + prevGrams.size);
-      if (sim > maxSim) maxSim = sim;
-    }
-    return maxSim;
-  }
-
-  pickLeastRepeated(scopeId: string, pool: readonly string[], rng: SeededRng): string | undefined {
-    const cleanPool = pool.map(item => item.trim()).filter(Boolean);
-    if (cleanPool.length === 0) return undefined;
-    const list = this.historyByScope.get(scopeId) ?? [];
-    const recentSet = new Set(list.slice(-6));
-    const filtered = cleanPool.filter(item => !recentSet.has(item));
-    const target = filtered.length > 0 ? filtered : cleanPool;
-    return target[Math.floor(rng() * target.length) % target.length];
-  }
-}
-
 function softTruncate(text: string, maxChars: number): string {
   const chars = Array.from(text);
   if (chars.length <= maxChars) return text;

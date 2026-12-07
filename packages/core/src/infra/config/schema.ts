@@ -109,15 +109,16 @@ const GatewayTtsSchema = z.object({
 
 export const GatewayModelTomlSchema = z.object({
   decision: GatewayModelSelectionSchema.optional(),
-  fast_reply: GatewayModelSelectionSchema.optional(),
+  // Accept the retired setting in existing TOML and omit it from the runtime config.
+  fast_reply: z.unknown().optional(),
   bert: GatewayModelSelectionSchema.optional(),
   memory: GatewayModelSelectionSchema.optional(),
   vision: GatewayModelSelectionSchema.optional(),
   asr: GatewayAsrSchema.optional(),
   tts: GatewayTtsSchema.optional(),
   providers: z.record(GatewayProviderIdSchema, GatewayProviderSchema).optional(),
-}).strict().superRefine((config, context) => {
-  for (const role of ['decision', 'fast_reply', 'bert', 'memory', 'vision'] as const) {
+}).strict().transform(({ fast_reply: _retired, ...config }) => config).superRefine((config, context) => {
+  for (const role of ['decision', 'bert', 'memory', 'vision'] as const) {
     const model = config[role];
     if (model && !Object.hasOwn(config.providers ?? {}, model.provider)) {
       context.addIssue({ code: 'custom', path: [role, 'provider'], message: 'Provider is not configured' });
@@ -232,7 +233,7 @@ const HumanlikeTomlSchema = z.object({
   typing_base_pause_ms: z.number().int().min(0).max(30_000).optional(),
   typing_jitter_ratio: z.number().min(0).max(0.8).optional(),
   effort_bypass_enabled: z.boolean().optional(),
-  l2_fast_model_enabled: z.boolean().optional(),
+  l2_fast_model_enabled: z.unknown().optional(),
   postprocess_enabled: z.boolean().optional(),
   strip_trailing_period: z.boolean().optional(),
   typo_rate: z.number().min(0).max(0.1).optional(),
@@ -246,8 +247,8 @@ const HumanlikeTomlSchema = z.object({
   decision_log_enabled: z.boolean().optional(),
   timezone_offset_hours: z.number().int().min(-12).max(14).optional(),
   bot_name: z.string().trim().min(1).max(32).optional(),
-  l1_phrases: z.array(z.string().trim().min(1).max(64)).max(100).optional(),
-}).strict();
+  l1_phrases: z.unknown().optional(),
+}).strict().transform(({ l1_phrases: _retiredPhrases, l2_fast_model_enabled: _retiredFastReply, ...config }) => config);
 
 const SandboxTomlSchema = z.object({
   root_dir: z.string().min(1).optional(),
@@ -471,7 +472,6 @@ export interface HumanlikeConfig {
   readonly typingBasePauseMs: number;
   readonly typingJitterRatio: number;
   readonly effortBypassEnabled: boolean;
-  readonly l2FastModelEnabled: boolean;
   readonly postprocessEnabled: boolean;
   readonly stripTrailingPeriod: boolean;
   readonly typoRate: number;
@@ -485,7 +485,6 @@ export interface HumanlikeConfig {
   readonly decisionLogEnabled: boolean;
   readonly timezoneOffsetHours: number;
   readonly botName: string;
-  readonly l1Phrases: readonly string[];
 }
 
 export interface SandboxConfig {

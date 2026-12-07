@@ -258,7 +258,11 @@ export async function gatewayChatCompletion(
 
   const basePayload: Record<string, unknown> = {
     model: options.model,
-    messages,
+    messages: messages.map(message => ({
+      ...message,
+      // With the Unicode flag this matches only unpaired surrogates, which strict JSON parsers reject.
+      content: message.content.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'),
+    })),
     temperature: options.temperature ?? 0.2,
   };
 

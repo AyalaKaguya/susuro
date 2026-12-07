@@ -1,9 +1,10 @@
-import type { ActivityMetrics, TriggerMode } from '../awareness/types.js';
+import type { ActivityMetrics } from '../awareness/types.js';
 import type { HumanlikeConfig } from '../config/schema.js';
 import { softmaxSample, weightedSample, type SeededRng } from './rng.js';
 import type {
   EffortLevel,
   HumanlikeScopeState,
+  HumanlikeTriggerMode,
   IntentionCandidate,
   IntentionDecision,
 } from './types.js';
@@ -12,7 +13,6 @@ const COMPLEX_REQUEST_RE = /(?:代码|报错|bug|怎么写|为什么|如何|帮�
 
 export function pickEffort(params: {
   readonly state: HumanlikeScopeState;
-  readonly triggerMode: TriggerMode | 'peek_hot_chat';
   readonly userKey: string;
   readonly text: string;
   readonly hasAttachments: boolean;
@@ -21,7 +21,7 @@ export function pickEffort(params: {
   readonly cfg: HumanlikeConfig;
   readonly rng: SeededRng;
 }): EffortLevel {
-  const { state, triggerMode, userKey, text, hasAttachments, isPrivate, allowSilentSkip, cfg, rng } = params;
+  const { state, userKey, text, hasAttachments, isPrivate, allowSilentSkip, cfg, rng } = params;
   const trimmed = text.trim();
   const isComplex = hasAttachments || isPrivate || trimmed.length > 70 || COMPLEX_REQUEST_RE.test(trimmed);
 
@@ -36,24 +36,9 @@ export function pickEffort(params: {
 
   const patience = state.patience[userKey] ?? 0.9;
   const lazy = (1 - state.energy) * 0.65 + (1 - patience) * 0.35;
-  const isExplicit = triggerMode === 'explicit';
-
-  if (isExplicit) {
-    const weights: Array<{ item: EffortLevel; weight: number }> = [
-      { item: 'L0', weight: allowSilentSkip ? 0.05 : 0 },
-      { item: 'L1', weight: trimmed.length <= 10 ? 0.22 + 0.25 * lazy : 0.08 },
-      { item: 'L2', weight: 0.48 },
-      { item: 'L3', weight: 0.30 * (1 - lazy * 0.4) },
-      { item: 'L4', weight: 0.02 * state.energy },
-    ];
-    return weightedSample(weights, rng);
-  }
-
-  // Non-explicit (name_mention / follow_up / ambient / peek_hot_chat)
   const weights: Array<{ item: EffortLevel; weight: number }> = [
     { item: 'L0', weight: allowSilentSkip ? 0.18 + 0.35 * lazy + (state.mode === 'sleeping' ? 0.5 : 0) : 0 },
-    { item: 'L1', weight: 0.28 + 0.25 * lazy },
-    { item: 'L2', weight: 0.38 },
+    { item: 'L2', weight: 0.66 + 0.25 * lazy },
     { item: 'L3', weight: 0.16 * (1 - lazy * 0.5) },
   ];
   return weightedSample(weights, rng);
@@ -61,7 +46,7 @@ export function pickEffort(params: {
 
 export function arbitrateIntention(params: {
   readonly state: HumanlikeScopeState;
-  readonly triggerMode: TriggerMode | 'peek_hot_chat';
+  readonly triggerMode: HumanlikeTriggerMode;
   readonly userKey: string;
   readonly text: string;
   readonly affinity: number;
@@ -73,14 +58,7 @@ export function arbitrateIntention(params: {
   const patience = state.patience[userKey] ?? 0.9;
   const candidates: IntentionCandidate[] = [];
 
-  if (triggerMode === 'explicit') {
-    candidates.push({
-      id: 'direct_reply',
-      layer: 'explicit',
-      utility: 0.95,
-      reason: 'explicit_at_or_reply',
-    });
-  } else if (triggerMode === 'follow_up') {
+  if (triggerMode === 'follow_up') {
     candidates.push({
       id: 'followup_conversation',
       layer: 'commitment',
@@ -119,7 +97,7 @@ export function arbitrateIntention(params: {
     });
   }
 
-  // Enforce per-person & daily proactive cooldowns for non-explicit triggers
+  // Enforce per-person & daily proactive cooldowns
   const personCooldownUntil = state.perPersonCooldownUntil[userKey] ?? 0;
   const filtered = candidates.filter(cand => {
     if (cand.layer === 'proactive') {
@@ -137,7 +115,7 @@ export function arbitrateIntention(params: {
     return { chosen: null, candidates };
   }
 
-  for (const layer of ['explicit', 'commitment', 'reactive', 'proactive'] as const) {
+  for (const layer of ['commitment', 'reactive', 'proactive'] as const) {
     const pool = filtered.filter(item => item.layer === layer);
     if (pool.length === 0) continue;
     const T = 0.25 + 0.5 * state.arousal;

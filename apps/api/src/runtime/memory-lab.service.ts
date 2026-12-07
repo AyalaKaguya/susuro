@@ -294,11 +294,6 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       getArchiveMessage: (scopeId, messageId) => store.getArchiveMessage(this.runIdForScope(scopeId), messageId),
     });
     this.runtime.humanlike?.setMemoryHooks({
-      getGroupSlang: scopeId => {
-        if (this.closing || !this.store) return [];
-        const { slang } = this.store.getTopHints(this.runIdForScope(scopeId), 1, 12);
-        return slang;
-      },
       getPersonAffinity: (scopeId, userId) => {
         if (this.closing || !this.store) return 0.55;
         const dossier = this.store.queryPersonDossier(this.runIdForScope(scopeId), String(userId), {

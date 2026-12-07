@@ -42,9 +42,9 @@ const MODE_LABELS: Readonly<Record<string, string>> = {
 };
 
 const BYPASS_LABELS: Readonly<Record<string, { label: string; className: string }>> = {
-  l0_drop: { label: 'L0 已读不回', className: 'bg-muted text-muted-foreground' },
-  l1_pool: { label: 'L1 短语池 (0 LLM)', className: 'status-badge-ok' },
-  l2_fast_reply: { label: 'L2 Fast Reply 小模型', className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
+  l0_drop: { label: 'L0 静默', className: 'bg-muted text-muted-foreground' },
+  l1_pool: { label: '历史短句池', className: 'status-badge-ok' },
+  l2_fast_reply: { label: '历史快速回答', className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
   none: { label: '主模型 ACP', className: 'status-badge-warn' },
 };
 
@@ -122,8 +122,7 @@ function HumanlikeContent() {
   });
 
   const summary = statusData?.todaySummary ?? { total: 0, l0_drop: 0, l1_pool: 0, l2_fast_reply: 0, none: 0 };
-  const bypassCount = summary.l0_drop + summary.l1_pool + summary.l2_fast_reply;
-  const savedRate = summary.total > 0 ? Math.round((bypassCount / summary.total) * 100) : 0;
+  const silentRate = summary.total > 0 ? Math.round((summary.l0_drop / summary.total) * 100) : 0;
 
   const dateItems = [
     { label: `最新 (${decisionsData?.selectedDate ?? '-'})`, value: '__latest__' },
@@ -137,10 +136,10 @@ function HumanlikeContent() {
     })),
   ];
   const bypassItems = [
-    { label: '全部出口', value: '__all__' },
-    { label: 'L0 已读不回', value: 'l0_drop' },
-    { label: 'L1 短语池 (0 LLM)', value: 'l1_pool' },
-    { label: 'L2 Fast Reply 小模型', value: 'l2_fast_reply' },
+    { label: '全部结果', value: '__all__' },
+    { label: 'L0 静默', value: 'l0_drop' },
+    { label: '历史短句池', value: 'l1_pool' },
+    { label: '历史快速回答', value: 'l2_fast_reply' },
     { label: '主模型 ACP', value: 'none' },
   ];
 
@@ -185,7 +184,7 @@ function HumanlikeContent() {
         </Alert>
       ) : null}
 
-      <div className="grid shrink-0 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid shrink-0 gap-3 sm:grid-cols-3">
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>群聊覆盖率</CardDescription>
@@ -200,31 +199,21 @@ function HumanlikeContent() {
 
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>L2 Fast Reply 模型</CardDescription>
-            <CardTitle className="truncate text-base font-medium">
-              {statusData?.fastReplyModel ?? statusData?.decisionFallbackModel ?? '回退主 ACP'}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            {statusData?.fastReplyProvider
-              ? `Provider：${statusData.fastReplyProvider}`
-              : '未单独指定 Fast Reply，可在「模型」页添加'}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription>今日主模型省流率</CardDescription>
-            <CardTitle className="text-2xl tabular-nums">{savedRate}%</CardTitle>
+            <CardDescription>今日拟人化静默比例</CardDescription>
+            <CardTitle className="text-2xl tabular-nums">{silentRate}%</CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground tabular-nums">
-            {`L0:${summary.l0_drop} · L1:${summary.l1_pool} · L2:${summary.l2_fast_reply}`}
+            {[
+              `L0 静默 ${summary.l0_drop} 次`,
+              ...(summary.l1_pool ? [`历史短句池 ${summary.l1_pool} 次`] : []),
+              ...(summary.l2_fast_reply ? [`历史快速回答 ${summary.l2_fast_reply} 次`] : []),
+            ].join(' · ')}
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>今日主模型 ACP 命中</CardDescription>
+            <CardDescription>今日拟人化触发主 Agent</CardDescription>
             <CardTitle className="text-2xl tabular-nums">{summary.none}</CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground tabular-nums">
@@ -293,7 +282,7 @@ function HumanlikeContent() {
 
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5 text-xs text-muted-foreground">
                       <span className="tabular-nums">
-                        今日主动：{scope.proactiveCountToday} / {scope.proactiveDailyBudget}
+                        今日主动唤醒：{scope.proactiveCountToday} / {scope.proactiveDailyBudget}
                       </span>
                       <span>
                         上次发言：{scope.lastSpokeAt > 0 ? new Date(scope.lastSpokeAt).toLocaleTimeString('zh-CN') : '尚未发言'}
@@ -319,7 +308,7 @@ function HumanlikeContent() {
         <Card className="flex min-h-0 flex-1 flex-col">
           <CardHeader className="shrink-0">
             <CardTitle id={tableTitleId}>拟人化决策日志</CardTitle>
-            <CardDescription>每条触发的内部状态快照、仲裁意图、省流出口及可重放种子（所有 ID 已脱敏）。</CardDescription>
+            <CardDescription>查看每次决策的状态、意图、处理结果和随机种子。</CardDescription>
           </CardHeader>
           <CardContent className="flex min-h-0 flex-1 flex-col gap-4">
             <search>
@@ -373,7 +362,7 @@ function HumanlikeContent() {
                 </div>
 
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor={`${filterId}-bypass`}>出口旁路</Label>
+                  <Label htmlFor={`${filterId}-bypass`}>处理结果</Label>
                   <Select
                     items={bypassItems}
                     value={bypassFilter || '__all__'}
@@ -456,7 +445,7 @@ function HumanlikeContent() {
                   },
                   {
                     key: 'bypass',
-                    label: '出口旁路',
+                    label: '处理结果',
                     render: row => {
                       const bypassMeta = BYPASS_LABELS[row.bypass] ?? BYPASS_LABELS.none!;
                       return <Badge className={bypassMeta.className}>{bypassMeta.label}</Badge>;

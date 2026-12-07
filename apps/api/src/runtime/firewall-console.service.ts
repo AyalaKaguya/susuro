@@ -195,7 +195,6 @@ export class FirewallConsoleService {
     const hl = effectiveGroup.humanlike;
     const humanlikeHasOverride = meta.scopeType === 'group'
       && Boolean(meta.overrideKey && cfg.groups[meta.overrideKey]?.humanlike !== undefined);
-    const fastModel = cfg.gatewayModels.fast_reply?.model ?? cfg.gatewayModels.decision?.model ?? '回退主模型';
     const hlSnapshot = meta.scopeType === 'group'
       ? this.runtime.humanlike?.states?.getSnapshot(meta.effectiveKey)
       : undefined;
@@ -207,11 +206,6 @@ export class FirewallConsoleService {
         ]
       : [
           { label: '状态', value: hl.enabled ? '开启' : '关闭', tone: hl.enabled ? 'ok' : 'default' },
-          {
-            label: 'L2小模型',
-            value: hl.l2FastModelEnabled ? fastModel : '关闭',
-            tone: hl.l2FastModelEnabled && Boolean(cfg.gatewayModels.fast_reply) ? 'ok' : 'default',
-          },
           { label: '看一眼', value: hl.proactivePeekEnabled ? '开启' : '关闭', tone: hl.proactivePeekEnabled ? 'ok' : 'default' },
           { label: '防抖', value: `${hl.coalesceWindowMs}ms` },
           ...(hlSnapshot
@@ -412,7 +406,7 @@ export class FirewallConsoleService {
         '拟人化',
         'inbound',
         humanlikeEnabled,
-        ['enabled', 'bot_name', 'coalesce_window_ms', 'l2_fast_model_enabled', 'proactive_peek_enabled'],
+        ['enabled', 'bot_name', 'coalesce_window_ms', 'proactive_peek_enabled'],
         humanlikeBadges,
         humanlikeHasOverride,
       ),
@@ -677,10 +671,8 @@ export class FirewallConsoleService {
         ? {
             detail: {
               botName: effGroup.humanlike.botName,
-              l2FastModelEnabled: effGroup.humanlike.l2FastModelEnabled,
               proactivePeekEnabled: effGroup.humanlike.proactivePeekEnabled,
               coalesceWindowMs: effGroup.humanlike.coalesceWindowMs,
-              fastReplyModel: cfg.gatewayModels.fast_reply?.model ?? null,
             },
           }
         : {}),

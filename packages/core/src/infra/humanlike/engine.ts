@@ -1,19 +1,16 @@
 import type { AwarenessEngine } from '../awareness/engine.js';
 import type { ActivityMetrics } from '../awareness/types.js';
-import type { GatewayModelConfig, HumanlikeConfig } from '../config/schema.js';
-import type { OpaqueIdMapper } from '../../bridge/opaque-ids.js';
+import type { HumanlikeConfig } from '../config/schema.js';
 import { HumanlikeDecisionLogger } from './decision-log.js';
-import { isEligibleForFastReply, runFastReply, type FastReplyCompletionFn } from './fast-reply.js';
 import { buildDynamicFewShotSection } from './few-shot.js';
 import { arbitrateIntention, checkPeekHysteresis, pickEffort } from './intention-engine.js';
-import { postprocessReplyText, RecentUtteranceGuard } from './postprocess.js';
+import { postprocessReplyText } from './postprocess.js';
 import { createSeededRng, jitteredDelayMs } from './rng.js';
 import { HumanlikeStateEngine, STYLE_PROFILES } from './state-engine.js';
 import type {
   HumanlikeMemoryHooks,
   HumanlikePlanInput,
   HumanlikeTurnPlan,
-  RecentHumanSample,
   StyleClusterId,
   StyleProfile,
 } from './types.js';
@@ -22,25 +19,21 @@ export interface HumanlikeEngineOptions {
   readonly stateDir?: string;
   readonly auditDir?: string;
   readonly awareness?: AwarenessEngine;
-  readonly completionFn?: FastReplyCompletionFn;
 }
 
 const DEFAULT_FALLBACK_AFFINITY = 0.55;
 
 export class HumanlikeEngine {
   readonly states: HumanlikeStateEngine;
-  readonly utteranceGuard = new RecentUtteranceGuard();
   readonly logger: HumanlikeDecisionLogger;
   private awareness?: AwarenessEngine;
   private memoryHooks?: HumanlikeMemoryHooks;
-  private completionFn?: FastReplyCompletionFn;
   private turnSeq = 0;
 
   constructor(options: HumanlikeEngineOptions = {}) {
     this.states = new HumanlikeStateEngine(options.stateDir);
     this.logger = new HumanlikeDecisionLogger(options.auditDir);
     this.awareness = options.awareness;
-    this.completionFn = options.completionFn;
   }
 
   setAwareness(awareness?: AwarenessEngine): void {
@@ -49,10 +42,6 @@ export class HumanlikeEngine {
 
   setMemoryHooks(hooks?: HumanlikeMemoryHooks): void {
     this.memoryHooks = hooks;
-  }
-
-  setCompletionFn(fn?: FastReplyCompletionFn): void {
-    this.completionFn = fn;
   }
 
   async recordInboundMessage(scopeId: string, userId: number, text: string, now: number, timezoneOffsetHours = 8): Promise<void> {
@@ -115,7 +104,6 @@ export class HumanlikeEngine {
 
     let effort = pickEffort({
       state,
-      triggerMode: input.triggerMode,
       userKey,
       text: rawText,
       hasAttachments: Boolean(input.hasAttachments),
@@ -129,23 +117,8 @@ export class HumanlikeEngine {
       effort = 'L0';
     }
 
-    let l1Candidate: string | undefined;
-    if (effort === 'L1') {
-      let slang: readonly string[] = [];
-      if (this.memoryHooks?.getGroupSlang) {
-        try {
-          slang = await this.memoryHooks.getGroupSlang(input.scopeId);
-        } catch {
-          slang = [];
-        }
-      }
-      const pool = [...cfg.l1Phrases, ...slang.slice(0, 8)];
-      l1Candidate = this.utteranceGuard.pickLeastRepeated(input.scopeId, pool, rng);
-      if (!l1Candidate) effort = 'L2';
-    }
-
     let fewShotSection: string | undefined;
-    if (cfg.fewShotEnabled && effort !== 'L0' && effort !== 'L1' && !isPrivate) {
+    if (cfg.fewShotEnabled && effort !== 'L0' && !isPrivate) {
       const samples = this.awareness?.getRecentHumanMessages?.(input.scopeId, 80) ?? [];
       fewShotSection = buildDynamicFewShotSection({
         samples,
@@ -158,14 +131,6 @@ export class HumanlikeEngine {
     }
 
     const delayMs = jitteredDelayMs(cfg.typingBasePauseMs, cfg.typingJitterRatio, rng, 500);
-    const canUseFastReply = effort === 'L2'
-      && cfg.l2FastModelEnabled
-      && isEligibleForFastReply({
-        text: rawText,
-        hasAttachments: input.hasAttachments,
-        isPrivate,
-      });
-
     return {
       seed,
       triggerMode: input.triggerMode,
@@ -175,41 +140,8 @@ export class HumanlikeEngine {
       intention,
       stateFacts: this.states.formatStateFacts(state, userKey),
       fewShotSection,
-      l1Candidate,
       delayMs,
-      canUseFastReply,
     };
-  }
-
-  async tryFastReply(params: {
-    readonly scopeId: string;
-    readonly plan: HumanlikeTurnPlan;
-    readonly cfg: HumanlikeConfig;
-    readonly gatewayModels: GatewayModelConfig;
-    readonly triggerSpeaker: string;
-    readonly triggerText: string;
-    readonly allowSilentSkip: boolean;
-    readonly persona?: string;
-    readonly mapper?: OpaqueIdMapper;
-  }): Promise<string | null> {
-    if (!params.plan.canUseFastReply) return null;
-    const recentSamples: readonly RecentHumanSample[] = this.awareness?.getRecentHumanMessages?.(params.scopeId, 12) ?? [];
-    return runFastReply({
-      scopeId: params.scopeId,
-      botName: params.cfg.botName,
-      gatewayModels: params.gatewayModels,
-      stateFacts: params.plan.stateFacts,
-      style: params.plan.style,
-      recentMessages: recentSamples,
-      triggerSpeaker: params.triggerSpeaker,
-      triggerText: params.triggerText,
-      allowSilentSkip: params.allowSilentSkip,
-      fewShotSection: params.plan.fewShotSection,
-      persona: params.persona,
-      mapper: params.mapper,
-      resolveDisplayName: uid => this.awareness?.roster.getDisplayLabel(params.scopeId, uid, params.mapper?.toUserRef(uid)),
-      completionFn: this.completionFn,
-    });
   }
 
   postProcessText(params: {
@@ -243,16 +175,23 @@ export class HumanlikeEngine {
     return jitteredDelayMs(cfg.typingBasePauseMs + typingMs, cfg.typingJitterRatio, rng, 600);
   }
 
-  recordBotSent(scopeId: string, text: string, cfg: HumanlikeConfig, isProactive = false): void {
-    this.utteranceGuard.record(scopeId, text);
-    this.states.recordBotSent(scopeId, Date.now(), isProactive, cfg.timezoneOffsetHours);
+  recordBotSent(scopeId: string, cfg: HumanlikeConfig): void {
+    this.states.recordBotSent(scopeId, Date.now(), false, cfg.timezoneOffsetHours);
+  }
+
+  recordProactiveTrigger(scopeId: string, cfg: HumanlikeConfig): void {
+    this.states.recordProactiveTrigger(scopeId, Date.now(), cfg.timezoneOffsetHours);
+  }
+
+  recordProactiveReply(scopeId: string, cfg: HumanlikeConfig): void {
+    this.states.recordProactiveReply(scopeId, Date.now(), cfg.timezoneOffsetHours);
   }
 
   logDecision(params: {
     readonly cfg: HumanlikeConfig;
     readonly scopeId: string;
     readonly plan: HumanlikeTurnPlan;
-    readonly bypass: 'none' | 'l0_drop' | 'l1_pool' | 'l2_fast_reply';
+    readonly bypass: 'none' | 'l0_drop';
     readonly note?: string;
   }): void {
     if (!params.cfg.decisionLogEnabled) return;

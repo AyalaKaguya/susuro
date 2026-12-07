@@ -73,6 +73,7 @@ export interface InboundTurnMeta {
   readonly assetRefs?: readonly string[];
   readonly spokenTrigger?: boolean;
   readonly alreadyRecorded?: boolean;
+  readonly onFirstDelivery?: () => void;
   readonly humanlikeContext?: {
     readonly enabled: boolean;
     readonly botName: string;
@@ -131,6 +132,7 @@ type QueueItem =
       detachTurnSeq: number;
       sentViaMcp: number;
       allowSilentSkip: boolean;
+      onFirstDelivery?: () => void;
       nameMention?: boolean;
       wakeWord?: WakeWordMatch;
       reactedMessageId?: string;
@@ -667,6 +669,7 @@ export class ConversationLoop {
       triggerInbound: inbound,
       actor,
       allowSilentSkip: Boolean(meta.allowSilentSkip),
+      onFirstDelivery: meta.onFirstDelivery,
       nameMention: meta.nameMention,
       wakeWord: meta.wakeWord,
     });
@@ -680,10 +683,22 @@ export class ConversationLoop {
     triggerInbound: QQInbound;
     actor: ActorIdentity;
     allowSilentSkip: boolean;
+    onFirstDelivery?: () => void;
     nameMention?: boolean;
     wakeWord?: WakeWordMatch;
   }): Promise<void> {
     const { sessionId, isPrimary, promptText, promptImages, triggerInbound, actor, allowSilentSkip, nameMention, wakeWord } = params;
+    let onFirstDelivery = params.onFirstDelivery;
+    const notifyFirstDelivery = onFirstDelivery && (() => {
+      const notify = onFirstDelivery;
+      onFirstDelivery = undefined;
+      try {
+        notify?.();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`[susuro:bridge] delivery callback error in ${this.scopeId}: ${message}\n`);
+      }
+    });
     const toolCalls = new Map<string, AcpToolCallInfo>();
     const abortController = new AbortController();
     this.activeTurnControllers.add(abortController);
@@ -803,7 +818,7 @@ export class ConversationLoop {
     }
 
     const mcpToken = this.sessionMcpTokens.get(sessionId);
-    this.infra.chatMcp?.beginTurn(mcpToken, { actor, triggerInbound });
+    this.infra.chatMcp?.beginTurn(mcpToken, { actor, triggerInbound, onFirstDelivery: notifyFirstDelivery });
     this.acp.setSessionActor?.(sessionId, actor);
     const promptPromise = this.acp.promptSession(
       sessionId,
@@ -857,6 +872,7 @@ export class ConversationLoop {
             detachTurnSeq,
             sentViaMcp,
             allowSilentSkip,
+            onFirstDelivery: sentViaMcp === 0 ? notifyFirstDelivery : undefined,
             nameMention,
             wakeWord,
             reactedMessageId: handedOffReaction,
@@ -873,7 +889,7 @@ export class ConversationLoop {
             releaseForeground();
             return;
           }
-          await this.deliverReply(result.outputText, triggerInbound.messageId, triggerInbound.userId, true);
+          await this.deliverReply(result.outputText, triggerInbound.messageId, triggerInbound.userId, true, notifyFirstDelivery);
         }
         await clearPendingReaction();
         releaseForeground();
@@ -907,6 +923,7 @@ export class ConversationLoop {
             detachTurnSeq,
             sentViaMcp,
             allowSilentSkip,
+            onFirstDelivery: sentViaMcp === 0 ? notifyFirstDelivery : undefined,
             nameMention,
             wakeWord,
             reactedMessageId: handedOffReaction,
@@ -954,7 +971,7 @@ export class ConversationLoop {
         result.stopReason === 'end_turn' &&
         result.outputText.trim().length > 0
       ) {
-        await this.deliverReply(result.outputText, item.triggerInbound.messageId, item.triggerInbound.userId, true);
+        await this.deliverReply(result.outputText, item.triggerInbound.messageId, item.triggerInbound.userId, true, item.onFirstDelivery);
         return;
       }
 
@@ -991,6 +1008,7 @@ export class ConversationLoop {
       this.infra.chatMcp?.beginTurn(mcpToken, {
         actor: item.actor,
         triggerInbound: item.triggerInbound,
+        onFirstDelivery: item.onFirstDelivery,
       });
       this.acp.setSessionActor?.(sessionId, item.actor);
 
@@ -999,7 +1017,7 @@ export class ConversationLoop {
         if (!this.infra.chatMcp) {
           const reply = continuationResult.outputText.trim();
           if (reply && !(item.allowSilentSkip && isSilentReply(reply))) {
-            await this.deliverReply(reply, item.triggerInbound.messageId, item.triggerInbound.userId, true);
+            await this.deliverReply(reply, item.triggerInbound.messageId, item.triggerInbound.userId, true, item.onFirstDelivery);
           }
         }
       } catch (error) {
@@ -1026,10 +1044,12 @@ export class ConversationLoop {
     replyToMessageId: string | undefined,
     targetUserId: number,
     recordContext: boolean,
+    onFirstDelivery?: () => void,
   ): Promise<void> {
     const clean = text.trim();
     if (!clean) return;
     const sentId = await this.sendReply(this.scopeId, clean, replyToMessageId);
+    if (sentId) onFirstDelivery?.();
     if (recordContext) {
       this.context.appendAssistant(clean, sentId);
       this.infra.awareness?.recordBotReply(this.scopeId, sentId, targetUserId, clean);

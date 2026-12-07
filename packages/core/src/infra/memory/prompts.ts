@@ -39,7 +39,8 @@ function formatClock(ts: number): string {
 function compactQuote(text: string, maxLen = 220): string {
   const flat = text.replace(/\s+/gu, ' ').trim();
   if (flat.length <= maxLen) return flat;
-  return `${flat.slice(0, maxLen)}…`;
+  const excerpt = flat.slice(0, maxLen).replace(/[\uD800-\uDBFF]$/u, '');
+  return `${excerpt}…`;
 }
 
 export function formatMessagesForPrompt(

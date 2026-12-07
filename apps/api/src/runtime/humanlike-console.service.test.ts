@@ -8,7 +8,7 @@ import { FirewallConsoleService } from './firewall-console.service.js';
 import { HumanlikeConsoleService } from './humanlike-console.service.js';
 import type { SusuroRuntimeService } from './susuro-runtime.service.js';
 
-test('HumanlikeConsoleService summarizes per-group overrides, models, and filters decision logs safely', async () => {
+test('HumanlikeConsoleService summarizes per-group overrides and filters historical decision logs safely', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-hl-console-'));
   try {
     const auditDir = path.join(tmpDir, 'audit');
@@ -23,14 +23,6 @@ test('HumanlikeConsoleService summarizes per-group overrides, models, and filter
 [permissions]
 audit_enabled = true
 audit_dir = ${JSON.stringify(auditDir)}
-
-[gateway_models.providers.gemma-e4b-local]
-name = "Local Gemma"
-base_url = "http://127.0.0.1:18080/v1"
-
-[gateway_models.fast_reply]
-provider = "gemma-e4b-local"
-model = "google/gemma-4-E4B-it-qat-q4_0"
 
 [humanlike]
 enabled = true
@@ -74,7 +66,6 @@ enabled = false
     const svc = new HumanlikeConsoleService(mockRuntime);
     const status = await svc.getStatus();
     assert.equal(status.globalEnabled, true);
-    assert.equal(status.fastReplyModel, 'google/gemma-4-E4B-it-qat-q4_0');
     assert.equal(status.enabledGroupCount, 1);
     assert.equal(status.totalGroupCount, 2);
     assert.equal(status.todaySummary.total, 3);
@@ -115,14 +106,6 @@ private_enabled = true
 [firewall]
 allow_private = true
 allow_friend_private = true
-
-[gateway_models.providers.gemma-e4b-local]
-name = "Local Gemma"
-base_url = "http://127.0.0.1:18080/v1"
-
-[gateway_models.fast_reply]
-provider = "gemma-e4b-local"
-model = "google/gemma-4-E4B-it-qat-q4_0"
 
 [humanlike]
 enabled = true

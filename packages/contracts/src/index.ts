@@ -106,7 +106,6 @@ export interface GatewayModelProvider {
 
 export interface GatewayModelConfig {
   readonly decision?: GatewayModelSelection;
-  readonly fast_reply?: GatewayModelSelection;
   readonly bert?: GatewayModelSelection;
   readonly memory?: GatewayModelSelection;
   readonly vision?: GatewayModelSelection;
@@ -764,9 +763,6 @@ export interface HumanlikeStatusResponse {
   readonly asOf: number;
   readonly globalEnabled: boolean;
   readonly botName: string;
-  readonly fastReplyModel: string | null;
-  readonly fastReplyProvider: string | null;
-  readonly decisionFallbackModel: string | null;
   readonly enabledGroupCount: number;
   readonly totalGroupCount: number;
   readonly todaySummary: HumanlikeBypassCounts;

@@ -32,10 +32,6 @@ request_timeout_ms = 120000
 # provider = "local"
 # model = "decision-model"
 #
-# [gateway_models.fast_reply]
-# provider = "local"
-# model = "fast-reply-model"
-#
 # [gateway_models.bert]
 # provider = "local"
 # model = "bert-model"
@@ -139,7 +135,7 @@ wake_words = ["苏苏洛", "susuro"]
 persona_wake_words = []
 # 示例：persona_wake_words = [{ word = "技术苏苏洛", persona = "用简短、具体的语言回答技术问题。" }]
 
-# [awareness] 之后可按需启用低成本拟人化行为层（默认关闭）
+# 拟人化判断是否介入群聊。选中的回合由主 Agent 处理。
 # [humanlike]
 # enabled = false
 # coalesce_window_ms = 2800

@@ -81,12 +81,17 @@ export interface ChatMcpOutboundCallbacks {
   recordWorkspaceAudit?: (event: WorkspaceAuditRecord) => void;
 }
 
+interface TurnDelivery {
+  sentCount: number;
+  onFirstDelivery?: () => void;
+}
+
 interface SessionState {
   readonly token: string;
   readonly scopeId: string;
   actor?: ActorIdentity;
   triggerInbound?: QQInbound;
-  turnSentCount: number;
+  turnDelivery: TurnDelivery;
   readonly scheduled?: {
     readonly actor: ActorIdentity;
     readonly event: ScheduledTaskWake;
@@ -710,7 +715,7 @@ export class ChatMcpServer {
 
   registerSession(scopeId: string): string {
     const token = randomBytes(20).toString('hex');
-    this.sessions.set(token, { token, scopeId, turnSentCount: 0 });
+    this.sessions.set(token, { token, scopeId, turnDelivery: { sentCount: 0 } });
     return token;
   }
 
@@ -720,7 +725,7 @@ export class ChatMcpServer {
       token,
       scopeId: actor.scopeId,
       actor,
-      turnSentCount: 0,
+      turnDelivery: { sentCount: 0 },
       scheduled: { actor, event, canRun },
     });
     return token;
@@ -738,18 +743,28 @@ export class ChatMcpServer {
     }
   }
 
-  beginTurn(sessionToken: string | undefined, meta: { actor?: ActorIdentity; triggerInbound?: QQInbound }): void {
+  beginTurn(
+    sessionToken: string | undefined,
+    meta: { actor?: ActorIdentity; triggerInbound?: QQInbound; onFirstDelivery?: () => void },
+  ): void {
     if (!sessionToken) return;
     const session = this.sessions.get(sessionToken);
     if (!session) return;
     session.actor = meta.actor;
     session.triggerInbound = meta.triggerInbound;
-    session.turnSentCount = 0;
+    session.turnDelivery = { sentCount: 0, onFirstDelivery: meta.onFirstDelivery };
   }
 
   getTurnSentCount(sessionToken: string | undefined): number {
     if (!sessionToken) return 0;
-    return this.sessions.get(sessionToken)?.turnSentCount ?? 0;
+    return this.sessions.get(sessionToken)?.turnDelivery.sentCount ?? 0;
+  }
+
+  private recordTurnDelivery(turn: TurnDelivery): void {
+    turn.sentCount += 1;
+    const notify = turn.onFirstDelivery;
+    turn.onFirstDelivery = undefined;
+    notify?.();
   }
 
   getMcpDeclaration(sessionToken: string): AcpMcpServerDeclaration {
@@ -1218,6 +1233,7 @@ export class ChatMcpServer {
     }
     const scopeId = session.scopeId;
     const mapper = this.contextStore.getMapper(scopeId);
+    const turnDelivery = session.turnDelivery;
 
     switch (name) {
       case 'get_chat_image_description': {
@@ -1252,7 +1268,7 @@ export class ChatMcpServer {
           canSend: () => this.sessions.get(session.token) === session && Boolean(this.callbacks.canSendVoice?.(scopeId)),
         });
         if (!result.sent) throw new Error(result.reason ?? '语音回复发送失败');
-        session.turnSentCount += 1;
+        this.recordTurnDelivery(turnDelivery);
         return [{ type: 'text', text: JSON.stringify({
           sent: true,
           ...(result.messageId ? { msg_ref: mapper.toMsgRef(result.messageId) } : {}),
@@ -1678,7 +1694,7 @@ export class ChatMcpServer {
         if (!sendRes.sent) {
           throw new Error(sendRes.reason ?? 'Message send failed or was blocked');
         }
-        session.turnSentCount += 1;
+        this.recordTurnDelivery(turnDelivery);
         const msgRef = sendRes.messageId ? mapper.toMsgRef(sendRes.messageId) : undefined;
         const markdownNotice = resolved.markdownStripped
           ? `检测到回复包含 Markdown 符号（${formatMarkdownKindsZh(resolved.detectedMarkdownKinds)}），已自动清理为纯文本后发出。QQ 聊天严禁使用 Markdown 符号，请后续直接输出纯文本。`
@@ -1749,7 +1765,7 @@ export class ChatMcpServer {
         if (!sendRes.sent) {
           throw new Error(sendRes.reason ?? 'Forward bundle send failed or was blocked');
         }
-        session.turnSentCount += 1;
+        this.recordTurnDelivery(turnDelivery);
         const msgRef = sendRes.messageId ? mapper.toMsgRef(sendRes.messageId) : undefined;
         const markdownNotice = anyMarkdownStripped
           ? `检测到合并转发节点包含 Markdown 符号（${formatMarkdownKindsZh([...detectedMarkdownKinds])}），已自动清理为纯文本后发出。QQ 聊天严禁使用 Markdown 符号，请后续直接输出纯文本。`
@@ -1782,7 +1798,7 @@ export class ChatMcpServer {
         if (!sendRes.sent) {
           throw new Error(sendRes.reason ?? 'File send failed or was blocked');
         }
-        session.turnSentCount += 1;
+        this.recordTurnDelivery(turnDelivery);
         return [{
           type: 'text',
           text: JSON.stringify({ sent: true, file_name: sendRes.fileName ?? resolved.fileName, bytes: resolved.bytes }),

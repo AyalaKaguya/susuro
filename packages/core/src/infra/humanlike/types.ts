@@ -7,9 +7,11 @@ export type AgentMode = 'sleeping' | 'busy' | 'lurking' | 'chatting' | 'peeking'
 
 export type StyleClusterId = 'sleepy_slacker' | 'casual' | 'hyper_talker' | 'cold' | 'sarcastic';
 
-export type EffortLevel = 'L0' | 'L1' | 'L2' | 'L3' | 'L4';
+export type EffortLevel = 'L0' | 'L2' | 'L3' | 'L4';
 
-export type IntentionLayer = 'explicit' | 'commitment' | 'reactive' | 'proactive';
+export type HumanlikeTriggerMode = Exclude<TriggerMode, 'none' | 'explicit'> | 'peek_hot_chat';
+
+export type IntentionLayer = 'commitment' | 'reactive' | 'proactive';
 
 export interface StyleProfile {
   readonly id: StyleClusterId;
@@ -61,7 +63,7 @@ export interface DecisionLogRecord {
   readonly triggerMode: TriggerMode | 'peek_hot_chat';
   readonly mode: AgentMode;
   readonly style: StyleClusterId;
-  readonly effort: EffortLevel;
+  readonly effort: EffortLevel | 'L1';
   readonly intention: string | null;
   readonly utility: number | null;
   readonly bypass: 'none' | 'l0_drop' | 'l1_pool' | 'l2_fast_reply';
@@ -70,7 +72,6 @@ export interface DecisionLogRecord {
 }
 
 export interface HumanlikeMemoryHooks {
-  getGroupSlang?(scopeId: string): readonly string[] | Promise<readonly string[]>;
   getPersonAffinity?(scopeId: string, userId: number): number | Promise<number>;
 }
 
@@ -83,22 +84,20 @@ export interface RecentHumanSample {
 
 export interface HumanlikeTurnPlan {
   readonly seed: string;
-  readonly triggerMode: TriggerMode | 'peek_hot_chat';
+  readonly triggerMode: HumanlikeTriggerMode;
   readonly effort: EffortLevel;
   readonly style: StyleProfile;
   readonly mode: AgentMode;
   readonly intention: IntentionDecision;
   readonly stateFacts: string;
   readonly fewShotSection?: string;
-  readonly l1Candidate?: string;
   readonly delayMs: number;
-  readonly canUseFastReply: boolean;
 }
 
 export interface HumanlikePlanInput {
   readonly scopeId: string;
   readonly inbound: QQInbound;
-  readonly triggerMode: TriggerMode | 'peek_hot_chat';
+  readonly triggerMode: HumanlikeTriggerMode;
   readonly config: HumanlikeConfig;
   readonly activity?: ActivityMetrics;
   readonly mapper?: OpaqueIdMapper;

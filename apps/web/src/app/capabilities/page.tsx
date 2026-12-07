@@ -151,7 +151,7 @@ export default function CapabilitiesPage() {
               <div>
                 <CardTitle>拟人化行为层</CardTitle>
                 <CardDescription>
-                  管理消息合并防抖、L0/L1/L2 省流旁路、粘滞风格簇与决策日志。
+                  管理群聊介入、风格和决策日志。拟人化选中的回合由主 Agent 处理。
                 </CardDescription>
               </div>
               <Badge className={asBool(humanlike.enabled, false) ? 'status-badge-ok' : ''}>
@@ -161,13 +161,9 @@ export default function CapabilitiesPage() {
             <CardContent className="flex flex-wrap items-center justify-between gap-3 text-sm">
               <div className="flex flex-wrap items-center gap-3 text-muted-foreground">
                 <span>昵称：<strong className="font-medium text-foreground">{asStr(humanlike.bot_name, '苏苏洛')}</strong></span>
-                <span>L2 小模型分流：{asBool(humanlike.l2_fast_model_enabled, true) ? '开启' : '关闭'}</span>
                 <span>主动看一眼：{asBool(humanlike.proactive_peek_enabled, false) ? '开启' : '关闭'}</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <Button nativeButton={false} size="sm" variant="outline" render={<Link href="/models" />}>
-                  配置 Fast Reply 小模型
-                </Button>
                 <Button nativeButton={false} size="sm" variant="outline" render={<Link href="/firewall/humanlike?scope=global" />}>
                   防火墙流程配置
                 </Button>
