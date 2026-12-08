@@ -27,6 +27,12 @@ export interface PersonMemoryHooks {
   getArchiveMessage?(scopeId: string, messageId: string): MemoryRawMessage | undefined;
 }
 
+function formatBeijingIso(ts: number | null): string | null {
+  if (ts === null || !Number.isFinite(ts)) return null;
+  const shanghai = new Date(ts + 8 * 3_600_000);
+  return `${shanghai.toISOString().slice(0, 19)}+08:00`;
+}
+
 export function archiveMessagesToDtos(mapper: OpaqueIdMapper, messages: readonly MemoryRawMessage[]): ChatMessageDto[] {
   mapper.registerSensitiveUserIds(messages.map(row => row.sender_id));
   mapper.registerSensitiveMessageIds(messages.flatMap(row => row.reply_to ? [row.msg_id, row.reply_to] : [row.msg_id]));
@@ -71,6 +77,8 @@ export function projectPersonProfile(mapper: OpaqueIdMapper, userId: string, pro
     ...(stats ? { stats: {
       ...stats,
       timezone: 'Asia/Shanghai',
+      first_message_time: formatBeijingIso(stats.firstMessageAt),
+      last_message_time: formatBeijingIso(stats.lastMessageAt),
       interactions: stats.interactions.map(row => ({ target_user_ref: mapper.toUserRef(row.targetUserId), replyCount: row.replyCount })),
     } } : {}),
     profiles: Object.fromEntries(dossier.profiles.map(row => [row.field, row.value])),

@@ -270,7 +270,7 @@ const RECALL_MEMORY_TOOL: ToolDefinition = {
 
 const PERSON_PROFILE_TOOL: ToolDefinition = {
   name: 'get_person_profile',
-  description: '按成员句柄查当前群的画像、发言统计、参与情景、关系和原话。省略 user_ref 时查当前发言者。可先用 list_chat_members 查外号并区分同名成员。',
+  description: '总结成员历史发言、分析用户画像/长期观点/活跃规律时的首选工具。按成员句柄查当前群的多日完整画像、画像变化、发言统计（含覆盖时间跨度）、参与情景、关系与代表性原话。省略 user_ref 时查当前发言者；省略 window_days 时覆盖全部历史归档而非仅当天。可先用 list_chat_members 查外号并区分同名成员。',
   annotations: READ_ONLY_ANNOTATIONS,
   inputSchema: {
     type: 'object',
@@ -425,7 +425,7 @@ const ADMIN_TOOL_NAMES = new Set(ADMIN_TOOLS.map(tool => tool.name));
 const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: 'search_chat_messages',
-    description: '检索当前会话中的历史消息（按关键词、发言成员 user_ref、消息类型或游标过滤）。所有编号均为不透明句柄（msg_ref/user_ref/asset_ref）。',
+    description: '检索当前会话中的历史消息（按关键词、发言成员 user_ref、消息类型、日期或游标过滤，每次仅返回一页；在活跃大群里最新 20～40 条往往仅覆盖当天）。如需总结某成员多日发言或画像，请先调用 get_person_profile。所有编号均为不透明句柄（msg_ref/user_ref/asset_ref）。',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',

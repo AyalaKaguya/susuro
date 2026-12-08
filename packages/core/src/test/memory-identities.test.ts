@@ -265,6 +265,8 @@ test('MCP returns exact full profiles, archive pages beyond 500, alias matches, 
     assert.equal(alias.archive_message_count, 525);
     const profile = await invoke('get_person_profile');
     assert.equal(profile.member.user_ref, 'u1');
+    assert.match(profile.stats.first_message_time, /^2020-01-02T\d{2}:\d{2}:\d{2}\+08:00$/u);
+    assert.match(profile.stats.last_message_time, /^2020-01-02T\d{2}:\d{2}:\d{2}\+08:00$/u);
     assert.equal(Object.keys(profile.profiles).length, 28);
     assert.equal(profile.stats.formats.images.count, 2);
     assert.equal(profile.stats.formats.voice.count, 1);

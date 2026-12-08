@@ -14,6 +14,7 @@ import {
   resolveGroupPromptMentions,
   stripMarkdownFormatting,
 } from '../bridge/reply-format.js';
+import { DEFAULT_SYSTEM_PROMPT, resolveBridgeSystemPrompt } from '../infra/config/schema.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
 import { ConfigService } from '../infra/config/service.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
@@ -274,6 +275,10 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       // Prompt contains rules and converted group_prompt without raw QQ IDs
       assert.ok(capturedPrompt.includes('[回复规则]'));
       assert.ok(capturedPrompt.includes('[群聊回复计划]'));
+      assert.ok(capturedPrompt.includes('get_person_profile'));
+      assert.ok(capturedPrompt.includes('recall_memory'));
+      assert.ok(DEFAULT_SYSTEM_PROMPT.includes('get_person_profile'));
+      assert.equal(resolveBridgeSystemPrompt(undefined), DEFAULT_SYSTEM_PROMPT);
       assert.ok(capturedPrompt.includes('不得超过 100 字'));
       assert.match(sendToolDescription ?? '', /20～40 字.*分别调用一次 send_message/u);
       assert.match(sendToolDescription ?? '', /reply_to_msg_ref/u);
@@ -509,6 +514,8 @@ test('AcpBridge preserves comma clauses in MCP send_message even when humanlike 
 enabled = true
 postprocess_enabled = true
 strip_trailing_period = true
+typing_base_pause_ms = 2400
+typing_jitter_ratio = 0.1
 typo_rate = 0
 `,
       'utf8',
@@ -535,7 +542,9 @@ typo_rate = 0
       awareness,
     });
 
+    const textDelays: number[] = [];
     let sendRes: Record<string, unknown> | undefined;
+    let sendRes2: Record<string, unknown> | undefined;
     let bridge: AcpBridge | undefined;
     let mcpUrl = '';
     let mcpHeaders: Record<string, string> = {};
@@ -556,6 +565,12 @@ typo_rate = 0
             segments: [{ type: 'text', text: '你今天就两件事：喊冷，然后被 Susuro 那张密密麻麻的图谱看懵了。' }],
           },
         }, bridge?.chatMcp);
+        sendRes2 = await invokeMcp(mcpUrl, mcpHeaders, 'tools/call', {
+          name: 'send_message',
+          arguments: {
+            segments: [{ type: 'text', text: '前两天你还吐槽 DeepSeek 的 OCR 老返回空，聊了 dsh 和 nix shell。' }],
+          },
+        }, bridge?.chatMcp);
         return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
       },
       async cancelSession() {},
@@ -571,7 +586,10 @@ typo_rate = 0
       perm,
       sandbox,
       firewall,
-      async () => {},
+      async ms => {
+        textDelays.push(ms);
+        return undefined;
+      },
       humanlike,
     );
     bridge.start();
@@ -603,8 +621,13 @@ typo_rate = 0
 
     try {
       const result = sendRes?.result as { isError?: boolean };
+      const result2 = sendRes2?.result as { isError?: boolean };
       assert.equal(result?.isError, false);
-      assert.equal(onebot.sent.length, 1);
+      assert.equal(result2?.isError, false);
+      assert.equal(onebot.sent.length, 2);
+      assert.equal(textDelays.length, 2);
+      assert.ok(textDelays[0]! <= 2600, `first bubble delay should be <=2600ms, got ${textDelays[0]}`);
+      assert.ok(textDelays[1]! <= 1800, `burst follow-up delay should be <=1800ms, got ${textDelays[1]}`);
       const sent = onebot.sent[0]!.action;
       assert.equal(sent.action, 'send_group_msg');
       if (sent.action === 'send_group_msg') {

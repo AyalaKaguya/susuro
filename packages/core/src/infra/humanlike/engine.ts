@@ -169,10 +169,24 @@ export class HumanlikeEngine {
     });
   }
 
-  computeTypingDelayMs(scopeId: string, textChars: number, cfg: HumanlikeConfig, seed?: string): number {
+  computeTypingDelayMs(
+    scopeId: string,
+    textChars: number,
+    cfg: HumanlikeConfig,
+    seed?: string,
+    options?: { readonly isBurstFollowUp?: boolean },
+  ): number {
+    if (cfg.typingBasePauseMs <= 0) return 0;
     const rng = createSeededRng(seed ?? `${scopeId}:pace:${Date.now()}:${textChars}`);
-    const typingMs = Math.ceil((textChars * 1000) / 8);
-    return jitteredDelayMs(cfg.typingBasePauseMs + typingMs, cfg.typingJitterRatio, rng, 600);
+    const chars = Math.max(0, Math.min(textChars, 60));
+    if (options?.isBurstFollowUp) {
+      const base = Math.min(Math.round(cfg.typingBasePauseMs * 0.35), 600);
+      const typingMs = Math.ceil((chars * 1000) / 22);
+      return Math.min(1800, jitteredDelayMs(base + typingMs, cfg.typingJitterRatio, rng, 350));
+    }
+    const base = Math.min(cfg.typingBasePauseMs, 1400);
+    const typingMs = Math.ceil((chars * 1000) / 18);
+    return Math.min(2600, jitteredDelayMs(base + typingMs, cfg.typingJitterRatio, rng, 450));
   }
 
   recordBotSent(scopeId: string, cfg: HumanlikeConfig): void {

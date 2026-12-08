@@ -34,6 +34,7 @@ import {
 const PENDING_REACTION_EMOJI_ID = '481';
 const TYPING_CHARS_PER_SECOND = 8;
 const TEXT_SEND_PAUSE_MS = 3000;
+const BURST_FOLLOWUP_WINDOW_MS = 12_000;
 const MAX_PENDING_AUDIO_WAKES = 500;
 const MAX_LOOPS = 200;
 
@@ -85,6 +86,7 @@ export class AcpBridge {
   private readonly firewall: FirewallEngine;
   private readonly textSendQueues = new Map<string, Promise<void>>();
   private readonly voiceSendQueues = new Map<string, Promise<void>>();
+  private readonly lastBotTextSendAt = new Map<string, number>();
   private readonly coalescePending = new Map<string, PendingCoalesceTurn>();
   private readonly activeHumanlikeTurns = new Set<Promise<void>>();
   private sendLifetime = new AbortController();
@@ -298,6 +300,7 @@ export class AcpBridge {
     }
     this.textSendQueues.clear();
     this.voiceSendQueues.clear();
+    this.lastBotTextSendAt.clear();
     this.pendingAudioWakes.clear();
     this.onebot.off('inbound', this.inboundHandler);
     this.onebot.off('file_upload', this.fileUploadHandler);
@@ -897,17 +900,25 @@ export class AcpBridge {
     }
 
     const hlCfg = this.configService.getEffectiveGroupConfig(scopeId).humanlike;
-    const pauseMs = hlCfg.enabled && this.humanlike
-      ? this.humanlike.computeTypingDelayMs(scopeId, chars, hlCfg)
-      : TEXT_SEND_PAUSE_MS + Math.ceil(chars * 1000 / TYPING_CHARS_PER_SECOND);
 
     const { signal } = this.sendLifetime;
     const previous = this.textSendQueues.get(scopeId) ?? Promise.resolve();
     const sending = previous.then(async () => {
       signal.throwIfAborted();
+      const lastSentAt = this.lastBotTextSendAt.get(scopeId) ?? 0;
+      const isBurstFollowUp = lastSentAt > 0 && (Date.now() - lastSentAt) <= BURST_FOLLOWUP_WINDOW_MS;
+      const pauseMs = hlCfg.enabled && this.humanlike
+        ? this.humanlike.computeTypingDelayMs(scopeId, chars, hlCfg, undefined, { isBurstFollowUp })
+        : isBurstFollowUp
+          ? Math.min(1800, 600 + Math.ceil((Math.min(chars, 50) * 1000) / 22))
+          : TEXT_SEND_PAUSE_MS + Math.ceil(chars * 1000 / TYPING_CHARS_PER_SECOND);
       await this.waitBeforeTextSend(pauseMs, signal);
       if (canSend && !canSend()) throw new Error('定时提醒已停用、取消或过期');
-      return this.onebot.send(scopeId, action, signal);
+      const receipt = await this.onebot.send(scopeId, action, signal);
+      if (receipt.outcome === 'confirmed') {
+        this.lastBotTextSendAt.set(scopeId, Date.now());
+      }
+      return receipt;
     });
     const tail = sending.then(() => undefined, () => undefined);
     this.textSendQueues.set(scopeId, tail);

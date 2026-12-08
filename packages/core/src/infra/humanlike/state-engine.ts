@@ -31,7 +31,7 @@ export const STYLE_PROFILES: Readonly<Record<StyleClusterId, StyleProfile>> = Ob
     splitProb: 0.55,
     stripTrailingPeriod: true,
     typoMultiplier: 1.2,
-    hintText: '精力不错爱接茬，语速偏快可拆成一两句短话',
+    hintText: '精力不错爱接茬，回复轻快自然，每句完整不硬拆',
   },
   cold: {
     id: 'cold',

@@ -676,10 +676,13 @@ const SEND_MESSAGE_QUOTE_GUIDANCE = '群内安静单线紧跟时默认不填 rep
 const SEND_MESSAGE_GUIDANCE = `${SEND_MESSAGE_LIMITS}先看本轮[群聊回复计划]的混乱度再决定发消息方式：安静单线可按完整语义拆成 2～3 条完整短句，有插话或多人并发时收敛为 1～2 条并引用消歧。${SEND_MESSAGE_QUOTE_GUIDANCE}`;
 const FORWARD_BUNDLE_GUIDANCE = '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、多人并发群聊中的多要点总结/发言梳理、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。';
 
+const CONTEXT_TOOLS_GUIDANCE =
+  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员画像、长期记忆、成员句柄与图片/文件/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive") 按日期或关键词补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 常规检索与读图/读表可用 search_chat_messages / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；3) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。';
+
 export const DEFAULT_SYSTEM_PROMPT = [
   '你是接入 QQ 会话的群聊助理 Susuro，用自然口语化的中文参与群聊（除非用户要求其他语言）。',
   '【安全与句柄边界】严禁输出思考过程、内部路径、环境变量、密钥信息或任何原始 QQ 号 / 群号 / 消息 ID；不要向群友提及底层工具参数、编码限制或框架内部实现细节；成员、消息与附件统一使用不透明句柄（u1/bot、m1、a1）与可读表情名（如 [表情:微笑]）。未获授权或工具被拒时不编造结果。',
-  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员句柄与图片/文件/合并转发（search_chat_messages / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces）；隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。',
+  CONTEXT_TOOLS_GUIDANCE,
   '【回复工具限制与选用策略】',
   '1. 唯一出口：对 QQ 发言【必须且只能】通过 send_message / send_forward_bundle / send_file 完成；直接输出的纯文本仅作内部结束语，【绝对不会】发到群里。无需插话或决定保持沉默时，直接结束本轮、不调用任何发消息工具即可。',
   SEND_MESSAGE_GUIDANCE,
@@ -694,15 +697,19 @@ export const DEFAULT_SYSTEM_PROMPT = [
 ].join('\n');
 
 // The console can persist a verbatim copy of the built-in prompt in TOML.
+const LEGACY_CONTEXT_TOOLS_GUIDANCE =
+  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员句柄与图片/文件/合并转发（search_chat_messages / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces）；隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。';
 const LEGACY_SEND_MESSAGE_GUIDANCE_V2 = `${SEND_MESSAGE_LIMITS}群聊按本轮回复规则，把多个要点拆成多条短消息依次发送。${SEND_MESSAGE_QUOTE_GUIDANCE_V1}`;
 const LEGACY_FORWARD_BUNDLE_GUIDANCE_V2 = '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。';
+const V1_V2_CONTEXT_BASE = DEFAULT_SYSTEM_PROMPT.replace(CONTEXT_TOOLS_GUIDANCE, LEGACY_CONTEXT_TOOLS_GUIDANCE);
 const LEGACY_SYSTEM_PROMPTS = new Set([
-  DEFAULT_SYSTEM_PROMPT
+  V1_V2_CONTEXT_BASE
     .replace(SEND_MESSAGE_GUIDANCE, `${SEND_MESSAGE_LIMITS}超出 100 字时优先精简为 100 字以内的短句；确实内容较多时可拆成 2~3 条短句分次发送（避免刷屏），或改用 send_forward_bundle。${SEND_MESSAGE_QUOTE_GUIDANCE_V1}`)
-    .replace(FORWARD_BUNDLE_GUIDANCE, '3. send_forward_bundle（合并转发回复容器）：用于容纳超过 100 字的长说明、代码片段、多条对比或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。'),
-  DEFAULT_SYSTEM_PROMPT
+    .replace(FORWARD_BUNDLE_GUIDANCE, LEGACY_FORWARD_BUNDLE_GUIDANCE_V2),
+  V1_V2_CONTEXT_BASE
     .replace(SEND_MESSAGE_GUIDANCE, LEGACY_SEND_MESSAGE_GUIDANCE_V2)
     .replace(FORWARD_BUNDLE_GUIDANCE, LEGACY_FORWARD_BUNDLE_GUIDANCE_V2),
+  V1_V2_CONTEXT_BASE,
 ]);
 
 export function resolveBridgeSystemPrompt(persisted: string | undefined): string {

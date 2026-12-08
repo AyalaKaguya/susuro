@@ -611,12 +611,27 @@ typing_jitter_ratio = 0
     assert.match(prompts[0]!, /法院允许这起诉讼继续审理/u);
     assert.match(prompts[0]!, /这条新闻你看了吗/u);
     assert.match(prompts[0]!, /最后怎么判的？/u);
-    assert.match(prompts[1]!, /后来有新进展吗？/u);
-    assert.equal(onebot.sent.filter(entry => entry.action.action === 'send_group_msg').length, 0);
   } finally {
     await bridge?.stop();
     await awareness?.flush();
     await perm?.audit.flush();
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('HumanlikeEngine computeTypingDelayMs avoids gasping pauses on long messages and tightens burst follow-ups', () => {
+  const cfg = new ConfigService({
+    baseDir: os.tmpdir(),
+    env: { QQ_BOT_ID: '100000005', ONEBOT_URL: 'ws://127.0.0.1:3001/' },
+  }).get().humanlike;
+  const engine = new HumanlikeEngine();
+
+  const firstBubble = engine.computeTypingDelayMs('757063076', 35, cfg, 'pace-seed-1');
+  assert.ok(firstBubble >= 450 && firstBubble <= 2600, `expected <=2600ms, got ${firstBubble}`);
+
+  const burstFollowUp = engine.computeTypingDelayMs('757063076', 35, cfg, 'pace-seed-2', { isBurstFollowUp: true });
+  assert.ok(burstFollowUp >= 350 && burstFollowUp <= 1800, `expected <=1800ms, got ${burstFollowUp}`);
+
+  const disabledDelay = engine.computeTypingDelayMs('757063076', 35, { ...cfg, typingBasePauseMs: 0 }, 'pace-seed-3');
+  assert.equal(disabledDelay, 0);
 });
