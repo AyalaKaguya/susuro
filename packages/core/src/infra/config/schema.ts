@@ -192,7 +192,13 @@ const BridgeTomlSchema = z.object({
   system_prompt: z.string().min(1).optional(),
   context_max_messages: z.number().int().min(1).max(200).optional(),
   context_max_chars: z.number().int().min(500).max(100_000).optional(),
+  context_window_ms: z.number().int().min(0).max(30 * 86_400_000).optional(),
+  private_context_window_ms: z.number().int().min(0).max(30 * 86_400_000).optional(),
+  private_context_max_messages: z.number().int().min(1).max(200).optional(),
+  private_context_min_messages: z.number().int().min(0).max(200).optional(),
+  private_context_max_chars: z.number().int().min(500).max(100_000).optional(),
   session_idle_ms: z.number().int().min(30_000).max(86_400_000).optional(),
+  private_session_idle_ms: z.number().int().min(30_000).max(86_400_000).optional(),
   session_max_turns: z.number().int().min(1).max(1000).optional(),
   async_threshold_ms: z.number().int().min(50).max(60_000).optional(),
   async_mode: z.enum(['tool', 'turn']).optional(),
@@ -440,7 +446,13 @@ export interface BridgeConfig {
   readonly systemPrompt: string;
   readonly contextMaxMessages: number;
   readonly contextMaxChars: number;
+  readonly contextWindowMs: number;
+  readonly privateContextWindowMs: number;
+  readonly privateContextMaxMessages: number;
+  readonly privateContextMinMessages: number;
+  readonly privateContextMaxChars: number;
   readonly sessionIdleMs: number;
+  readonly privateSessionIdleMs: number;
   readonly sessionMaxTurns: number;
   readonly asyncThresholdMs: number;
   readonly asyncMode: AsyncMode;

@@ -169,6 +169,7 @@ export class ConversationLoop {
   private primarySession: PrimarySessionState | undefined;
   private pumping = false;
   private stopped = false;
+  private historyHydrated = false;
   private taskSeq = 0;
   private foregroundTurnSeq = 0;
   private idleDrainResolvers: Array<() => void> = [];
@@ -310,6 +311,45 @@ export class ConversationLoop {
     await this.acp.closeSession(sessionId);
   }
 
+  private sessionIdleMs(): number {
+    return this.scopeId.startsWith('private:')
+      ? this.config.privateSessionIdleMs
+      : this.config.sessionIdleMs;
+  }
+
+  private async hydrateContextIfNeeded(now: number): Promise<void> {
+    if (this.historyHydrated) return;
+    this.historyHydrated = true;
+    const awareness = this.infra.awareness;
+    if (!awareness) return;
+
+    const isPrivate = this.scopeId.startsWith('private:');
+    const fetchCount = isPrivate
+      ? Math.max(this.config.privateContextMaxMessages * 2, 60)
+      : Math.max(this.config.contextMaxMessages * 2, 40);
+
+    await awareness.ensureDiskHydrated(this.scopeId).catch(() => {});
+
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeoutPromise = new Promise<void>(resolve => {
+        timer = setTimeout(resolve, 1500);
+        timer.unref?.();
+      });
+      await Promise.race([
+        awareness.hydrateGroupHistory(this.scopeId, fetchCount).catch(() => {}),
+        timeoutPromise,
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const timeline = awareness.getTimeline(this.scopeId, fetchCount);
+    if (timeline.length > 0) {
+      this.context.hydrateFromTimeline(timeline, now);
+    }
+  }
+
   private sessionModelOptions(): SessionModelOptions {
     const overrides = this.infra.getSessionModelOverrides?.(this.scopeId);
     return {
@@ -432,7 +472,7 @@ export class ConversationLoop {
         (isPrivate && targetRole && this.primarySession.boundRole && this.primarySession.boundRole !== targetRole) ||
         this.primarySession.modelOptions.model !== modelOptions.model ||
         this.primarySession.modelOptions.reasoningEffort !== modelOptions.reasoningEffort ||
-        now - this.primarySession.lastUsedAt > this.config.sessionIdleMs ||
+        now - this.primarySession.lastUsedAt > this.sessionIdleMs() ||
         this.primarySession.turnCount >= this.config.sessionMaxTurns)
     ) {
       const expired = this.primarySession;
@@ -541,6 +581,7 @@ export class ConversationLoop {
   }
 
   private async handleInboundTurn(inbound: QQInbound, meta: InboundTurnMeta): Promise<void> {
+    await this.hydrateContextIfNeeded(inbound.ts);
     if (this.infra.awareness) {
       await this.infra.awareness.refreshRosterIfNeeded(this.scopeId);
     }
@@ -561,6 +602,7 @@ export class ConversationLoop {
       : [];
     const roleName = this.infra.permission?.resolveRole(actor);
     const isGroupScope = !this.scopeId.startsWith('private:');
+    const prevLastUsedAt = this.primarySession?.lastUsedAt;
     // Keep group primarySession pinned to member tier; inject admin turns via isolated sessions.
     const adminIsolated = isGroupScope && roleName === 'admin';
     const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(
@@ -644,6 +686,10 @@ export class ConversationLoop {
         }).slice(0, 4);
       })(),
       spokenTrigger: meta.spokenTrigger,
+      timezoneOffsetHours: effectiveGroup?.humanlike.timezoneOffsetHours ?? 8,
+      includeRecentAnchorCount: (!isGroupScope && isPrimary && !isNewSession && prevLastUsedAt && (inbound.ts - prevLastUsedAt) >= 30 * 60_000)
+        ? 6
+        : undefined,
       humanlike: meta.humanlikeContext
         ? {
             enabled: meta.humanlikeContext.enabled,

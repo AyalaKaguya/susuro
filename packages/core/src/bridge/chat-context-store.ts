@@ -705,8 +705,12 @@ export class ChatContextStore {
   private seedFromAwarenessIfNeeded(scopeId: string): void {
     const archive = this.getArchive(scopeId);
     if (archive.seededFromAwareness || !this.deps.awareness) return;
-    archive.seededFromAwareness = true;
+    if (this.deps.awareness.isDiskHydrated(scopeId)) {
+      archive.seededFromAwareness = true;
+    }
     const timeline = this.deps.awareness.getTimeline(scopeId, 120);
+    if (timeline.length === 0) return;
+    const beforeLen = archive.messages.length;
     archive.mapper.registerSensitiveUserIds(timeline.map(item => item.userId));
     for (const item of timeline) {
       if (item.kind !== 'message' && item.kind !== 'bot_reply') continue;
@@ -733,6 +737,9 @@ export class ChatContextStore {
           item.text.includes('[文件:') ||
           item.text.includes('[合并转发'),
       });
+    }
+    if (archive.messages.length > beforeLen) {
+      archive.messages.sort((a, b) => a.ts - b.ts);
     }
   }
 

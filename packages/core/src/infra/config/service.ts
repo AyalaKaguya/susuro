@@ -756,9 +756,27 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
       contextMaxChars: env.ACP_CONTEXT_MAX_CHARS !== undefined
         ? integer('ACP_CONTEXT_MAX_CHARS', env.ACP_CONTEXT_MAX_CHARS, 500, 100_000)
         : (toml.bridge?.context_max_chars ?? 6000),
+      contextWindowMs: env.ACP_CONTEXT_WINDOW_MS !== undefined
+        ? integer('ACP_CONTEXT_WINDOW_MS', env.ACP_CONTEXT_WINDOW_MS, 0, 30 * 86_400_000)
+        : (toml.bridge?.context_window_ms ?? 0),
+      privateContextWindowMs: env.ACP_PRIVATE_CONTEXT_WINDOW_MS !== undefined
+        ? integer('ACP_PRIVATE_CONTEXT_WINDOW_MS', env.ACP_PRIVATE_CONTEXT_WINDOW_MS, 0, 30 * 86_400_000)
+        : (toml.bridge?.private_context_window_ms ?? 172_800_000),
+      privateContextMaxMessages: env.ACP_PRIVATE_CONTEXT_MAX_MESSAGES !== undefined
+        ? integer('ACP_PRIVATE_CONTEXT_MAX_MESSAGES', env.ACP_PRIVATE_CONTEXT_MAX_MESSAGES, 1, 200)
+        : (toml.bridge?.private_context_max_messages ?? 40),
+      privateContextMinMessages: env.ACP_PRIVATE_CONTEXT_MIN_MESSAGES !== undefined
+        ? integer('ACP_PRIVATE_CONTEXT_MIN_MESSAGES', env.ACP_PRIVATE_CONTEXT_MIN_MESSAGES, 0, 200)
+        : (toml.bridge?.private_context_min_messages ?? 12),
+      privateContextMaxChars: env.ACP_PRIVATE_CONTEXT_MAX_CHARS !== undefined
+        ? integer('ACP_PRIVATE_CONTEXT_MAX_CHARS', env.ACP_PRIVATE_CONTEXT_MAX_CHARS, 500, 100_000)
+        : (toml.bridge?.private_context_max_chars ?? 10_000),
       sessionIdleMs: env.ACP_SESSION_IDLE_MS !== undefined
         ? integer('ACP_SESSION_IDLE_MS', env.ACP_SESSION_IDLE_MS, 30_000, 86_400_000)
         : (toml.bridge?.session_idle_ms ?? 1_800_000),
+      privateSessionIdleMs: env.ACP_PRIVATE_SESSION_IDLE_MS !== undefined
+        ? integer('ACP_PRIVATE_SESSION_IDLE_MS', env.ACP_PRIVATE_SESSION_IDLE_MS, 30_000, 86_400_000)
+        : (toml.bridge?.private_session_idle_ms ?? 14_400_000),
       sessionMaxTurns: env.ACP_SESSION_MAX_TURNS !== undefined
         ? integer('ACP_SESSION_MAX_TURNS', env.ACP_SESSION_MAX_TURNS, 1, 1000)
         : (toml.bridge?.session_max_turns ?? 40),

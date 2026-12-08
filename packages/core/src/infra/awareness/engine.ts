@@ -285,6 +285,15 @@ export class AwarenessEngine {
     await task;
   }
 
+  isDiskHydrated(scopeId: string): boolean {
+    return Boolean(this.states.get(scopeId)?.hydratedFromDisk);
+  }
+
+  async ensureDiskHydrated(scopeId: string): Promise<void> {
+    const state = this.getState(scopeId);
+    await this.hydrateDiskHistory(scopeId, state).catch(() => {});
+  }
+
   async hydrateGroupHistory(scopeId: string, count = 40): Promise<void> {
     const pending = this.inflightHydrate.get(scopeId);
     if (pending) {
@@ -377,101 +386,140 @@ export class AwarenessEngine {
     for (const entry of liveIndex) this.indexMessage(state, entry);
   }
 
+  private ingestGatewayHistoryList(
+    scopeId: string,
+    state: GroupSituationState,
+    list: readonly unknown[],
+    botId: number,
+  ): boolean {
+    let added = false;
+    const isPrivate = scopeId.startsWith('private:');
+    for (const entryRaw of list) {
+      const msgRec = asRecord(entryRaw);
+      const uid = positiveId(msgRec?.user_id);
+      const msgId = numericId(msgRec?.message_id);
+      if (!uid || msgId === undefined || msgId === 0) continue;
+      const timeSec = numericId(msgRec?.time);
+      const ts =
+        timeSec !== undefined && timeSec > 0 && timeSec <= Number.MAX_SAFE_INTEGER / 1000
+          ? timeSec * 1000
+          : Date.now();
+      const parsedContent = parseMessageContent(msgRec?.message, botId);
+      const text = parsedContent.text;
+      if (!text) continue;
+      const senderInfo = parseSender(msgRec?.sender);
+      const isBot = uid === botId;
+      if (!isBot) {
+        this.roster.observeSender(scopeId, uid, senderInfo, ts);
+      }
+      const messageId = String(msgId);
+      const kind: TimelineEntryKind = isBot ? 'bot_reply' : 'message';
+      const existingIndex = state.timeline.findIndex(item => item.messageId === messageId && item.kind === kind);
+      if (existingIndex >= 0) {
+        const existing = state.timeline[existingIndex]!;
+        if (!existing.recalled) {
+          // Older timeline records can have lost media markers while retaining their text.
+          const markers = ['[图片]', '[商城表情]', '[语音]', '[视频]', '[合并转发]']
+            .filter(marker => text.includes(marker) && !existing.text.includes(marker));
+          if (parsedContent.audios.length && !text.includes('[语音]')
+            && !/\[(?:语音|音频|文件:)/u.test(existing.text)) markers.push('[音频]');
+          const imageCount = Math.max(existing.imageCount, parsedContent.imageCount);
+          if (markers.length || imageCount !== existing.imageCount || (parsedContent.hasForward && !existing.hasForward)) {
+            const updatedText = [existing.text, ...markers].filter(Boolean).join(' ');
+            state.timeline[existingIndex] = { ...existing, text: updatedText, imageCount, hasForward: existing.hasForward || parsedContent.hasForward };
+            this.indexMessage(state, {
+              messageId, userId: existing.userId, text: updatedText, ts: existing.ts,
+              replyToMsgId: existing.replyToMsgId,
+            });
+            added = true;
+          }
+        }
+        continue;
+      }
+      this.appendTimelineRecord(state, {
+        id: `hist-${messageId}`,
+        messageId,
+        kind,
+        userId: uid,
+        senderLabelHint: isBot ? 'Susuro(Bot)' : (senderInfo?.card || senderInfo?.nickname),
+        qqRoleHint: isPrivate ? undefined : senderInfo?.role,
+        isBot,
+        text,
+        ts,
+        replyToMsgId: parsedContent.replyToMsgId,
+        mentionedUserIds: parsedContent.mentionedUserIds,
+        isAtBot: parsedContent.isAtBot,
+        imageCount: parsedContent.imageCount,
+        hasForward: parsedContent.hasForward,
+      });
+      this.indexMessage(state, {
+        messageId,
+        userId: uid,
+        text,
+        ts,
+        replyToMsgId: parsedContent.replyToMsgId,
+      });
+      added = true;
+    }
+    return added;
+  }
+
   private async runHydration(scopeId: string, count: number): Promise<void> {
     const state = this.getState(scopeId);
     await this.hydrateDiskHistory(scopeId, state).catch(() => {});
     const botId = this.configProvider.get().qq.botId;
 
-    if (!state.hydratedFromGateway && this.queryClient && /^\d+$/.test(scopeId)) {
-      const numericGroup = positiveId(scopeId);
-      if (!numericGroup) return;
-      try {
-        const raw = await this.queryClient.query<unknown>('get_group_msg_history', {
-          group_id: numericGroup,
-          count,
-        });
-        const rec = asRecord(raw);
-        const list = Array.isArray(raw)
-          ? raw
-          : Array.isArray(rec?.messages)
-            ? rec.messages
-            : undefined;
-        if (list) {
-          state.hydratedFromGateway = true;
-          let added = false;
-          for (const entryRaw of list) {
-            const msgRec = asRecord(entryRaw);
-            const uid = positiveId(msgRec?.user_id);
-            const msgId = numericId(msgRec?.message_id);
-            if (!uid || msgId === undefined || msgId === 0) continue;
-            const timeSec = numericId(msgRec?.time);
-            const ts =
-              timeSec !== undefined && timeSec > 0 && timeSec <= Number.MAX_SAFE_INTEGER / 1000
-                ? timeSec * 1000
-                : Date.now();
-            const parsedContent = parseMessageContent(msgRec?.message, botId);
-            const text = parsedContent.text;
-            if (!text) continue;
-            const senderInfo = parseSender(msgRec?.sender);
-            const isBot = uid === botId;
-            if (!isBot) {
-              this.roster.observeSender(scopeId, uid, senderInfo, ts);
+    if (!state.hydratedFromGateway && this.queryClient) {
+      if (/^\d+$/.test(scopeId)) {
+        const numericGroup = positiveId(scopeId);
+        if (!numericGroup) return;
+        try {
+          const raw = await this.queryClient.query<unknown>('get_group_msg_history', {
+            group_id: numericGroup,
+            count,
+          });
+          const rec = asRecord(raw);
+          const list = Array.isArray(raw)
+            ? raw
+            : Array.isArray(rec?.messages)
+              ? rec.messages
+              : undefined;
+          if (list) {
+            state.hydratedFromGateway = true;
+            if (this.ingestGatewayHistoryList(scopeId, state, list, botId)) {
+              this.schedulePersist(scopeId);
             }
-            const messageId = String(msgId);
-            const kind: TimelineEntryKind = isBot ? 'bot_reply' : 'message';
-            const existingIndex = state.timeline.findIndex(item => item.messageId === messageId && item.kind === kind);
-            if (existingIndex >= 0) {
-              const existing = state.timeline[existingIndex]!;
-              if (!existing.recalled) {
-                // Older timeline records can have lost media markers while retaining their text.
-                const markers = ['[图片]', '[商城表情]', '[语音]', '[视频]', '[合并转发]']
-                  .filter(marker => text.includes(marker) && !existing.text.includes(marker));
-                if (parsedContent.audios.length && !text.includes('[语音]')
-                  && !/\[(?:语音|音频|文件:)/u.test(existing.text)) markers.push('[音频]');
-                const imageCount = Math.max(existing.imageCount, parsedContent.imageCount);
-                if (markers.length || imageCount !== existing.imageCount || (parsedContent.hasForward && !existing.hasForward)) {
-                  const updatedText = [existing.text, ...markers].filter(Boolean).join(' ');
-                  state.timeline[existingIndex] = { ...existing, text: updatedText, imageCount, hasForward: existing.hasForward || parsedContent.hasForward };
-                  this.indexMessage(state, {
-                    messageId, userId: existing.userId, text: updatedText, ts: existing.ts,
-                    replyToMsgId: existing.replyToMsgId,
-                  });
-                  added = true;
-                }
-              }
-              continue;
-            }
-            this.appendTimelineRecord(state, {
-              id: `hist-${messageId}`,
-              messageId,
-              kind,
-              userId: uid,
-              senderLabelHint: isBot ? 'Susuro(Bot)' : (senderInfo?.card || senderInfo?.nickname),
-              qqRoleHint: senderInfo?.role,
-              isBot,
-              text,
-              ts,
-              replyToMsgId: parsedContent.replyToMsgId,
-              mentionedUserIds: parsedContent.mentionedUserIds,
-              isAtBot: parsedContent.isAtBot,
-              imageCount: parsedContent.imageCount,
-              hasForward: parsedContent.hasForward,
-            });
-            this.indexMessage(state, {
-              messageId,
-              userId: uid,
-              text,
-              ts,
-              replyToMsgId: parsedContent.replyToMsgId,
-            });
-            added = true;
           }
-          if (added) {
-            this.schedulePersist(scopeId);
-          }
+        } catch {
+          // Optional OneBot extension; ignore unsupported/offline errors
         }
-      } catch {
-        // Optional OneBot extension; ignore unsupported/offline errors
+        return;
+      }
+
+      const priv = /^private:([1-9]\d*)$/u.exec(scopeId);
+      if (priv) {
+        const numericUser = positiveId(priv[1]);
+        if (!numericUser) return;
+        try {
+          const raw = await this.queryClient.query<unknown>('get_friend_msg_history', {
+            user_id: numericUser,
+            count,
+          });
+          const rec = asRecord(raw);
+          const list = Array.isArray(raw)
+            ? raw
+            : Array.isArray(rec?.messages)
+              ? rec.messages
+              : undefined;
+          if (list) {
+            state.hydratedFromGateway = true;
+            if (this.ingestGatewayHistoryList(scopeId, state, list, botId)) {
+              this.schedulePersist(scopeId);
+            }
+          }
+        } catch {
+          // Optional OneBot extension; ignore unsupported/offline errors
+        }
       }
     }
   }

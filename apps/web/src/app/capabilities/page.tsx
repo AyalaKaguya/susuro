@@ -195,11 +195,53 @@ export default function CapabilitiesPage() {
                   onChange={v => updateField(['bridge', 'context_max_chars'], v)}
                 />
                 <NumberField
+                  label="context_window_ms"
+                  value={asNum(bridge.context_window_ms, 0)}
+                  min={0}
+                  max={2592000000}
+                  onChange={v => updateField(['bridge', 'context_window_ms'], v)}
+                />
+                <NumberField
+                  label="private_context_window_ms"
+                  value={asNum(bridge.private_context_window_ms, 172800000)}
+                  min={0}
+                  max={2592000000}
+                  onChange={v => updateField(['bridge', 'private_context_window_ms'], v)}
+                />
+                <NumberField
+                  label="private_context_max_messages"
+                  value={asNum(bridge.private_context_max_messages, 40)}
+                  min={1}
+                  max={200}
+                  onChange={v => updateField(['bridge', 'private_context_max_messages'], v)}
+                />
+                <NumberField
+                  label="private_context_min_messages"
+                  value={asNum(bridge.private_context_min_messages, 12)}
+                  min={0}
+                  max={200}
+                  onChange={v => updateField(['bridge', 'private_context_min_messages'], v)}
+                />
+                <NumberField
+                  label="private_context_max_chars"
+                  value={asNum(bridge.private_context_max_chars, 10000)}
+                  min={500}
+                  max={100000}
+                  onChange={v => updateField(['bridge', 'private_context_max_chars'], v)}
+                />
+                <NumberField
                   label="session_idle_ms"
                   value={asNum(bridge.session_idle_ms, 1800000)}
                   min={30000}
                   max={86400000}
                   onChange={v => updateField(['bridge', 'session_idle_ms'], v)}
+                />
+                <NumberField
+                  label="private_session_idle_ms"
+                  value={asNum(bridge.private_session_idle_ms, 14400000)}
+                  min={30000}
+                  max={86400000}
+                  onChange={v => updateField(['bridge', 'private_session_idle_ms'], v)}
                 />
                 <NumberField
                   label="session_max_turns"

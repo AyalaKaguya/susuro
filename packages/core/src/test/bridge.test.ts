@@ -11,6 +11,7 @@ import { ContextBuffer } from '../bridge/context-buffer.js';
 import { ConversationLoop, type MemoryRecallContextRequest } from '../bridge/conversation-loop.js';
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
 import { ConfigService, buildSusuroConfig } from '../config.js';
+import { AwarenessEngine } from '../infra/awareness/engine.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
 import type { QQInbound } from '../onebot/protocol.js';
 
@@ -823,4 +824,183 @@ test('ContextBuffer detects group chaos and adapts reply_to_msg_ref plan on inte
   }, false);
   assert.match(asyncPrompt, /\[群聊回复计划\]/u);
   assert.match(asyncPrompt, new RegExp(`新增 1 条消息，首条 send_message 必须填写 reply_to_msg_ref="${calmMsgRef}"`, 'u'));
+});
+
+test('private ContextBuffer enforces 48h window, 40-message cap, 12-message 7d fallback, and gap dividers', () => {
+  const config = makeConfig().bridge;
+  const scopeId = 'private:100000004';
+  const botId = 100000005;
+  const mapper = new OpaqueIdMapper(scopeId, botId);
+  const buffer = new ContextBuffer(scopeId, botId, config, mapper);
+  const now = Date.UTC(2026, 11, 8, 5, 45, 0); // 13:45 CST
+
+  // Populate 45 messages inside last 24h -> fullSnapshot should cap at 40 (dropping oldest 5)
+  for (let i = 1; i <= 45; i++) {
+    buffer.appendUser(makeInbound({
+      groupId: scopeId,
+      messageId: `p-${i}`,
+      text: `最近消息-${i}`,
+      directText: `最近消息-${i}`,
+      ts: now - (46 - i) * 60_000,
+    }), '私聊好友');
+  }
+  const triggerRecent = makeInbound({
+    groupId: scopeId,
+    messageId: 'p-trigger',
+    text: '最新提问',
+    directText: '最新提问',
+    ts: now,
+  });
+  buffer.appendUser(triggerRecent, '私聊好友');
+  const recentPrompt = buffer.formatInboundPrompt(triggerRecent, {
+    includeSystem: false,
+    fullSnapshot: true,
+    timezoneOffsetHours: 8,
+  }).prompt;
+  assert.ok(!recentPrompt.includes(': 最近消息-5\n'), 'should drop messages beyond 40 cap');
+  assert.ok(recentPrompt.includes(': 最近消息-6\n'));
+  assert.ok(recentPrompt.includes(': 最近消息-45'));
+  assert.match(recentPrompt, /\[12-08 13:\d\d:\d\d m\d+\]/u);
+
+  // Sparse overnight + multi-day history: 4 within 48h, 10 between 3d and 5d, 3 older than 8d
+  const sparseBuffer = new ContextBuffer(scopeId, botId, config, new OpaqueIdMapper(scopeId, botId));
+  const hour = 3_600_000;
+  const day = 86_400_000;
+  sparseBuffer.hydrateFromTimeline([
+    { messageId: 'old-9d-1', kind: 'message', userId: 100000004, displayName: '私聊好友', text: '九天前消息1', ts: now - 9 * day },
+    { messageId: 'old-9d-2', kind: 'message', userId: 100000004, displayName: '私聊好友', text: '九天前消息2', ts: now - 8 * day },
+    ...Array.from({ length: 10 }, (_, idx) => ({
+      messageId: `mid-${idx + 1}`,
+      kind: idx % 2 === 0 ? 'message' : 'bot_reply',
+      userId: idx % 2 === 0 ? 100000004 : botId,
+      isBot: idx % 2 === 1,
+      displayName: idx % 2 === 0 ? '私聊好友' : 'Susuro(Bot)',
+      text: `三天前消息-${idx + 1}`,
+      ts: now - 3 * day + idx * 60_000,
+    })),
+    { messageId: 'rec-1', kind: 'message', userId: 100000004, displayName: '私聊好友', text: '昨晚消息1', ts: now - 14 * hour },
+    { messageId: 'rec-2', kind: 'bot_reply', userId: botId, isBot: true, displayName: 'Susuro(Bot)', text: '昨晚回复1', ts: now - 14 * hour + 30_000 },
+    { messageId: 'rec-3', kind: 'message', userId: 100000004, displayName: '私聊好友', text: '昨晚消息2', ts: now - 12 * hour },
+    { messageId: 'rec-recalled', kind: 'message', userId: 100000004, displayName: '私聊好友', text: '已撤回不应出现', ts: now - 11 * hour, recalled: true },
+  ], now);
+
+  const sparseTrigger = makeInbound({
+    groupId: scopeId,
+    messageId: 'rec-now',
+    text: '昨晚那个继续吗？',
+    directText: '昨晚那个继续吗？',
+    ts: now,
+  });
+  sparseBuffer.appendUser(sparseTrigger, '私聊好友');
+
+  const sparsePrompt = sparseBuffer.formatInboundPrompt(sparseTrigger, {
+    includeSystem: false,
+    fullSnapshot: true,
+    timezoneOffsetHours: 8,
+  }).prompt;
+  // 3 messages inside 48h (< 12 minMessages), so 9 of the 10 3-day-old messages are backfilled to reach 12 total; >7d excluded.
+  assert.ok(!sparsePrompt.includes('九天前消息1'));
+  assert.ok(!sparsePrompt.includes('九天前消息2'));
+  assert.ok(!sparsePrompt.includes(': 三天前消息-1\n'));
+  assert.ok(sparsePrompt.includes(': 三天前消息-2\n'));
+  assert.ok(sparsePrompt.includes(': 三天前消息-10'));
+  assert.ok(sparsePrompt.includes('昨晚消息1'));
+  assert.ok(sparsePrompt.includes('昨晚回复1'));
+  assert.ok(sparsePrompt.includes('昨晚消息2'));
+  assert.ok(!sparsePrompt.includes('已撤回不应出现'));
+  assert.match(sparsePrompt, /--- 间隔 \d+ 天 \d+ 小时 ---/u);
+  assert.match(sparsePrompt, /--- 间隔 12 小时 ---/u);
+});
+
+test('ConversationLoop cold-start hydrates private awareness history and retains idle sessions across privateSessionIdleMs', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-priv-loop-'));
+  try {
+    const scopeId = 'private:100000004';
+    const botId = 100000005;
+    const storageDir = path.join(tmpDir, 'awareness');
+    const cfgSvc = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'nonexistent.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: String(botId),
+        QQ_PRIVATE_ENABLED: '1',
+        ACP_SESSION_IDLE_MS: '60000',
+        ACP_PRIVATE_SESSION_IDLE_MS: '14400000',
+      },
+    });
+    const lastNightTs = Date.now() - 10 * 3_600_000;
+
+    // Session 1: persist last night's conversation via AwarenessEngine and flush to disk
+    const aw1 = new AwarenessEngine(cfgSvc, undefined, { storageDir });
+    aw1.ingest(makeInbound({
+      groupId: scopeId,
+      userId: 100000004,
+      messageId: '9001',
+      text: '昨晚我们在讨论部署脚本迁移',
+      directText: '昨晚我们在讨论部署脚本迁移',
+      ts: lastNightTs,
+    }));
+    aw1.recordBotReply(scopeId, '9002', 100000004, '对，把 systemd 重启改成 bundle 同步', lastNightTs + 15_000);
+    await aw1.flush();
+
+    // Session 2: fresh AwarenessEngine + fresh ConversationLoop (simulates overnight restart)
+    const aw2 = new AwarenessEngine(cfgSvc, undefined, { storageDir });
+    const prompts: string[] = [];
+    let sessionSeq = 0;
+    const mockDriver: AcpDriver = {
+      async createSession(): Promise<AcpSessionHandle> {
+        return { sessionId: `sess-${++sessionSeq}` };
+      },
+      async promptSession(_sessionId: string, text: string): Promise<AcpPromptResult> {
+        prompts.push(text);
+        return { outputText: '好的', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+
+    const cfg = cfgSvc.get();
+    const loop = new ConversationLoop(scopeId, botId, mockDriver, cfg.bridge, async () => 'reply-1', {
+      awareness: aw2,
+      mapper: new OpaqueIdMapper(scopeId, botId),
+    });
+
+    const morningMsg = makeInbound({
+      groupId: scopeId,
+      userId: 100000004,
+      messageId: '9003',
+      text: '今天继续那个部署脚本吗？',
+      directText: '今天继续那个部署脚本吗？',
+      ts: lastNightTs + 10 * 3_600_000,
+    });
+    loop.enqueueInbound(morningMsg, {});
+    await loop.drain();
+
+    assert.equal(sessionSeq, 1);
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0]!.includes('昨晚我们在讨论部署脚本迁移'));
+    assert.ok(prompts[0]!.includes('对，把 systemd 重启改成 bundle 同步'));
+    assert.match(prompts[0]!.split('[当前触发消息')[0]!, /--- 间隔 \d+ 小时 ---/u);
+
+    // Follow-up 1h later (> sessionIdleMs 60s, < privateSessionIdleMs 4h): reuses same session and injects anchor
+    const laterMsg = makeInbound({
+      groupId: scopeId,
+      userId: 100000004,
+      messageId: '9004',
+      text: '那刚才说的检查过了吗？',
+      directText: '那刚才说的检查过了吗？',
+      ts: Date.now() + 3_600_000,
+    });
+    loop.enqueueInbound(laterMsg, {});
+    await loop.drain();
+
+    assert.equal(sessionSeq, 1, 'private session should stay alive under privateSessionIdleMs');
+    assert.equal(prompts.length, 2);
+    assert.ok(prompts[1]!.includes('今天继续那个部署脚本吗？'));
+    await loop.stop();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

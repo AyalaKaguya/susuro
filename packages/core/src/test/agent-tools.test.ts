@@ -1143,8 +1143,8 @@ test('AcpBridge hydrates quoted historical image via OneBot get_msg/get_image an
           const listed = await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/list', {}, bridge?.chatMcp);
           listedTools = (listed.body.result as { tools: typeof listedTools }).tools;
 
-          const quotedRefMatch = /\[回复:(m\d+)\]|引用原消息句柄:\s*(m\d+)/u.exec(text);
-          const quotedRef = quotedRefMatch?.[1] ?? quotedRefMatch?.[2];
+          const quotedRefMatch = /\[回复:(m\d+)\]|引用原消息句柄:\s*(m\d+)|引用原消息\s*\([^\n]*\b(m\d+)\)/u.exec(text);
+          const quotedRef = quotedRefMatch?.[1] ?? quotedRefMatch?.[2] ?? quotedRefMatch?.[3];
           assert.ok(quotedRef, `Expected quoted msg_ref in prompt: ${text}`);
 
           const msgRes = await callMcpHttp(

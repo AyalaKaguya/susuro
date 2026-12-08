@@ -15,6 +15,7 @@ export type OneBotQueryAction =
   | 'get_group_member_list'
   | 'get_group_member_info'
   | 'get_group_msg_history'
+  | 'get_friend_msg_history'
   | 'get_friend_list'
   | 'get_login_info'
   | 'get_msg'
@@ -107,6 +108,7 @@ const supportedQueries: ReadonlySet<OneBotQueryAction> = new Set([
   'get_group_member_list',
   'get_group_member_info',
   'get_group_msg_history',
+  'get_friend_msg_history',
   'get_friend_list',
   'get_login_info',
   'get_msg',

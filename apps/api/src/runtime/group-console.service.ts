@@ -162,7 +162,9 @@ export class GroupConsoleService {
           },
           {
             label: '上下文上限',
-            value: `${cfg.bridge.contextMaxMessages} 条`,
+            value: scopeId.startsWith('private:')
+              ? `${cfg.bridge.privateContextMaxMessages} 条 / ${Math.round(cfg.bridge.privateContextWindowMs / 3_600_000)}h`
+              : `${cfg.bridge.contextMaxMessages} 条`,
           },
         ],
       },

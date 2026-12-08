@@ -90,8 +90,53 @@ export interface AsyncContinuationInput {
   readonly wakeWord?: WakeWordMatch;
 }
 
-function formatTimestamp(ts: number): string {
-  return new Date(ts).toISOString().slice(11, 19);
+export interface ContextTimelineSeed {
+  readonly messageId?: string;
+  readonly kind?: string;
+  readonly userId: number;
+  readonly displayName?: string;
+  readonly isBot?: boolean;
+  readonly text: string;
+  readonly ts: number;
+  readonly replyToMsgId?: string;
+  readonly isAtBot?: boolean;
+  readonly recalled?: boolean;
+}
+
+const CONTEXT_GAP_DIVIDER_MS = 2 * 3_600_000;
+const CONTEXT_FALLBACK_WINDOW_MS = 7 * 86_400_000;
+const DEFAULT_TIMEZONE_OFFSET_HOURS = 8;
+
+function shiftTimezoneDate(ts: number, timezoneOffsetHours: number): Date {
+  return new Date(ts + timezoneOffsetHours * 3_600_000);
+}
+
+function localDayKey(ts: number, timezoneOffsetHours: number): string {
+  return shiftTimezoneDate(ts, timezoneOffsetHours).toISOString().slice(0, 10);
+}
+
+function formatTimestamp(ts: number, timezoneOffsetHours = DEFAULT_TIMEZONE_OFFSET_HOURS, includeDate = false): string {
+  const iso = shiftTimezoneDate(ts, timezoneOffsetHours).toISOString();
+  return includeDate ? `${iso.slice(5, 10)} ${iso.slice(11, 19)}` : iso.slice(11, 19);
+}
+
+function formatGapDivider(gapMs: number): string {
+  const totalHours = Math.floor(gapMs / 3_600_000);
+  if (totalHours >= 24) {
+    const days = Math.floor(totalHours / 24);
+    const hours = totalHours % 24;
+    return hours > 0 ? `--- 间隔 ${days} 天 ${hours} 小时 ---` : `--- 间隔 ${days} 天 ---`;
+  }
+  return `--- 间隔 ${totalHours} 小时 ---`;
+}
+
+function spansMultipleLocalDays(
+  pool: readonly ContextMessage[],
+  triggerTs: number,
+  timezoneOffsetHours: number,
+): boolean {
+  const baseDay = localDayKey(triggerTs, timezoneOffsetHours);
+  return pool.some(msg => localDayKey(msg.ts, timezoneOffsetHours) !== baseDay);
 }
 
 function trimLinesByChars(lines: readonly string[], maxChars: number): string {
@@ -181,20 +226,119 @@ export class ContextBuffer {
       .reverse();
   }
 
+  private getEffectiveLimits(): {
+    readonly maxMessages: number;
+    readonly minMessages: number;
+    readonly maxChars: number;
+    readonly windowMs: number;
+    readonly fallbackWindowMs: number;
+  } {
+    if (this.scopeId.startsWith('private:')) {
+      const maxMessages = this.config.privateContextMaxMessages;
+      return {
+        maxMessages,
+        minMessages: Math.min(this.config.privateContextMinMessages, maxMessages),
+        maxChars: this.config.privateContextMaxChars,
+        windowMs: this.config.privateContextWindowMs,
+        fallbackWindowMs: Math.max(this.config.privateContextWindowMs, CONTEXT_FALLBACK_WINDOW_MS),
+      };
+    }
+    const maxMessages = this.config.contextMaxMessages;
+    return {
+      maxMessages,
+      minMessages: this.config.contextWindowMs > 0 ? Math.min(8, maxMessages) : 0,
+      maxChars: this.config.contextMaxChars,
+      windowMs: this.config.contextWindowMs,
+      fallbackWindowMs: Math.max(this.config.contextWindowMs, CONTEXT_FALLBACK_WINDOW_MS),
+    };
+  }
+
+  private trimMessagesInPlace(): void {
+    const limits = this.getEffectiveLimits();
+    while (this.messages.length > limits.maxMessages + 1) {
+      this.messages.shift();
+    }
+    let totalChars = this.messages.reduce((sum, msg) => sum + msg.text.length, 0);
+    while (this.messages.length > 1 && totalChars > limits.maxChars) {
+      const removed = this.messages.shift();
+      totalChars -= removed?.text.length ?? 0;
+    }
+  }
+
+  hydrateFromTimeline(entries: readonly ContextTimelineSeed[], _now = Date.now()): number {
+    if (this.primaryDeliveredSeq > 0 || entries.length === 0) return 0;
+
+    const dedupKey = (item: Pick<ContextMessage, 'messageId' | 'role' | 'userId' | 'ts' | 'text'>): string =>
+      item.messageId
+        ? `id:${item.role}:${item.messageId}`
+        : `raw:${item.role}:${item.userId}:${item.ts}:${item.text}`;
+
+    const seenKeys = new Set<string>();
+    const combined: Array<Omit<ContextMessage, 'seq'> & { readonly sourceOrder: number }> = [];
+
+    for (const existing of this.messages) {
+      const key = dedupKey(existing);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      combined.push({
+        messageId: existing.messageId,
+        userId: existing.userId,
+        displayName: existing.displayName,
+        role: existing.role,
+        text: existing.text,
+        ts: existing.ts,
+        replyToMsgId: existing.replyToMsgId,
+        directedAtBot: existing.directedAtBot,
+        sourceOrder: combined.length,
+      });
+    }
+
+    let addedCount = 0;
+    for (const entry of entries) {
+      if (entry.recalled) continue;
+      if (entry.kind !== undefined && entry.kind !== 'message' && entry.kind !== 'bot_reply') continue;
+      if (!entry.text || !entry.text.trim()) continue;
+      const role: 'user' | 'assistant' = entry.isBot || entry.kind === 'bot_reply' || entry.userId === this.botId
+        ? 'assistant'
+        : 'user';
+      const candidate: Omit<ContextMessage, 'seq'> = {
+        messageId: entry.messageId,
+        userId: role === 'assistant' ? this.botId : entry.userId,
+        displayName: role === 'assistant' ? 'Susuro(Bot)' : entry.displayName,
+        role,
+        text: entry.text,
+        ts: entry.ts,
+        replyToMsgId: entry.replyToMsgId,
+        ...(role === 'user' && entry.isAtBot ? { directedAtBot: true } : {}),
+      };
+      const key = dedupKey(candidate);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      this.mapper?.registerSensitiveUserIds([candidate.userId]);
+      this.mapper?.registerSensitiveMessageIds([candidate.messageId, candidate.replyToMsgId].filter((id): id is string => Boolean(id)));
+      combined.push({ ...candidate, sourceOrder: combined.length });
+      addedCount += 1;
+    }
+
+    if (addedCount === 0) return 0;
+
+    combined.sort((a, b) => (a.ts - b.ts) || (a.sourceOrder - b.sourceOrder));
+    this.messages.length = 0;
+    this.nextSeq = 1;
+    for (const item of combined) {
+      const { sourceOrder: _order, ...rest } = item;
+      this.messages.push({ seq: this.nextSeq++, ...rest });
+    }
+    this.trimMessagesInPlace();
+    return addedCount;
+  }
+
   private push(entry: Omit<ContextMessage, 'seq'>): ContextMessage {
     this.mapper?.registerSensitiveUserIds([entry.userId]);
     this.mapper?.registerSensitiveMessageIds([entry.messageId, entry.replyToMsgId].filter((id): id is string => Boolean(id)));
     const item: ContextMessage = { seq: this.nextSeq++, ...entry };
     this.messages.push(item);
-
-    while (this.messages.length > this.config.contextMaxMessages) {
-      this.messages.shift();
-    }
-    let totalChars = this.messages.reduce((sum, msg) => sum + msg.text.length, 0);
-    while (this.messages.length > 1 && totalChars > this.config.contextMaxChars) {
-      const removed = this.messages.shift();
-      totalChars -= removed?.text.length ?? 0;
-    }
+    this.trimMessagesInPlace();
     return item;
   }
 
@@ -267,7 +411,12 @@ export class ContextBuffer {
     ].join('\n');
   }
 
-  private formatLine(msg: ContextMessage, botDisplayName?: string): string {
+  private formatLine(
+    msg: ContextMessage,
+    botDisplayName?: string,
+    timezoneOffsetHours = DEFAULT_TIMEZONE_OFFSET_HOURS,
+    includeDate = false,
+  ): string {
     const userRef = this.mapper?.toUserRef(msg.userId);
     const speaker = msg.role === 'assistant'
       ? (botDisplayName ?? msg.displayName ?? 'Susuro(Bot)')
@@ -278,7 +427,37 @@ export class ContextBuffer {
     const replyTag = msg.replyToMsgId
       ? ` [回复:${this.mapper ? this.mapper.toMsgRef(msg.replyToMsgId) : msg.replyToMsgId}]`
       : '';
-    return this.sanitize(`[${formatTimestamp(msg.ts)}${msgRefTag}] ${speaker}${replyTag}: ${msg.text}`);
+    return this.sanitize(`[${formatTimestamp(msg.ts, timezoneOffsetHours, includeDate)}${msgRefTag}] ${speaker}${replyTag}: ${msg.text}`);
+  }
+
+  private formatHistoryBlock(
+    pool: readonly ContextMessage[],
+    triggerTs: number,
+    timezoneOffsetHours: number,
+    botDisplayName: string | undefined,
+    maxChars: number,
+  ): string {
+    if (pool.length === 0) return '';
+    const includeDate = this.scopeId.startsWith('private:') || spansMultipleLocalDays(pool, triggerTs, timezoneOffsetHours);
+    const lines: string[] = [];
+    let prevTs: number | undefined;
+    for (const msg of pool) {
+      if (prevTs !== undefined && msg.ts - prevTs >= CONTEXT_GAP_DIVIDER_MS) {
+        lines.push(formatGapDivider(msg.ts - prevTs));
+      }
+      lines.push(this.formatLine(msg, botDisplayName, timezoneOffsetHours, includeDate));
+      prevTs = msg.ts;
+    }
+    if (prevTs !== undefined && triggerTs - prevTs >= CONTEXT_GAP_DIVIDER_MS) {
+      lines.push(formatGapDivider(triggerTs - prevTs));
+    }
+    const trimmed = trimLinesByChars(lines, maxChars);
+    if (!trimmed) return '';
+    const resultLines = trimmed.split('\n');
+    while (resultLines.length > 0 && resultLines[0]!.startsWith('--- 间隔 ')) {
+      resultLines.shift();
+    }
+    return resultLines.join('\n');
   }
 
   private sanitize(text: string): string {
@@ -373,6 +552,8 @@ export class ContextBuffer {
       audioContext?: readonly unknown[];
       imageContext?: readonly unknown[];
       spokenTrigger?: boolean;
+      timezoneOffsetHours?: number;
+      includeRecentAnchorCount?: number;
       humanlike?: {
         readonly enabled: boolean;
         readonly botName?: string;
@@ -384,6 +565,8 @@ export class ContextBuffer {
   ): { prompt: string; maxSeqIncluded: number } {
     this.mapper?.registerSensitiveUserIds([inbound.userId, inbound.botId, ...inbound.mentionedUserIds]);
     this.mapper?.registerSensitiveMessageIds([inbound.messageId, inbound.replyToMsgId].filter((id): id is string => Boolean(id)));
+    const tz = options.timezoneOffsetHours ?? DEFAULT_TIMEZONE_OFFSET_HOURS;
+    const limits = this.getEffectiveLimits();
     const userRef = this.mapper?.toUserRef(inbound.userId);
     const msgRef = this.mapper && inbound.messageId ? this.mapper.toMsgRef(inbound.messageId) : undefined;
     const hl = options.humanlike?.enabled ? options.humanlike : undefined;
@@ -433,20 +616,41 @@ export class ContextBuffer {
         ? `私聊会话 (${this.scopeId})`
         : `群聊会话 (${this.scopeId})`;
 
-    const isGroupMessage = inbound.kind === 'message' && !this.scopeId.startsWith('private:');
+    const isPrivateScope = this.scopeId.startsWith('private:');
+    const isGroupMessage = inbound.kind === 'message' && !isPrivateScope;
     const history = this.messages.filter(msg => !inbound.messageId || msg.messageId !== inbound.messageId);
-    const recentDelivered = new Set(isGroupMessage && !options.fullSnapshot
-      ? history.filter(msg => msg.seq <= this.primaryDeliveredSeq).slice(-GROUP_CONTEXT_LOOKBACK)
-      : []);
-    const historyPool = options.fullSnapshot
-      ? history
-      : history.filter(msg => msg.seq > this.primaryDeliveredSeq || recentDelivered.has(msg));
+    const recentDelivered = new Set(
+      !options.fullSnapshot
+        ? isGroupMessage
+          ? history.filter(msg => msg.seq <= this.primaryDeliveredSeq).slice(-GROUP_CONTEXT_LOOKBACK)
+          : options.includeRecentAnchorCount && options.includeRecentAnchorCount > 0
+            ? history
+                .filter(msg => msg.seq <= this.primaryDeliveredSeq && msg.ts >= inbound.ts - limits.fallbackWindowMs)
+                .slice(-options.includeRecentAnchorCount)
+            : []
+        : [],
+    );
+
+    let historyPool: ContextMessage[];
+    if (options.fullSnapshot) {
+      if (limits.windowMs > 0) {
+        const inWindow = history.filter(msg => msg.ts >= inbound.ts - limits.windowMs);
+        if (inWindow.length >= limits.minMessages) {
+          historyPool = inWindow.slice(-limits.maxMessages);
+        } else {
+          const fallback = history.filter(msg => msg.ts >= inbound.ts - limits.fallbackWindowMs);
+          const targetCount = Math.min(limits.maxMessages, Math.max(inWindow.length, limits.minMessages));
+          historyPool = fallback.slice(-targetCount);
+        }
+      } else {
+        historyPool = history.slice(-limits.maxMessages);
+      }
+    } else {
+      historyPool = history.filter(msg => msg.seq > this.primaryDeliveredSeq || recentDelivered.has(msg));
+    }
 
     if (historyPool.length > 0) {
-      const historyText = trimLinesByChars(
-        historyPool.map(msg => this.formatLine(msg, botLabel)),
-        this.config.contextMaxChars,
-      );
+      const historyText = this.formatHistoryBlock(historyPool, inbound.ts, tz, botLabel, limits.maxChars);
       if (historyText) {
         sections.push(`[近期会话上下文 - ${scopeLabel}]\n${historyText}`);
       }
@@ -494,7 +698,11 @@ export class ContextBuffer {
       ? ` | 权限等级: ${ROLE_LABELS[options.roleName] ?? options.roleName}`
       : '';
     const msgRefDesc = msgRef ? ` | 消息句柄: ${msgRef}` : '';
-    const timeDesc = isGroupMessage ? ` | 时间: ${formatTimestamp(inbound.ts)}` : '';
+    const timeDesc = isGroupMessage
+      ? ` | 时间: ${formatTimestamp(inbound.ts, tz, false)}`
+      : isPrivateScope
+        ? ` | 时间: ${formatTimestamp(inbound.ts, tz, true)}`
+        : '';
     const assetsDesc = options.assetRefs && options.assetRefs.length > 0
       ? `\n附带资源句柄: ${options.assetRefs.join(', ')} (可用 read_chat_asset 查看)`
       : '';
@@ -562,7 +770,7 @@ export class ContextBuffer {
     const missedLines = input.missedSinceDetach.length > 0
       ? trimLinesByChars(
           input.missedSinceDetach.map(msg => this.formatLine(msg)),
-          Math.floor(this.config.contextMaxChars / 2),
+          Math.floor(this.getEffectiveLimits().maxChars / 2),
         )
       : '';
 

@@ -340,6 +340,31 @@ test('AwarenessEngine flush merges private message history before writing after 
     assert.equal(messages[1]?.text, 'Updated text');
     assert.equal(messages[2]?.replyPreview?.text, 'Updated text');
     assert.deepEqual(await readdir(storageDir), ['private_100000004.json']);
+
+    // Ensure ensureDiskHydrated + get_friend_msg_history merges private gateway history cleanly
+    const mockGateway: RosterQueryClient = {
+      async query<T = unknown>(action: string): Promise<T | undefined> {
+        if (action !== 'get_friend_msg_history') return undefined;
+        return {
+          messages: [
+            {
+              message_id: 104,
+              user_id: 100000005,
+              time: Math.floor((ts + 4000) / 1000),
+              sender: { user_id: 100000005, nickname: 'Susuro' },
+              message: [{ type: 'text', data: { text: 'Private gateway reply' } }],
+            },
+          ],
+        } as T;
+      },
+    };
+    const diskOnly = new AwarenessEngine(configService, mockGateway, { storageDir });
+    assert.equal(diskOnly.isDiskHydrated(scopeId), false);
+    await diskOnly.ensureDiskHydrated(scopeId);
+    assert.equal(diskOnly.isDiskHydrated(scopeId), true);
+    assert.equal(diskOnly.getTimeline(scopeId).length, 4); // 3 messages + 1 recall
+    await diskOnly.hydrateGroupHistory(scopeId, 40);
+    assert.ok(diskOnly.getTimeline(scopeId).some(item => item.messageId === '104' && item.isBot && item.text === 'Private gateway reply'));
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
