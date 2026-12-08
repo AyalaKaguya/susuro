@@ -10,19 +10,22 @@ import { buildClientCapabilities, evaluatePermission } from '../acp/policy.js';
 import { ContextBuffer } from '../bridge/context-buffer.js';
 import { ConversationLoop, type MemoryRecallContextRequest } from '../bridge/conversation-loop.js';
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
-import { ConfigService, readAppConfig } from '../config.js';
+import { ConfigService, buildSusuroConfig } from '../config.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
 import type { QQInbound } from '../onebot/protocol.js';
 
 function makeConfig(overrides: Record<string, string> = {}) {
-  return readAppConfig({
-    ONEBOT_URL: 'ws://127.0.0.1:3001/',
-    QQ_BOT_ID: '100000005',
-    QQ_GROUP_IDS: '100000001,123456',
-    QQ_PRIVATE_ENABLED: '1',
-    ACP_ASYNC_THRESHOLD_MS: '80',
-    ACP_ASYNC_MAX_MS: '5000',
-    ...overrides,
+  return buildSusuroConfig({
+    configPath: path.join(os.tmpdir(), 'susuro-bridge-test-absent.toml'),
+    env: {
+      ONEBOT_URL: 'ws://127.0.0.1:3001/',
+      QQ_BOT_ID: '100000005',
+      QQ_GROUP_IDS: '100000001,123456',
+      QQ_PRIVATE_ENABLED: '1',
+      ACP_ASYNC_THRESHOLD_MS: '80',
+      ACP_ASYNC_MAX_MS: '5000',
+      ...overrides,
+    },
   });
 }
 
@@ -196,10 +199,12 @@ command = "docs-mcp"
   });
 
   const runtimeTools = collectRuntimeAllowedTools(cfgZero);
-  for (const toolName of ['read', 'search', 'fetch', 'view_image', 'web_search', 'subagent']) {
+  for (const toolName of ['read', 'search', 'fetch', 'view_image', 'web_search', 'subagent', 'edit', 'execute']) {
     assert.equal(runtimeTools.includes(toolName), true, `Missing runtime tool: ${toolName}`);
   }
-  assert.equal(runtimeTools.includes('execute'), false);
+  assert.equal(cfgZero.permissions.roles.member.allowedTools.includes('execute'), false);
+  assert.equal(cfgZero.permissions.roles.member.allowedTools.includes('edit'), false);
+  assert.deepEqual(cfgZero.permissions.roles.stranger.allowedTools, []);
 });
 
 test('evaluatePermission and buildClientCapabilities enforce default zero-tool policy', () => {
