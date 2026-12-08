@@ -214,6 +214,7 @@ export {
   type ResolvedGatewayRoleEndpoint,
 } from './infra/gateway/models.js';
 export {
+  GatewayHttpError,
   gatewayChatCompletion,
   gatewayCreateEmbeddings,
   normalizeOpenAiUrl,

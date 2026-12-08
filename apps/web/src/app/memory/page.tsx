@@ -289,6 +289,14 @@ function MemoryWorkspace() {
               scopeId={selectedScopeId}
               selectedBatchId={selectedBatchId}
               refreshVersion={refreshVersion}
+              busy={busy}
+              modelReady={activeModelStatus.ready}
+              onRunSingleBatch={batchId => runAction(() =>
+                apiFetch<MemoryScopeDetailResponse>(
+                  `/api/memory/scopes/${encodeURIComponent(selectedScopeId)}/consolidate`,
+                  { method: 'POST', body: JSON.stringify({ action: 'step', batchId }) },
+                ),
+              )}
             />
           </TabsContent>
         </Tabs>

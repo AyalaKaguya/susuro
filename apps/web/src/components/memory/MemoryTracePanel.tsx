@@ -6,7 +6,7 @@ import type {
   MemoryTraceSummary,
   MemoryTracesResponse,
 } from '@susuro/contracts';
-import { Check, Copy, Eye } from 'lucide-react';
+import { Check, Copy, Eye, RotateCcw } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -23,10 +23,16 @@ export function MemoryTracePanel({
   scopeId,
   selectedBatchId,
   refreshVersion,
+  busy = false,
+  modelReady = false,
+  onRunSingleBatch,
 }: {
   readonly scopeId: string;
   readonly selectedBatchId: string;
   readonly refreshVersion: number;
+  readonly busy?: boolean;
+  readonly modelReady?: boolean;
+  readonly onRunSingleBatch?: (batchId: string) => Promise<void>;
 }) {
   const [traces, setTraces] = useState<readonly MemoryTraceSummary[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -58,7 +64,10 @@ export function MemoryTracePanel({
       }
     };
     void load();
-    return () => controller.abort();
+    const activeBatchId = selectedSummary?.batchId ?? traceDetail?.batchId ?? null;
+  const activeParseStatus = selectedSummary?.parseStatus ?? traceDetail?.parseStatus ?? '—';
+
+  return () => controller.abort();
   }, [scopeId, selectedBatchId, refreshVersion]);
 
   const loadMoreTraces = async () => {
@@ -102,7 +111,10 @@ export function MemoryTracePanel({
       }
     };
     void loadDetail();
-    return () => {
+    const activeBatchId = selectedSummary?.batchId ?? traceDetail?.batchId ?? null;
+  const activeParseStatus = selectedSummary?.parseStatus ?? traceDetail?.parseStatus ?? '—';
+
+  return () => {
       cancelled = true;
     };
   }, [scopeId, selectedTraceId, refreshVersion]);
@@ -120,6 +132,9 @@ export function MemoryTracePanel({
   const selectedSummary = selectedTraceId
     ? traces.find(t => t.traceId === selectedTraceId) ?? null
     : null;
+
+  const activeBatchId = selectedSummary?.batchId ?? traceDetail?.batchId ?? null;
+  const activeParseStatus = selectedSummary?.parseStatus ?? traceDetail?.parseStatus ?? '—';
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -151,7 +166,10 @@ export function MemoryTracePanel({
             <tbody>
               {traces.map(tr => {
                 const active = selectedTraceId === tr.traceId;
-                return (
+                const activeBatchId = selectedSummary?.batchId ?? traceDetail?.batchId ?? null;
+  const activeParseStatus = selectedSummary?.parseStatus ?? traceDetail?.parseStatus ?? '—';
+
+  return (
                   <tr
                     key={tr.traceId}
                     onClick={() => setSelectedTraceId(tr.traceId)}
@@ -238,40 +256,58 @@ export function MemoryTracePanel({
           if (!open) setSelectedTraceId(null);
         }}
       >
-        <SheetContent side="right" className="flex flex-col gap-0 p-0 sm:max-w-2xl">
-          <SheetHeader className="border-b pr-10">
-            <SheetTitle className="flex flex-wrap items-center gap-2 text-sm">
-              <span className="font-mono">{selectedSummary?.batchId ?? traceDetail?.batchId}</span>
-              <Badge variant="secondary" className="text-[10px]">
-                {selectedSummary?.stage ?? traceDetail?.stage}
-              </Badge>
-              <span className="font-mono text-xs text-muted-foreground">
-                {selectedSummary?.model ?? traceDetail?.model}
-              </span>
-            </SheetTitle>
-            <SheetDescription className="text-xs tabular-nums">
-              状态 {selectedSummary?.parseStatus ?? traceDetail?.parseStatus ?? '—'}
-              {' · '}耗时 {selectedSummary?.durationMs ?? traceDetail?.durationMs ?? 0}ms
-              {(selectedSummary?.totalTokens ?? traceDetail?.totalTokens) !== null
-                ? ` · ${selectedSummary?.totalTokens ?? traceDetail?.totalTokens} tokens`
-                : ''}
-              {(selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens) != null
-              && (selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens ?? 0) > 0
-                ? `（命中缓存 ${selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens}）`
-                : ''}
-            </SheetDescription>
+        <SheetContent side="right" className="flex min-w-0 flex-col gap-0 p-0 sm:max-w-2xl">
+          <SheetHeader className="min-w-0 border-b pr-12">
+            <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 flex-1 space-y-1">
+                <SheetTitle className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
+                  <span className="shrink-0 font-mono">{activeBatchId}</span>
+                  <Badge variant="secondary" className="shrink-0 text-[10px]">
+                    {selectedSummary?.stage ?? traceDetail?.stage}
+                  </Badge>
+                  <span className="min-w-0 font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                    {selectedSummary?.model ?? traceDetail?.model}
+                  </span>
+                </SheetTitle>
+                <SheetDescription className="min-w-0 text-xs tabular-nums [overflow-wrap:anywhere]">
+                  状态 {activeParseStatus}
+                  {' · '}耗时 {selectedSummary?.durationMs ?? traceDetail?.durationMs ?? 0}ms
+                  {(selectedSummary?.totalTokens ?? traceDetail?.totalTokens) !== null
+                    ? ` · ${selectedSummary?.totalTokens ?? traceDetail?.totalTokens} tokens`
+                    : ''}
+                  {(selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens) != null
+                  && (selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens ?? 0) > 0
+                    ? `（命中缓存 ${selectedSummary?.cachedPromptTokens ?? traceDetail?.cachedPromptTokens}）`
+                    : ''}
+                </SheetDescription>
+              </div>
+              {onRunSingleBatch && activeBatchId ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={activeParseStatus === 'failed' ? 'destructive' : 'outline'}
+                  disabled={busy || !modelReady}
+                  title={modelReady ? `重跑 ${activeBatchId}` : '请先在模型页面配置可用模型'}
+                  onClick={() => void onRunSingleBatch(activeBatchId)}
+                  className="shrink-0 gap-1"
+                >
+                  <RotateCcw className="size-3" aria-hidden="true" />
+                  重跑该批次
+                </Button>
+              ) : null}
+            </div>
           </SheetHeader>
 
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 text-xs memory-scroll">
+          <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-4 text-xs [scrollbar-gutter:stable] memory-scroll">
             {loadingDetail && !traceDetail ? (
               <p className="text-muted-foreground">正在加载 Trace 详情…</p>
             ) : traceDetail ? (
               <>
-                <details open className="rounded-lg border">
+                <details open className="min-w-0 rounded-lg border">
                   <summary className="cursor-pointer select-none px-3 py-2 font-medium hover:bg-muted/30">
                     Raw Response
                   </summary>
-                  <div className="space-y-2 border-t p-3">
+                  <div className="min-w-0 space-y-2 border-t p-3">
                     <div className="flex justify-end">
                       <Button
                         type="button"
@@ -283,17 +319,17 @@ export function MemoryTracePanel({
                         复制
                       </Button>
                     </div>
-                    <pre className="max-h-72 overflow-auto rounded bg-muted/25 p-2.5 font-mono text-xs whitespace-pre-wrap break-words memory-scroll">
+                    <pre className="max-h-72 min-w-0 max-w-full overflow-auto rounded bg-muted/25 p-2.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere] memory-scroll">
                       {traceDetail.rawResponse || '（空输出）'}
                     </pre>
                   </div>
                 </details>
 
-                <details className="rounded-lg border">
+                <details className="min-w-0 rounded-lg border">
                   <summary className="cursor-pointer select-none px-3 py-2 font-medium hover:bg-muted/30">
                     User Prompt
                   </summary>
-                  <div className="space-y-2 border-t p-3">
+                  <div className="min-w-0 space-y-2 border-t p-3">
                     <div className="flex justify-end">
                       <Button
                         type="button"
@@ -305,38 +341,52 @@ export function MemoryTracePanel({
                         复制
                       </Button>
                     </div>
-                    <pre className="max-h-72 overflow-auto rounded bg-muted/25 p-2.5 font-mono text-xs whitespace-pre-wrap break-words memory-scroll">
+                    <pre className="max-h-72 min-w-0 max-w-full overflow-auto rounded bg-muted/25 p-2.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere] memory-scroll">
                       {traceDetail.userPrompt}
                     </pre>
                   </div>
                 </details>
 
-                <details className="rounded-lg border">
+                <details className="min-w-0 rounded-lg border">
                   <summary className="cursor-pointer select-none px-3 py-2 font-medium hover:bg-muted/30">
                     System Prompt
                   </summary>
-                  <div className="border-t p-3">
-                    <pre className="max-h-72 overflow-auto rounded bg-muted/25 p-2.5 font-mono text-xs whitespace-pre-wrap break-words memory-scroll">
+                  <div className="min-w-0 border-t p-3">
+                    <pre className="max-h-72 min-w-0 max-w-full overflow-auto rounded bg-muted/25 p-2.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere] memory-scroll">
                       {traceDetail.systemPrompt}
                     </pre>
                   </div>
                 </details>
 
-                <details open={traceDetail.retries.length > 0} className="rounded-lg border">
+                <details open={traceDetail.retries.length > 0} className="min-w-0 rounded-lg border">
                   <summary className="cursor-pointer select-none px-3 py-2 font-medium hover:bg-muted/30">
                     重试记录（{traceDetail.retries.length}）
                   </summary>
-                  <div className="border-t p-3">
+                  <div className="min-w-0 border-t p-3">
                     {traceDetail.retries.length === 0 ? (
                       <p className="text-muted-foreground">一次通过 JSON 与证据校验，无重试。</p>
                     ) : (
-                      <div className="space-y-2.5">
+                      <div className="min-w-0 space-y-2.5">
                         {traceDetail.retries.map(r => (
-                          <div key={r.attempt} className="space-y-1 rounded border bg-muted/15 p-2.5">
-                            <div className="font-medium text-destructive">
-                              第 {r.attempt} 次失败：{r.error}
+                          <div key={r.attempt} className="min-w-0 space-y-1.5 rounded-md border bg-muted/15 p-2.5">
+                            <div className="flex min-w-0 items-center justify-between gap-2">
+                              <span className="font-medium text-destructive">
+                                第 {r.attempt} 次失败
+                              </span>
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => void copyText(`retry-${r.attempt}`, r.error)}
+                              >
+                                {copiedField === `retry-${r.attempt}` ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                                复制
+                              </Button>
                             </div>
-                            <pre className="max-h-40 overflow-auto rounded bg-muted/30 p-2 font-mono text-[11px] whitespace-pre-wrap break-words memory-scroll">
+                            <p className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-[11px] leading-relaxed text-destructive/95">
+                              {r.error}
+                            </p>
+                            <pre className="max-h-40 min-w-0 max-w-full overflow-auto rounded bg-muted/30 p-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere] memory-scroll">
                               {r.rawResponse || '（空响应）'}
                             </pre>
                           </div>

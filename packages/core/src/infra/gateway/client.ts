@@ -1,3 +1,13 @@
+export class GatewayHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'GatewayHttpError';
+    this.status = status;
+  }
+}
+
 export interface GatewayProviderProbeResult {
   readonly ok: boolean;
   readonly providerId: string;
@@ -282,7 +292,8 @@ export async function gatewayChatCompletion(
 
   const durationMs = Date.now() - start;
   if (!result.ok) {
-    throw new Error(
+    throw new GatewayHttpError(
+      result.status,
       `Chat completion failed (HTTP ${result.status}): ${sanitizeErrorMessage(result.rawBody, options.apiKey)}`,
     );
   }
@@ -321,7 +332,8 @@ export async function gatewayCreateEmbeddings(
   const durationMs = Date.now() - start;
 
   if (!response.ok) {
-    throw new Error(
+    throw new GatewayHttpError(
+      response.status,
       `Embeddings failed (HTTP ${response.status}): ${sanitizeErrorMessage(rawBody, options.apiKey)}`,
     );
   }

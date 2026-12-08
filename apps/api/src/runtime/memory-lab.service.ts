@@ -187,6 +187,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private unsubscribeInboundAccepted?: () => void;
   private unsubscribeAudio?: () => void;
   private unsubscribeImages?: () => void;
+  private unsubscribeGatewayCredentials?: () => void;
+  private lastGatewayModelsSig = '';
   private closing = false;
   private cachedEndpoints?: {
     readonly expiresAt: number;
@@ -196,8 +198,16 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       readonly embeddingEndpoint?: MemoryEmbeddingEndpointConfig;
     };
   };
+  private gatewayModelsSignature(): string {
+    return JSON.stringify(this.runtime.getGatewayModelsConfig() ?? {});
+  }
   private readonly onConfigChange = () => {
     this.cachedEndpoints = undefined;
+    const nextSig = this.gatewayModelsSignature();
+    if (nextSig !== this.lastGatewayModelsSig) {
+      this.lastGatewayModelsSig = nextSig;
+      this.autoFailureAt.clear();
+    }
     void this.scanAutoConsolidateScopes().catch(() => {});
   };
 
@@ -307,7 +317,14 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       },
     });
     this.runtime.setMemoryPipelineBadgesProvider(scopeId => this.getFirewallStageBadges(scopeId));
+    this.lastGatewayModelsSig = this.gatewayModelsSignature();
     this.runtime.configService.on('change', this.onConfigChange);
+    this.unsubscribeGatewayCredentials = this.runtime.eventBus?.on('gateway.credentials.updated', () => {
+      if (this.closing) return;
+      this.cachedEndpoints = undefined;
+      this.autoFailureAt.clear();
+      void this.scanAutoConsolidateScopes().catch(() => {});
+    });
 
     this.autoTimer = setInterval(() => {
       void this.scanAutoConsolidateScopes().catch(() => {});
@@ -339,6 +356,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     this.identityHintCache.clear();
     this.runtime.setMemoryPipelineBadgesProvider(undefined);
     this.runtime.configService.off('change', this.onConfigChange);
+    this.unsubscribeGatewayCredentials?.();
+    this.unsubscribeGatewayCredentials = undefined;
     if (this.autoTimer) {
       clearInterval(this.autoTimer);
       this.autoTimer = undefined;
@@ -1516,9 +1535,40 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
 
       let task!: Promise<void>;
       let workingSet = engine.createWorkingSet(runId);
+      let activeModelStatus = modelStatus;
+      let activeLlmEndpoint = llmEndpoint;
+      let activeEmbeddingEndpoint = embeddingEndpoint;
       task = (async () => {
         try {
           while (!token.cancelled && !token.shuttingDown) {
+            const latest = await this.resolveGatewayEndpoints();
+            if (!latest.status.ready || !latest.llmEndpoint) {
+              break;
+            }
+            if (
+              latest.status.llmProviderId !== activeModelStatus.llmProviderId
+              || latest.status.llmModel !== activeModelStatus.llmModel
+              || latest.status.embeddingModel !== activeModelStatus.embeddingModel
+              || latest.llmEndpoint.baseUrl !== activeLlmEndpoint.baseUrl
+              || latest.llmEndpoint.apiKey !== activeLlmEndpoint.apiKey
+            ) {
+              activeModelStatus = latest.status;
+              activeLlmEndpoint = latest.llmEndpoint;
+              activeEmbeddingEndpoint = latest.embeddingEndpoint;
+              store.ensureScopeRun({
+                scopeId,
+                datasetId: runId,
+                mode: 'gateway',
+                providerId: activeModelStatus.llmProviderId ?? null,
+                model: activeModelStatus.llmModel ?? 'unconfigured',
+                embeddingModel: activeModelStatus.embeddingModel ?? 'local-bigram-128d',
+                promptVersion: MEMORY_PROMPT_VERSION,
+                windowStrategy: strategy,
+                windowSize,
+                silenceGapMs,
+              });
+            }
+
             if (isAutoMode) {
               const curPending = store.getPendingSummary(runId, runId);
               const check = shouldAutoConsolidate({
@@ -1539,8 +1589,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
             const replyContextById = await this.enrichBatchBeforeConsolidation(runId, next.batchId);
             if (token.shuttingDown || token.cancelled) break;
             const result = await engine.runSingleBatch(runId, next.batchId, {
-              llmEndpoint,
-              embeddingEndpoint,
+              llmEndpoint: activeLlmEndpoint,
+              embeddingEndpoint: activeEmbeddingEndpoint,
               keepRunStatusRunning: true,
               replyContextById,
               workingSet,

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { GatewayHttpError } from '../infra/gateway/client.js';
 import {
   BUILTIN_SAMPLE_DATASET_ID,
   BUILTIN_SAMPLE_MESSAGES,
@@ -956,6 +957,157 @@ test('recallForPrompt formats MaiBot-style context and degrades gracefully on mi
     assert.ok(degradedRes.hitCount >= 3);
     assert.match(degradedRes.formattedSection, /折腾党/u);
     assert.match(degradedRes.formattedSection, /ESP32/u);
+  } finally {
+    store.close();
+  }
+});
+
+test('non-retryable HTTP 402 fails fast, preserves/cleans checkpoints cleanly across same-model recovery and model switch', async () => {
+  const store = new MemoryConsolidationStore(':memory:');
+  try {
+    const dataset = store.createDataset({
+      name: 'Recovery Test',
+      sourceType: 'upload',
+      messages: BUILTIN_SAMPLE_MESSAGES.slice(0, 6),
+    });
+    const engine = new MemoryConsolidationEngine(store);
+    const runDetail = engine.createRun({
+      datasetId: dataset.datasetId,
+      mode: 'gateway',
+      providerId: 'deepseek',
+      model: 'model-a',
+      windowStrategy: 'count',
+      windowSize: 3,
+    });
+    const runId = runDetail.run.runId;
+    const batches = store.getRunDetail(runId)!.batches;
+    assert.equal(batches.length, 2);
+
+    let failGraph = true;
+    const calls = { episodes: 0, graph: 0, social: 0 };
+
+    const adapter: MemoryChatCompletionAdapter = {
+      async complete({ stage, batchId, model }) {
+        calls[stage] += 1;
+        const batchMsgs = store.getBatchMessages(runId, batchId);
+        const ev = ['m1'];
+        if (stage === 'episodes') {
+          return {
+            durationMs: 2,
+            promptTokens: 100,
+            completionTokens: 50,
+            totalTokens: 150,
+            content: JSON.stringify({
+              episodes: [{
+                title: `片段-${model}`,
+                summary: '讨论设备与配置细节',
+                participants: [batchMsgs[0]!.sender_name],
+                importance: 3,
+                evidence_ids: ev,
+                reason: '主题明确',
+              }],
+              discarded: [],
+            }),
+          };
+        }
+        if (stage === 'graph') {
+          if (failGraph) {
+            throw new GatewayHttpError(
+              402,
+              'Chat completion failed (HTTP 402): {"error":{"message":"Insufficient Balance","type":"insufficient_balance_error"}}',
+            );
+          }
+          return {
+            durationMs: 2,
+            promptTokens: 80,
+            completionTokens: 40,
+            totalTokens: 120,
+            content: JSON.stringify({
+              entities: [{
+                canonical_name: `实体-${model}`,
+                entity_type: 'Project',
+                aliases: [],
+                description: '测试实体',
+                evidence_ids: ev,
+                reason: '测试',
+              }],
+              relations: [],
+            }),
+          };
+        }
+        return {
+          durationMs: 2,
+          promptTokens: 60,
+          completionTokens: 30,
+          totalTokens: 90,
+          content: JSON.stringify({
+            profile_diffs: [],
+            slang_diffs: [],
+          }),
+        };
+      },
+    };
+
+    // 1) First failure on batch-001: episodes succeeds & checkpoints, graph fails 402 fast (1 call, no 3x repair retries)
+    await assert.rejects(
+      () => engine.runSingleBatch(runId, 'batch-001', { chatAdapter: adapter }),
+      /HTTP 402/u,
+    );
+    assert.equal(calls.episodes, 1);
+    assert.equal(calls.graph, 1);
+    assert.equal(store.getBatch(runId, 'batch-001')?.status, 'failed');
+    assert.ok(store.getBatchCheckpoint(runId, 'batch-001', 'episodes'));
+
+    // Re-failing with the same model deduplicates zero-token failed traces instead of flooding rows
+    await assert.rejects(
+      () => engine.runSingleBatch(runId, 'batch-001', { chatAdapter: adapter }),
+      /HTTP 402/u,
+    );
+    assert.equal(calls.episodes, 1, 'episodes checkpoint reused on retry');
+    assert.equal(calls.graph, 2, 'second 402 still takes only 1 graph call');
+    const failedGraphTraces = store.listTraces(runId, 'batch-001')
+      .filter(t => t.stage === 'graph' && t.parseStatus === 'failed');
+    assert.equal(failedGraphTraces.length, 1);
+    assert.equal(failedGraphTraces[0]!.retryCount, 0);
+
+    // 2) Same-model recovery: balance topped up, batch-001 reuses episodes checkpoint and finishes completed
+    failGraph = false;
+    const recovered = await engine.runSingleBatch(runId, 'batch-001', { chatAdapter: adapter });
+    assert.equal(recovered.batch.status, 'completed');
+    assert.equal(calls.episodes, 1, 'episodes checkpoint still reused upon recovery');
+    assert.equal(calls.graph, 3);
+    assert.equal(
+      shouldAutoConsolidate({
+        pending: { pendingMessages: 3, unbatchedMessages: 0, lastUnbatchedMessageAt: null, pendingBatchCount: 0, failedBatchCount: 1 },
+        windowStrategy: 'silence_gap',
+        windowSize: 20,
+        silenceGapMs: 60_000,
+        now: Date.now(),
+      }).shouldRun,
+      true,
+    );
+
+    // 3) Model-switch recovery on batch-002: fail with model-a (saving an episode vector), switch to model-b, re-run cleanly
+    failGraph = true;
+    await assert.rejects(
+      () => engine.runSingleBatch(runId, 'batch-002', { chatAdapter: adapter }),
+      /HTTP 402/u,
+    );
+    const oldBatch2Episodes = store.queryEpisodesOnly(runId, 'batch-002');
+    assert.equal(oldBatch2Episodes.length, 1);
+    const oldEpId = oldBatch2Episodes[0]!.id;
+
+    store.updateRunModelMetadata(runId, 'gateway', 'openai', 'model-b', 'local-bigram-128d');
+    failGraph = false;
+    const switched = await engine.runSingleBatch(runId, 'batch-002', { chatAdapter: adapter });
+    assert.equal(switched.batch.status, 'completed');
+    const newBatch2Episodes = store.queryEpisodesOnly(runId, 'batch-002');
+    assert.equal(newBatch2Episodes.length, 1);
+    assert.notEqual(newBatch2Episodes[0]!.id, oldEpId);
+    // Ensure old episode vector from model-a was removed when batch artifacts cleared
+    const vecHits = store.vectorIndex.searchTopK(runId, 'episode', localDeterministicEmbed('讨论设备与配置细节'), 20, 0.01);
+    assert.equal(vecHits.some(h => h.itemId === oldEpId), false);
+    assert.equal(vecHits.some(h => h.itemId === newBatch2Episodes[0]!.id), true);
   } finally {
     store.close();
   }

@@ -1725,7 +1725,16 @@ export class MemoryConsolidationStore {
       .run(Number(completed.cnt), now, runId);
   }
 
+  private deleteBatchEpisodeVectorsInTx(runId: string, batchId: string): void {
+    const rows = this.db.prepare('SELECT id FROM memory_episodes WHERE run_id = ? AND batch_id = ?')
+      .all(runId, batchId) as Array<{ id: string }>;
+    for (const row of rows) {
+      this.vectorIndex.deleteItem(runId, 'episode', String(row.id));
+    }
+  }
+
   private clearBatchArtifactsInTx(runId: string, batchId: string): void {
+    this.deleteBatchEpisodeVectorsInTx(runId, batchId);
     this.db.prepare('DELETE FROM memory_episodes WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
     this.db.prepare('DELETE FROM memory_discarded WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
     this.db.prepare('DELETE FROM memory_traces WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
@@ -1824,6 +1833,7 @@ export class MemoryConsolidationStore {
     const savedDiscarded: MemoryDiscardedRecord[] = [];
 
     this.runInTransaction(() => {
+      this.deleteBatchEpisodeVectorsInTx(runId, batchId);
       this.db.prepare('DELETE FROM memory_episodes WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
       this.db.prepare('DELETE FROM memory_discarded WHERE run_id = ? AND batch_id = ?').run(runId, batchId);
 
@@ -2104,6 +2114,14 @@ export class MemoryConsolidationStore {
     const traceId = `tr-${randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
     const cachedPromptTokens = input.cachedPromptTokens ?? null;
+    if (input.parseStatus === 'failed' && input.totalTokens === null) {
+      // Avoid flooding trace history on repeated zero-token failures (e.g. HTTP 402) for the same model.
+      this.db.prepare(`
+        DELETE FROM memory_traces
+        WHERE run_id = ? AND batch_id = ? AND stage = ? AND model = ?
+          AND parse_status = 'failed' AND total_tokens IS NULL
+      `).run(input.runId, input.batchId, input.stage, input.model);
+    }
     this.db.prepare(`
       INSERT INTO memory_traces (
         trace_id, run_id, batch_id, stage, provider_mode, model, prompt_version,

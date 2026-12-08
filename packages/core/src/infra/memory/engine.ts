@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { OpaqueIdMapper } from '../../bridge/opaque-ids.js';
-import { gatewayChatCompletion, gatewayCreateEmbeddings, type GatewayChatMessage } from '../gateway/client.js';
+import { GatewayHttpError, gatewayChatCompletion, gatewayCreateEmbeddings, type GatewayChatMessage } from '../gateway/client.js';
 import { wrapEmbeddingAdapterWithCache } from './embedding-cache.js';
 import { entityEmbeddingText, isIdentityAlias, normalizePersonName } from './identities.js';
 import { MemoryModelBoundary } from './model-boundary.js';
@@ -145,6 +145,17 @@ export interface MemoryPromptRecallResult {
 }
 
 const MAX_JSON_RETRIES = 2;
+const NON_RETRYABLE_GATEWAY_STATUSES = new Set([400, 401, 402, 403, 404]);
+
+function extractGatewayHttpStatus(error: unknown, message: string): number | undefined {
+  if (error instanceof GatewayHttpError) return error.status;
+  const match = /\(HTTP (\d{3})\)/u.exec(message);
+  return match ? Number(match[1]) : undefined;
+}
+
+function isNonRetryableGatewayStatus(status: number | undefined): boolean {
+  return status !== undefined && NON_RETRYABLE_GATEWAY_STATUSES.has(status);
+}
 
 export function createGatewayChatAdapter(endpoint: MemoryLlmEndpointConfig): MemoryChatCompletionAdapter {
   return {
@@ -458,9 +469,10 @@ export class MemoryConsolidationEngine {
     let totalTokens = 0;
     let hasUsage = false;
     let hasCachedUsage = false;
-    let lastRawResponse = '';
 
     for (let attempt = 1; attempt <= 1 + MAX_JSON_RETRIES; attempt += 1) {
+      let rawResponseForAttempt = '';
+      let completedCall = false;
       try {
         const res = await input.chatAdapter.complete({
           stage: input.stage,
@@ -471,6 +483,7 @@ export class MemoryConsolidationEngine {
           ...(currentMessages ? { messages: currentMessages } : {}),
           ...(input.promptCacheKey ? { promptCacheKey: input.promptCacheKey } : {}),
         });
+        completedCall = true;
         totalDurationMs += res.durationMs;
         if (typeof res.promptTokens === 'number') {
           promptTokens += res.promptTokens;
@@ -489,7 +502,7 @@ export class MemoryConsolidationEngine {
           hasUsage = true;
         }
 
-        lastRawResponse = input.sanitizeText(res.content);
+        rawResponseForAttempt = input.sanitizeText(res.content);
         const jsonText = extractJsonText(res.content);
         const parsedJson = JSON.parse(jsonText) as unknown;
         const validated = input.schema.parse(parsedJson);
@@ -505,7 +518,7 @@ export class MemoryConsolidationEngine {
           promptVersion,
           systemPrompt: input.systemPrompt,
           userPrompt: input.userPrompt,
-          rawResponse: lastRawResponse,
+          rawResponse: rawResponseForAttempt,
           parseStatus,
           retryCount: retries.length,
           retries,
@@ -523,10 +536,15 @@ export class MemoryConsolidationEngine {
         retries.push({
           attempt,
           error: message,
-          rawResponse: lastRawResponse,
+          rawResponse: rawResponseForAttempt,
         });
 
-        if (attempt > MAX_JSON_RETRIES) {
+        const httpStatus = !completedCall ? extractGatewayHttpStatus(error, message) : undefined;
+        const stopImmediately = !completedCall
+          ? (isNonRetryableGatewayStatus(httpStatus) || attempt > MAX_JSON_RETRIES)
+          : attempt > MAX_JSON_RETRIES;
+
+        if (stopImmediately) {
           this.store.saveTrace({
             runId: input.runId,
             batchId: input.batchId,
@@ -536,7 +554,7 @@ export class MemoryConsolidationEngine {
             promptVersion,
             systemPrompt: input.systemPrompt,
             userPrompt: input.userPrompt,
-            rawResponse: lastRawResponse,
+            rawResponse: rawResponseForAttempt,
             parseStatus: 'failed',
             retryCount: retries.length - 1,
             retries,
@@ -550,6 +568,11 @@ export class MemoryConsolidationEngine {
           throw error;
         }
 
+        if (!completedCall) {
+          // Transient transport/rate-limit/5xx error: retry cleanly without sending JSON-repair instructions.
+          continue;
+        }
+
         const repairInstruction = [
           `你上一次的输出未通过 JSON/Schema 校验，具体错误：${message}`,
           '请严格修复错误并返回纯 JSON，所有 evidence_ids 必须准确来自本批次行首的 mN 消息句柄。',
@@ -558,7 +581,7 @@ export class MemoryConsolidationEngine {
         if (currentMessages) {
           currentMessages = [
             ...currentMessages,
-            { role: 'assistant', content: lastRawResponse || '(empty)' },
+            { role: 'assistant', content: rawResponseForAttempt || '(empty)' },
             { role: 'user', content: repairInstruction },
           ];
         }

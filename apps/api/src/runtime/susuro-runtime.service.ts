@@ -798,6 +798,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         throw new UnprocessableEntityException('无法更新此 Provider 的凭据');
       }
       this.pushEvent('config', 'Updated gateway Provider credentials', {});
+      this.eventBus.emit({ type: 'gateway.credentials.updated', ts: Date.now(), providerId: id });
       return this.inspectGatewayModels(config);
     });
   }
@@ -808,7 +809,11 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (!endpoint) {
       throw new NotFoundException(`Provider "${id}" 未保存，请先保存 Provider 配置后再测试连通性`);
     }
-    return await probeGatewayProvider(endpoint);
+    const result = await probeGatewayProvider(endpoint);
+    if (result.ok) {
+      this.eventBus.emit({ type: 'gateway.credentials.updated', ts: Date.now(), providerId: id });
+    }
+    return result;
   }
 
   getGatewayModelsConfig(): GatewayModelConfig {

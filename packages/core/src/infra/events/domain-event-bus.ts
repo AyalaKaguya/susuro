@@ -7,6 +7,7 @@ export type CoreDomainEvent =
   | { readonly type: 'onebot.outbound'; readonly ts: number; readonly scopeId: string; readonly result: QQActionResult }
   | { readonly type: 'chat.inbound.accepted'; readonly ts: number; readonly scopeId: string; readonly inbound: QQInbound }
   | { readonly type: 'config.reloaded'; readonly ts: number; readonly config: SusuroConfig; readonly summary: Record<string, unknown> }
+  | { readonly type: 'gateway.credentials.updated'; readonly ts: number; readonly providerId: string }
   | { readonly type: 'memory.ingested'; readonly ts: number; readonly scopeId: string; readonly count: number }
   | { readonly type: 'memory.batch.completed'; readonly ts: number; readonly scopeId: string; readonly batchId: string }
   | { readonly type: 'memory.status.changed'; readonly ts: number; readonly scopeId: string; readonly summary: string; readonly data?: Record<string, unknown> }
