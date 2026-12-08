@@ -30,6 +30,35 @@ function detectDarkMode(): boolean {
     || window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
+function measureContainer(container: HTMLElement): { width: number; height: number } | null {
+  const rect = container.getBoundingClientRect();
+  const width = Math.floor(rect.width);
+  const height = Math.floor(rect.height);
+  if (width < 16 || height < 16) return null;
+  return { width, height };
+}
+
+function syncCanvasSize(
+  instance: Graph,
+  container: HTMLElement,
+): { changed: boolean; prevWidth: number; prevHeight: number; width: number; height: number } | null {
+  if (instance.destroyed) return null;
+  const measured = measureContainer(container);
+  if (!measured) return null;
+  const [prevWidth, prevHeight] = instance.getSize();
+  const changed = Math.abs(prevWidth - measured.width) >= 1 || Math.abs(prevHeight - measured.height) >= 1;
+  if (changed) {
+    instance.setSize(measured.width, measured.height);
+  }
+  return {
+    changed,
+    prevWidth,
+    prevHeight,
+    width: measured.width,
+    height: measured.height,
+  };
+}
+
 export function MemoryGraphStage({
   graph,
   onEntityClick,
@@ -47,6 +76,7 @@ export function MemoryGraphStage({
   const [renderer, setRenderer] = useState<Graph | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [layoutVersion, setLayoutVersion] = useState(0);
+  const [viewportVersion, setViewportVersion] = useState(0);
   const [isDark, setIsDark] = useState(detectDarkMode);
   const [expanded, setExpanded] = useState<ReadonlySet<string> | 'auto' | 'all'>('auto');
   const [layoutResult, setLayoutResult] = useState<{ key: string; layout: Layout } | null>(null);
@@ -55,6 +85,7 @@ export function MemoryGraphStage({
   const queue = useRef(Promise.resolve());
   const fitRequested = useRef(true);
   const focusRequested = useRef<string | null>(null);
+  const wasHiddenRef = useRef(false);
   const dragging = useRef(false);
   const draggedPositions = useRef(new Map<string, { x: number; y: number }>());
 
@@ -63,8 +94,56 @@ export function MemoryGraphStage({
     if (!container) return;
     let disposed = false;
     let instance: Graph | undefined;
+    let resizeRaf = 0;
     const colors = window.matchMedia('(prefers-color-scheme: dark)');
-    const resize = new ResizeObserver(() => instance?.resize());
+    const scheduleResize = () => {
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (disposed || !instance || instance.destroyed) return;
+        const measured = measureContainer(container);
+        if (!measured) {
+          wasHiddenRef.current = true;
+          return;
+        }
+        const recoveredFromHidden = wasHiddenRef.current;
+        wasHiddenRef.current = false;
+        if (!instance.rendered) {
+          instance.setSize(measured.width, measured.height);
+          setViewportVersion(v => v + 1);
+          return;
+        }
+        queue.current = queue.current.then(async () => {
+          if (disposed || !instance || instance.destroyed) return;
+          const resized = syncCanvasSize(instance, container);
+          if (recoveredFromHidden) {
+            if (lastRenderedSignature.current === null) {
+              setViewportVersion(v => v + 1);
+            }
+            if (resized?.changed || fitRequested.current) {
+              fitRequested.current = false;
+              await instance.fitView({ when: 'always' }, false);
+            } else {
+              await instance.translateBy([0, 0], false);
+            }
+            return;
+          }
+          if (resized?.changed) {
+            if (
+              Math.abs(resized.height - resized.prevHeight) > 40
+              || Math.abs(resized.width - resized.prevWidth) > 40
+            ) {
+              await instance.fitView({ when: 'always' }, false);
+            } else {
+              await instance.translateBy([0, 0], false);
+            }
+          }
+        }).catch(() => {
+          // Ignore transient resize errors if graph is mid-teardown.
+        });
+      });
+    };
+    const resize = new ResizeObserver(scheduleResize);
     const updateTheme = () => {
       const dark = detectDarkMode();
       setIsDark(dark);
@@ -77,15 +156,24 @@ export function MemoryGraphStage({
     void import('@antv/g6').then(({ EdgeEvent, Graph, NodeEvent }) => {
       if (disposed) return;
       const dark = detectDarkMode();
+      const initialSize = measureContainer(container);
+      if (!initialSize) wasHiddenRef.current = true;
       instance = new Graph({
         container,
+        ...(initialSize ? { width: initialSize.width, height: initialSize.height } : {}),
         padding: [52, 24, 40, 24],
         zoomRange: [0.02, 4],
         animation: false,
         theme: dark ? 'dark' : 'light',
         devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
         node: {
-          style: { cursor: 'pointer', labelFontSize: 13, labelOffsetY: 6, labelMaxWidth: 164 },
+          style: {
+            cursor: 'pointer',
+            labelFill: dark ? '#f8fafc' : '#172033',
+            labelFontSize: 13,
+            labelOffsetY: 6,
+            labelMaxWidth: 164,
+          },
           state: { active: { halo: true, haloStroke: '#3b82f6', haloLineWidth: 6 } },
         },
         edge: {
@@ -117,7 +205,7 @@ export function MemoryGraphStage({
             enable: (event: IElementEvent) => event.targetType === 'edge',
           },
           { type: 'optimize-viewport-transform', shapes: { node: ['key'] } },
-          { type: 'auto-adapt-label', padding: 3, throttle: 100 },
+          { type: 'auto-adapt-label', padding: 2, throttle: 80 },
         ],
       });
       instance.on(NodeEvent.DRAG_START, () => { dragging.current = true; });
@@ -159,6 +247,7 @@ export function MemoryGraphStage({
 
     return () => {
       disposed = true;
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
       resize.disconnect();
       classObserver.disconnect();
       colors.removeEventListener('change', updateTheme);
@@ -237,7 +326,13 @@ export function MemoryGraphStage({
   }, [projection, layoutKey, isDark]);
 
   useEffect(() => {
-    if (!renderer || !projection || !layout || !projectionSignature) return;
+    const container = containerRef.current;
+    if (!container || !renderer || !projection || !layout || !projectionSignature) return;
+    if (!measureContainer(container)) {
+      wasHiddenRef.current = true;
+      fitRequested.current = true;
+      return;
+    }
     if (lastRenderedSignature.current === projectionSignature) {
       visibleProjection.current = projection;
       return;
@@ -245,10 +340,17 @@ export function MemoryGraphStage({
     let outdated = false;
     queue.current = queue.current.then(async () => {
       if (outdated || renderer.destroyed) return;
+      if (!measureContainer(container)) {
+        wasHiddenRef.current = true;
+        fitRequested.current = true;
+        return;
+      }
+      const wasInitialRender = !renderer.rendered;
       const nodes = projection.data.nodes?.map(node => {
         const position = draggedPositions.current.get(node.id);
         return position ? { ...node, style: { ...node.style, ...position } } : node;
       });
+      syncCanvasSize(renderer, container);
       renderer.setData({ ...projection.data, nodes });
       if (renderer.rendered) await renderer.draw();
       else await renderer.render();
@@ -256,9 +358,23 @@ export function MemoryGraphStage({
       visibleProjection.current = projection;
       lastRenderedSignature.current = projectionSignature;
       if (outdated) return;
+      syncCanvasSize(renderer, container);
       if (fitRequested.current) {
         fitRequested.current = false;
         if (projection.data.nodes?.length) await renderer.fitView({ when: 'always' }, false);
+      }
+      if (wasInitialRender && !renderer.destroyed && !outdated) {
+        requestAnimationFrame(() => {
+          if (outdated || renderer.destroyed) return;
+          const postPaint = syncCanvasSize(renderer, container);
+          if (postPaint?.changed && projection.data.nodes?.length) {
+            queue.current = queue.current.then(async () => {
+              if (!outdated && !renderer.destroyed) {
+                await renderer.fitView({ when: 'always' }, false);
+              }
+            }).catch(() => {});
+          }
+        });
       }
       const group = focusRequested.current;
       focusRequested.current = null;
@@ -275,7 +391,7 @@ export function MemoryGraphStage({
       if (!renderer.destroyed && !outdated) setError('无法绘制当前图谱');
     });
     return () => { outdated = true; };
-  }, [renderer, projection, layout, projectionSignature]);
+  }, [renderer, projection, layout, projectionSignature, viewportVersion]);
 
   const runViewAction = (action: (instance: Graph) => Promise<void>) => {
     queue.current = queue.current.then(async () => {
