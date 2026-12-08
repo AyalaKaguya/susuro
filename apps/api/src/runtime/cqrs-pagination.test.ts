@@ -36,7 +36,7 @@ test('MemoryLabService read endpoints are strictly CQRS read-only and support pa
   const service = new MemoryLabService(runtime);
   try {
     await service.onModuleInit();
-    // Seed 35 messages and a graph directly through the store.
+    // Seed 130 messages and a graph directly through the store.
     const svcAny = service as unknown as {
       store: {
         db: { prepare: (sql: string) => { get: () => Record<string, unknown> } };
@@ -45,8 +45,8 @@ test('MemoryLabService read endpoints are strictly CQRS read-only and support pa
       };
     };
     const runId = 'scope:777';
-    const baseTs = Date.now() - 100_000;
-    const msgs = Array.from({ length: 35 }, (_, idx) => ({
+    const baseTs = Date.now() - 200_000;
+    const msgs = Array.from({ length: 130 }, (_, idx) => ({
       msg_id: `m-${idx + 1}`,
       timestamp: baseTs + idx * 1000,
       sender_id: String(100 + (idx % 3)),
@@ -102,7 +102,7 @@ test('MemoryLabService read endpoints are strictly CQRS read-only and support pa
     assert.equal(detail.scope.entityCount, 15);
     const page1 = service.getScopeMessages('777', { limit: 15 });
     assert.equal(page1.messages.length, 15);
-    assert.equal(page1.total, 35);
+    assert.equal(page1.total, 130);
     assert.equal(page1.hasMore, true);
     assert.ok(page1.nextBeforeSeq !== null && page1.nextBeforeSeq !== undefined);
     const page2 = service.getScopeMessages('777', { limit: 15, beforeSeq: page1.nextBeforeSeq! });
@@ -118,6 +118,12 @@ test('MemoryLabService read endpoints are strictly CQRS read-only and support pa
     const evidence = service.getScopeEvidence('777', ['m-1', 'm-2']);
     assert.equal(Object.keys(evidence.messages).length, 2);
     assert.equal(evidence.messages['m-1']?.content, 'hello message #1');
+
+    // Verify >100 unique IDs (even with duplicate entries) resolve past the old 100-item cap.
+    const manyIds = ['m-1', 'm-1', ...Array.from({ length: 120 }, (_, i) => `m-${i + 1}`)];
+    const largeEvidence = service.getScopeEvidence('777', manyIds);
+    assert.equal(Object.keys(largeEvidence.messages).length, 120);
+    assert.equal(largeEvidence.messages['m-120']?.content, 'hello message #120');
 
     const hints = service.getScopeHints('777');
     assert.equal(hints.entities.length, 8);

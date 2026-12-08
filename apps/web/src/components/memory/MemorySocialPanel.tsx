@@ -3,8 +3,10 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type {
+  MemoryEvidenceResponse,
   MemoryProfileDiffRecord,
   MemoryProfileSnapshotRecord,
+  MemoryRawMessage,
   MemorySlangDiffRecord,
   MemorySocialResponse,
 } from '@susuro/contracts';
@@ -39,8 +41,17 @@ export function MemorySocialPanel({
   const [personFilter, setPersonFilter] = useState('');
   const deferredPersonFilter = useDeferredValue(personFilter);
   const [error, setError] = useState<string | null>(null);
+  const [evidenceCache, setEvidenceCache] = useState<Record<string, MemoryRawMessage>>({});
+  const evidenceCacheRef = useRef<Record<string, MemoryRawMessage>>({});
+  evidenceCacheRef.current = evidenceCache;
+  const fetchedEvidenceRef = useRef<Set<string>>(new Set());
   const peopleScrollRef = useRef<HTMLDivElement>(null);
   const slangScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setEvidenceCache({});
+    fetchedEvidenceRef.current = new Set();
+  }, [scopeId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -108,8 +119,36 @@ export function MemorySocialPanel({
   }, [social]);
 
   const slangEntries = social?.slangEntries ?? [];
-  const evidenceLookup = social?.evidenceMessages ?? {};
+  const evidenceLookup = useMemo(
+    () => ({ ...(social?.evidenceMessages ?? {}), ...evidenceCache }),
+    [social?.evidenceMessages, evidenceCache],
+  );
   const totalPeople = peopleList.length;
+
+  const loadDiffEvidence = useCallback(async (ids: readonly string[]) => {
+    if (!scopeId || ids.length === 0) return;
+    const inline = social?.evidenceMessages ?? {};
+    const missing = [...new Set(ids)].filter(
+      id => id && !inline[id] && !evidenceCacheRef.current[id] && !fetchedEvidenceRef.current.has(id),
+    );
+    if (missing.length === 0) return;
+    for (const id of missing) fetchedEvidenceRef.current.add(id);
+    const activeScope = scopeId;
+    try {
+      for (let offset = 0; offset < missing.length; offset += 200) {
+        const chunk = missing.slice(offset, offset + 200);
+        const res = await apiFetch<MemoryEvidenceResponse>(
+          `/api/memory/scopes/${encodeURIComponent(activeScope)}/evidence`,
+          { method: 'POST', body: JSON.stringify({ msgIds: chunk }) },
+        );
+        if (res.messages && activeScope === scopeId) {
+          setEvidenceCache(prev => ({ ...prev, ...res.messages }));
+        }
+      }
+    } catch {
+      for (const id of missing) fetchedEvidenceRef.current.delete(id);
+    }
+  }, [scopeId, social?.evidenceMessages]);
 
   const getPersonKey = useCallback(
     (index: number) => peopleList[index]?.[0] ?? `person-idx-${index}`,
@@ -209,7 +248,14 @@ export function MemorySocialPanel({
                       )}
 
                       {group.diffs.length > 0 ? (
-                        <details className="pt-1">
+                        <details
+                          className="pt-1"
+                          onToggle={e => {
+                            if (e.currentTarget.open) {
+                              void loadDiffEvidence(group.diffs.flatMap(d => d.evidenceIds));
+                            }
+                          }}
+                        >
                           <summary className="cursor-pointer select-none text-xs font-medium text-muted-foreground hover:text-foreground">
                             演化历史（{group.diffs.length} 条 Diff）
                           </summary>

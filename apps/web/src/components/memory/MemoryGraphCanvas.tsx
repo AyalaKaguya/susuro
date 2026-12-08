@@ -38,6 +38,9 @@ function formatClock(ts: number): string {
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+const EVIDENCE_PAGE_SIZE = 50;
+const EVIDENCE_FETCH_CHUNK = 200;
+
 export function MemoryGraphCanvas({
   scopeId,
   batches,
@@ -64,9 +67,13 @@ export function MemoryGraphCanvas({
   const [selectedRelId, setSelectedRelId] = useState<string | null>(null);
   const [selectedBundle, setSelectedBundle] = useState<readonly string[] | null>(null);
   const [evidenceCache, setEvidenceCache] = useState<Record<string, MemoryRawMessage>>({});
+  const [fetchedEvidenceIds, setFetchedEvidenceIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [visibleEvidenceCount, setVisibleEvidenceCount] = useState(EVIDENCE_PAGE_SIZE);
   const [loadingEvidence, setLoadingEvidence] = useState(false);
   const evidenceCacheRef = useRef<Record<string, MemoryRawMessage>>({});
   evidenceCacheRef.current = evidenceCache;
+  const fetchedEvidenceRef = useRef<ReadonlySet<string>>(fetchedEvidenceIds);
+  fetchedEvidenceRef.current = fetchedEvidenceIds;
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearchQ(searchQ.trim()), 250);
@@ -81,6 +88,8 @@ export function MemoryGraphCanvas({
   useEffect(() => {
     setShowAllNodes(false);
     setEvidenceCache({});
+    setFetchedEvidenceIds(new Set());
+    setVisibleEvidenceCount(EVIDENCE_PAGE_SIZE);
   }, [scopeId]);
 
   const query = useMemo(() => {
@@ -102,6 +111,10 @@ export function MemoryGraphCanvas({
     setSelectedRelId(null);
     setSelectedBundle(null);
   }, [queryKey]);
+
+  useEffect(() => {
+    setVisibleEvidenceCount(EVIDENCE_PAGE_SIZE);
+  }, [selectedNodeId, selectedRelId, queryKey]);
 
   useEffect(() => {
     if (!scopeId) return;
@@ -168,46 +181,66 @@ export function MemoryGraphCanvas({
   );
 
   const activeEvidenceIds = useMemo(
-    () => selectedEntity?.evidenceIds ?? selectedRelation?.evidenceIds ?? [],
+    () => Array.from(new Set(selectedEntity?.evidenceIds ?? selectedRelation?.evidenceIds ?? [])),
     [selectedEntity, selectedRelation],
+  );
+  const visibleEvidenceIds = useMemo(
+    () => activeEvidenceIds.slice(0, visibleEvidenceCount),
+    [activeEvidenceIds, visibleEvidenceCount],
   );
 
   useEffect(() => {
-    if (!scopeId || activeEvidenceIds.length === 0) return;
+    if (!scopeId || visibleEvidenceIds.length === 0) return;
     const inlineLookup = graph?.evidenceMessages ?? {};
-    const missing = activeEvidenceIds.filter(
-      id => !inlineLookup[id] && !evidenceCacheRef.current[id],
+    const missing = visibleEvidenceIds.filter(
+      id => !inlineLookup[id] && !evidenceCacheRef.current[id] && !fetchedEvidenceRef.current.has(id),
     );
     if (missing.length === 0) return;
     const controller = new AbortController();
     setLoadingEvidence(true);
-    void apiFetch<MemoryEvidenceResponse>(
-      `/api/memory/scopes/${encodeURIComponent(scopeId)}/evidence`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ msgIds: missing.slice(0, 100) }),
-        signal: controller.signal,
-      },
-    ).then(res => {
-      if (!controller.signal.aborted && res.messages) {
-        setEvidenceCache(prev => ({ ...prev, ...res.messages }));
+    void (async () => {
+      try {
+        for (let offset = 0; offset < missing.length; offset += EVIDENCE_FETCH_CHUNK) {
+          if (controller.signal.aborted) break;
+          const chunk = missing.slice(offset, offset + EVIDENCE_FETCH_CHUNK);
+          const res = await apiFetch<MemoryEvidenceResponse>(
+            `/api/memory/scopes/${encodeURIComponent(scopeId)}/evidence`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ msgIds: chunk }),
+              signal: controller.signal,
+            },
+          );
+          if (controller.signal.aborted) break;
+          if (res.messages) {
+            setEvidenceCache(prev => ({ ...prev, ...res.messages }));
+          }
+          setFetchedEvidenceIds(prev => {
+            const next = new Set(prev);
+            for (const id of chunk) next.add(id);
+            return next;
+          });
+        }
+      } catch {
+        // Ignore transient evidence load failures; fallback text is shown per item.
+      } finally {
+        if (!controller.signal.aborted) setLoadingEvidence(false);
       }
-    }).catch(() => {
-      // Ignore transient evidence load failures; fallback text is shown per item.
-    }).finally(() => {
-      if (!controller.signal.aborted) setLoadingEvidence(false);
-    });
+    })();
     return () => controller.abort();
-  }, [scopeId, activeEvidenceIds, graph]);
+  }, [scopeId, visibleEvidenceIds, graph]);
 
   const renderEvidenceList = (ids: readonly string[]) => {
     const inlineLookup = graph?.evidenceMessages ?? {};
+    const uniqueIds = Array.from(new Set(ids));
+    const shownIds = uniqueIds.slice(0, visibleEvidenceCount);
+    const remaining = uniqueIds.length - shownIds.length;
     return (
       <div className="space-y-1.5">
         {loadingEvidence ? (
           <p className="text-[11px] text-muted-foreground">正在按需加载原消息溯源…</p>
         ) : null}
-        {ids.map(id => {
+        {shownIds.map(id => {
           const msg: MemoryRawMessage | undefined = inlineLookup[id] ?? evidenceCache[id];
           return (
             <div key={id} className="rounded-md border bg-muted/30 p-2 text-xs">
@@ -219,11 +252,36 @@ export function MemoryGraphCanvas({
                 {msg ? <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{formatClock(msg.timestamp)}</span> : null}
               </div>
               <p className="mt-1 break-words text-muted-foreground">
-                {msg ? msg.content : loadingEvidence ? '加载中…' : '（原消息索引不可用）'}
+                {msg ? msg.content : (loadingEvidence || !fetchedEvidenceIds.has(id)) ? '加载中…' : '（原消息索引不可用）'}
               </p>
             </div>
           );
         })}
+        {remaining > 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span className="text-[11px] text-muted-foreground tabular-nums">
+              已显示 {shownIds.length} / {uniqueIds.length} 条
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => setVisibleEvidenceCount(c => Math.min(uniqueIds.length, c + EVIDENCE_PAGE_SIZE))}
+              >
+                加载更多 (+{Math.min(EVIDENCE_PAGE_SIZE, remaining)})
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => setVisibleEvidenceCount(uniqueIds.length)}
+              >
+                展开全部 ({uniqueIds.length} 条)
+              </Button>
+            </div>
+          </div>
+        ) : null}
       </div>
     );
   };
@@ -430,7 +488,7 @@ export function MemoryGraphCanvas({
 
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium">
-                    关联原消息溯源（{selectedEntity.evidenceIds.length}）
+                    关联原消息溯源（{new Set(selectedEntity.evidenceIds).size}）
                   </div>
                   {renderEvidenceList(selectedEntity.evidenceIds)}
                 </div>
@@ -460,7 +518,7 @@ export function MemoryGraphCanvas({
 
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium">
-                    关联原消息溯源（{selectedRelation.evidenceIds.length}）
+                    关联原消息溯源（{new Set(selectedRelation.evidenceIds).size}）
                   </div>
                   {renderEvidenceList(selectedRelation.evidenceIds)}
                 </div>

@@ -1876,7 +1876,7 @@ export class MemoryConsolidationEngine {
   getEvidenceMessages(runId: string, msgIds: readonly string[]): Record<string, MemoryRawMessage> {
     const detail = this.store.getRunDetail(runId);
     if (!detail) return {};
-    const bounded = msgIds.map(id => id.trim()).filter(Boolean).slice(0, 100);
+    const bounded = [...new Set(msgIds.map(id => id.trim()).filter(Boolean))].slice(0, 400);
     return this.store.getMessagesByIds(detail.run.datasetId, bounded);
   }
 
