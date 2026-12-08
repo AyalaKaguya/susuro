@@ -306,3 +306,130 @@ test('readMemoryTraceSamples filters to gateway mode and increments by rowid', a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('readMemoryTraceSamples does not advance cursor on zero-token failed traces', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-memtrace-zero-'));
+  const file = path.join(dir, 'consolidation.sqlite');
+  try {
+    const db = new DatabaseSync(file);
+    db.exec(`
+      CREATE TABLE memory_traces (
+        trace_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        batch_id TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        provider_mode TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        total_tokens INTEGER,
+        duration_ms INTEGER,
+        created_at TEXT NOT NULL
+      );
+    `);
+    const insert = db.prepare(`
+      INSERT INTO memory_traces (
+        trace_id, run_id, batch_id, stage, provider_mode, model,
+        prompt_tokens, completion_tokens, total_tokens, duration_ms, created_at
+      ) VALUES (?, 'run-1', 'batch-1', ?, 'gateway', ?, ?, ?, ?, 100, ?)
+    `);
+    insert.run('tr-ok-1', 'episodes', 'deepseek-flash', 400, 200, 600, '2026-12-08T03:00:00.000Z');
+    insert.run('tr-fail-1', 'episodes', 'deepseek-flash', null, null, null, '2026-12-08T04:00:00.000Z');
+    insert.run('tr-fail-2', 'graph', 'deepseek-flash', null, null, null, '2026-12-08T05:00:00.000Z');
+    db.close();
+
+    const first = readMemoryTraceSamples(file, { rowId: 0, traceId: null });
+    assert.equal(first.samples.length, 1);
+    assert.equal(first.maxRowId, 1);
+    assert.equal(first.maxTraceId, 'tr-ok-1');
+    assert.equal(first.cursorReset, false);
+
+    // Simulate auto-recovery deleting failed zero-token traces and inserting gpt-6.1-terra at reused rowids.
+    const db2 = new DatabaseSync(file);
+    db2.prepare("DELETE FROM memory_traces WHERE trace_id IN ('tr-fail-1', 'tr-fail-2')").run();
+    db2.prepare(`
+      INSERT INTO memory_traces (
+        trace_id, run_id, batch_id, stage, provider_mode, model,
+        prompt_tokens, completion_tokens, total_tokens, duration_ms, created_at
+      ) VALUES ('tr-terra-1', 'run-1', 'batch-2', 'episodes', 'gateway', 'gpt-6.1-terra', 1100, 500, 1600, 1500, '2026-12-08T07:41:00.000Z')
+    `).run();
+    db2.close();
+
+    const second = readMemoryTraceSamples(file, { rowId: first.maxRowId, traceId: first.maxTraceId });
+    assert.equal(second.cursorReset, false);
+    assert.equal(second.samples.length, 1);
+    assert.equal(second.samples[0]?.model, 'gpt-6.1-terra');
+    assert.equal(second.samples[0]?.totalTokens, 1600);
+    assert.equal(second.maxRowId, 2);
+    assert.equal(second.maxTraceId, 'tr-terra-1');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('readMemoryTraceSamples resets cursor when watermark trace is deleted and rowids are reused', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-memtrace-reset-'));
+  const file = path.join(dir, 'consolidation.sqlite');
+  try {
+    const db = new DatabaseSync(file);
+    db.exec(`
+      CREATE TABLE memory_traces (
+        trace_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        batch_id TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        provider_mode TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        total_tokens INTEGER,
+        duration_ms INTEGER,
+        created_at TEXT NOT NULL
+      );
+    `);
+    const insert = db.prepare(`
+      INSERT INTO memory_traces (
+        trace_id, run_id, batch_id, stage, provider_mode, model,
+        prompt_tokens, completion_tokens, total_tokens, duration_ms, created_at
+      ) VALUES (?, 'run-1', ?, ?, 'gateway', ?, ?, ?, ?, 100, ?)
+    `);
+    insert.run('tr-old-1', 'batch-1', 'episodes', 'deepseek-flash', 300, 100, 400, '2026-12-08T03:00:00.000Z');
+    insert.run('tr-old-2', 'batch-2', 'episodes', 'deepseek-flash', 400, 100, 500, '2026-12-08T03:01:00.000Z');
+    db.close();
+
+    const first = readMemoryTraceSamples(file, { rowId: 0, traceId: null });
+    assert.equal(first.samples.length, 2);
+    assert.equal(first.maxRowId, 2);
+    assert.equal(first.maxTraceId, 'tr-old-2');
+
+    // Delete the watermark row (e.g., batch retry / reset) and insert 3 new rows so MAX(rowid) >= previous maxRowId.
+    const db2 = new DatabaseSync(file);
+    db2.prepare("DELETE FROM memory_traces WHERE trace_id = 'tr-old-2'").run();
+    const insert2 = db2.prepare(`
+      INSERT INTO memory_traces (
+        trace_id, run_id, batch_id, stage, provider_mode, model,
+        prompt_tokens, completion_tokens, total_tokens, duration_ms, created_at
+      ) VALUES (?, 'run-1', 'batch-2', ?, 'gateway', 'gpt-6.1-terra', ?, ?, ?, 200, ?)
+    `);
+    insert2.run('tr-terra-a', 'episodes', 1000, 200, 1200, '2026-12-08T07:41:00.000Z');
+    insert2.run('tr-terra-b', 'graph', 1500, 300, 1800, '2026-12-08T07:42:00.000Z');
+    insert2.run('tr-terra-c', 'social', 2000, 400, 2400, '2026-12-08T07:43:00.000Z');
+    db2.close();
+
+    const second = readMemoryTraceSamples(file, { rowId: first.maxRowId, traceId: first.maxTraceId });
+    assert.equal(second.cursorReset, true);
+    assert.deepEqual(
+      second.samples.map(s => s.eventKey),
+      [
+        'memory-trace:tr-old-1',
+        'memory-trace:tr-terra-a',
+        'memory-trace:tr-terra-b',
+        'memory-trace:tr-terra-c',
+      ],
+    );
+    assert.equal(second.maxRowId, 4);
+    assert.equal(second.maxTraceId, 'tr-terra-c');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

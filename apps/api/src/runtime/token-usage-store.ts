@@ -630,16 +630,31 @@ export function parseCodexRolloutContent(relKey: string, content: string): Token
   return parseCodexRolloutChunk(relKey, content, undefined, true).samples;
 }
 
+export interface MemoryTraceCursor {
+  readonly rowId: number;
+  readonly traceId?: string | null;
+}
+
+export interface MemoryTraceReadResult {
+  readonly samples: readonly TokenUsageSample[];
+  readonly maxRowId: number;
+  readonly maxTraceId: string | null;
+  readonly cursorReset: boolean;
+}
+
 /**
  * Reads new real-gateway LLM traces from the memory consolidation SQLite store.
  * Excludes mock traces so local test runs never skew production usage charts.
  */
 export function readMemoryTraceSamples(
   sqlitePath: string,
-  afterRowId = 0,
-): { readonly samples: readonly TokenUsageSample[]; readonly maxRowId: number } {
+  cursor: number | MemoryTraceCursor = 0,
+): MemoryTraceReadResult {
+  const afterRowId = typeof cursor === 'number' ? cursor : cursor.rowId;
+  const afterTraceId = typeof cursor === 'number' ? null : (cursor.traceId ?? null);
+
   if (!existsSync(sqlitePath)) {
-    return { samples: [], maxRowId: afterRowId };
+    return { samples: [], maxRowId: afterRowId, maxTraceId: afterTraceId, cursorReset: false };
   }
 
   const db = new DatabaseSync(sqlitePath, { readOnly: true });
@@ -648,7 +663,29 @@ export function readMemoryTraceSamples(
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_traces'",
     ).get();
     if (!hasTable) {
-      return { samples: [], maxRowId: afterRowId };
+      return { samples: [], maxRowId: afterRowId, maxTraceId: afterTraceId, cursorReset: false };
+    }
+
+    let effectiveAfterRowId = afterRowId;
+    let cursorReset = false;
+    if (afterRowId > 0) {
+      if (afterTraceId && afterTraceId.trim()) {
+        const watermarkRow = db.prepare(
+          'SELECT trace_id FROM memory_traces WHERE rowid = ?',
+        ).get(afterRowId) as { trace_id?: string | null } | undefined;
+        if (!watermarkRow || watermarkRow.trace_id !== afterTraceId) {
+          effectiveAfterRowId = 0;
+          cursorReset = true;
+        }
+      } else {
+        const maxRow = db.prepare(
+          'SELECT COALESCE(MAX(rowid), 0) AS max_rid FROM memory_traces',
+        ).get() as { max_rid?: number | null } | undefined;
+        if (Number(maxRow?.max_rid ?? 0) < afterRowId) {
+          effectiveAfterRowId = 0;
+          cursorReset = true;
+        }
+      }
     }
 
     const cols = (db.prepare('PRAGMA table_info(memory_traces)').all() as Array<{ name?: unknown }>)
@@ -670,7 +707,7 @@ export function readMemoryTraceSamples(
       FROM memory_traces
       WHERE provider_mode = 'gateway' AND rowid > ?
       ORDER BY rowid ASC
-    `).all(afterRowId) as Array<{
+    `).all(effectiveAfterRowId) as Array<{
       row_id: number;
       trace_id: string;
       stage: string;
@@ -683,13 +720,11 @@ export function readMemoryTraceSamples(
       created_at: string;
     }>;
 
-    let maxRowId = afterRowId;
+    let maxRowId = effectiveAfterRowId;
+    let maxTraceId: string | null = cursorReset ? null : afterTraceId;
     const samples: TokenUsageSample[] = [];
 
     for (const row of rows) {
-      const rowId = Number(row.row_id ?? 0);
-      if (rowId > maxRowId) maxRowId = rowId;
-
       const ts = Date.parse(row.created_at);
       if (!Number.isFinite(ts) || ts <= 0) continue;
 
@@ -698,6 +733,12 @@ export function readMemoryTraceSamples(
       const outputTokens = normalizeTokenInt(row.completion_tokens);
       const totalTokens = Math.max(normalizeTokenInt(row.total_tokens), inputTokens + outputTokens);
       if (totalTokens <= 0) continue;
+
+      const rowId = Number(row.row_id ?? 0);
+      if (rowId > maxRowId) {
+        maxRowId = rowId;
+        maxTraceId = row.trace_id;
+      }
 
       samples.push({
         eventKey: `memory-trace:${row.trace_id}`,
@@ -714,7 +755,7 @@ export function readMemoryTraceSamples(
       });
     }
 
-    return { samples, maxRowId };
+    return { samples, maxRowId, maxTraceId, cursorReset };
   } finally {
     db.close();
   }

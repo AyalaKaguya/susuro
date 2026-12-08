@@ -15,6 +15,7 @@ import {
   readMemoryTraceSamples,
   TokenUsageStore,
   type CodexRolloutParseState,
+  type MemoryTraceCursor,
   type TokenUsageQueryOptions,
   type TokenUsageSample,
 } from './token-usage-store.js';
@@ -53,7 +54,7 @@ async function listJsonlFiles(dir: string, out: string[] = []): Promise<string[]
 export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
   private store?: TokenUsageStore;
   private readonly codexFileState = new Map<string, FileCursor>();
-  private memoryLastRowId = 0;
+  private memoryCursor: MemoryTraceCursor = { rowId: 0, traceId: null };
   private lastSyncAt = 0;
   private syncPromise?: Promise<void>;
   private syncTimer?: NodeJS.Timeout;
@@ -215,7 +216,7 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    const memoryResult = readMemoryTraceSamples(this.resolveMemoryDbPath(), this.memoryLastRowId);
+    const memoryResult = readMemoryTraceSamples(this.resolveMemoryDbPath(), this.memoryCursor);
     if (memoryResult.samples.length > 0) {
       batch.push(...memoryResult.samples);
     }
@@ -227,8 +228,11 @@ export class TokenUsageService implements OnModuleInit, OnModuleDestroy {
     for (const [file, cursor] of updatedFiles) {
       this.codexFileState.set(file, cursor);
     }
-    if (memoryResult.maxRowId > this.memoryLastRowId) {
-      this.memoryLastRowId = memoryResult.maxRowId;
+    if (memoryResult.cursorReset || memoryResult.maxRowId > this.memoryCursor.rowId) {
+      this.memoryCursor = {
+        rowId: memoryResult.maxRowId,
+        traceId: memoryResult.maxTraceId,
+      };
     }
     store.prune();
   }
