@@ -119,6 +119,9 @@ const GatewayModelSelectionSchema = z.object({
   model: z.string().trim().min(1).max(256).regex(/^[\w./:@-]+$/u),
 }).strict();
 
+const GatewayReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
+export type GatewayReasoningEffort = z.infer<typeof GatewayReasoningEffortSchema>;
+
 const LocalAudioServiceUrlSchema = AcpBaseUrlSchema.refine(value => {
     const url = URL.parse(value);
     return url?.protocol === 'http:' && url.pathname === '/'
@@ -140,7 +143,7 @@ export const GatewayModelTomlSchema = z.object({
   // Accept the retired setting in existing TOML and omit it from the runtime config.
   fast_reply: z.unknown().optional(),
   bert: GatewayModelSelectionSchema.optional(),
-  memory: GatewayModelSelectionSchema.optional(),
+  memory: GatewayModelSelectionSchema.extend({ reasoning_effort: GatewayReasoningEffortSchema.optional() }).optional(),
   vision: GatewayModelSelectionSchema.optional(),
   asr: GatewayAsrSchema.optional(),
   tts: GatewayTtsSchema.optional(),

@@ -98,6 +98,12 @@ export interface GatewayModelSelection {
   readonly model: string;
 }
 
+export type GatewayReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface GatewayMemoryModelSelection extends GatewayModelSelection {
+  readonly reasoning_effort?: GatewayReasoningEffort;
+}
+
 export interface GatewayModelProvider {
   readonly name: string;
   readonly base_url: string;
@@ -107,7 +113,7 @@ export interface GatewayModelProvider {
 export interface GatewayModelConfig {
   readonly decision?: GatewayModelSelection;
   readonly bert?: GatewayModelSelection;
-  readonly memory?: GatewayModelSelection;
+  readonly memory?: GatewayMemoryModelSelection;
   readonly vision?: GatewayModelSelection;
   readonly asr?: { readonly base_url: string };
   readonly tts?: { readonly base_url: string; readonly model: string; readonly voice: string };

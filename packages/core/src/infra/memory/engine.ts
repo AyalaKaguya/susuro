@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { OpaqueIdMapper } from '../../bridge/opaque-ids.js';
-import { GatewayHttpError, gatewayChatCompletion, gatewayCreateEmbeddings, type GatewayChatMessage } from '../gateway/client.js';
+import {
+  GatewayHttpError, gatewayChatCompletion, gatewayCreateEmbeddings,
+  type GatewayChatCompletionOptions, type GatewayChatMessage,
+} from '../gateway/client.js';
 import { wrapEmbeddingAdapterWithCache } from './embedding-cache.js';
 import { entityEmbeddingText, isIdentityAlias, normalizePersonName } from './identities.js';
 import { MemoryModelBoundary } from './model-boundary.js';
@@ -83,6 +86,7 @@ export interface MemoryLlmEndpointConfig {
   readonly baseUrl: string;
   readonly apiKey?: string;
   readonly model: string;
+  readonly reasoningEffort?: GatewayChatCompletionOptions['reasoningEffort'];
 }
 
 export interface MemoryEmbeddingEndpointConfig {
@@ -169,7 +173,7 @@ export function createGatewayChatAdapter(endpoint: MemoryLlmEndpointConfig): Mem
         ...(input.messages && input.messages.length > 0 ? { messages: input.messages } : {}),
         ...(input.promptCacheKey ? { promptCacheKey: input.promptCacheKey } : {}),
         jsonMode: true,
-        temperature: 0.2,
+        reasoningEffort: endpoint.reasoningEffort,
       });
       return {
         content: res.content,
@@ -802,6 +806,7 @@ export class MemoryConsolidationEngine {
 
       const epPrompt = buildEpisodesPrompt(batch.batchId, boundary.messages, boundary.replies);
       const checkpointInput = [batch.batchId, detail.run.model, MEMORY_PROMPT_VERSION, batchMessages.map(row => [row.msg_id, row.sender_id])];
+      if (options.llmEndpoint?.reasoningEffort) checkpointInput.push(options.llmEndpoint.reasoningEffort);
       const episodesInputHash = hashStageInput([...checkpointInput, epPrompt.userPrompt]);
       const epCheckpoint = !forceRecompute ? this.store.getBatchCheckpoint(runId, batch.batchId, 'episodes') : undefined;
       const hasAnyCheckpoint = Boolean(

@@ -33,6 +33,8 @@ test('memory gateway sends valid Unicode when quotes truncate emoji or imported 
     const body = init?.body;
     assert.ok(typeof body === 'string');
     const payload = JSON.parse(body);
+    assert.equal(payload.temperature, 0.2);
+    assert.equal(payload.reasoning_effort, undefined);
     assert.match(payload.messages[1].content, /中{219}…/u);
     assert.ok(payload.messages[1].content.includes('中文😀 \uFFFD中\uFFFD \\ud800 "引号"'));
     assert.doesNotMatch(payload.messages[1].content, /[\uD800-\uDFFF]/u);
@@ -43,6 +45,31 @@ test('memory gateway sends valid Unicode when quotes truncate emoji or imported 
   await adapter.complete({ ...prompt, stage: 'episodes', batchId: 'batch-unicode', model: 'test' });
 
   assert.equal(fetchMock.mock.callCount(), 1);
+});
+
+test('memory gateway keeps the configured reasoning effort when retrying without JSON mode', async t => {
+  const payloads: Record<string, unknown>[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    const body = init?.body;
+    assert.ok(typeof body === 'string');
+    payloads.push(JSON.parse(body));
+    return payloads.length === 1
+      ? Response.json({ error: { message: 'response_format unsupported' } }, { status: 400 })
+      : Response.json({ choices: [{ message: { content: '{}' } }] });
+  });
+  const adapter = createGatewayChatAdapter({
+    baseUrl: 'https://gateway.example/v1', model: 'test', reasoningEffort: 'low',
+  });
+
+  await adapter.complete({
+    stage: 'social', batchId: 'batch-test', model: 'test',
+    systemPrompt: 'Return JSON.', userPrompt: 'Update the glossary.',
+  });
+
+  assert.deepEqual(payloads.map(body => body.reasoning_effort), ['low', 'low']);
+  assert.ok(payloads.every(body => !Object.hasOwn(body, 'temperature')));
+  assert.deepEqual(payloads[0]?.response_format, { type: 'json_object' });
+  assert.equal(payloads[1]?.response_format, undefined);
 });
 
 test('Iter 1: episodes / graph / social prompts share identical system & batch user prefix for KV cache', () => {

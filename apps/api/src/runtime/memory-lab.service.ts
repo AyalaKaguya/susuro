@@ -480,6 +480,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
               baseUrl: resolvedLlm!.baseUrl,
               apiKey: resolvedLlm!.apiKey,
               model: resolvedLlm!.model,
+              reasoningEffort: gatewayCfg.memory?.reasoning_effort,
             },
           }
         : {}),

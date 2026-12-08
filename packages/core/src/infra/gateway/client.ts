@@ -1,3 +1,5 @@
+import type { GatewayReasoningEffort } from '../config/schema.js';
+
 export class GatewayHttpError extends Error {
   readonly status: number;
 
@@ -55,6 +57,7 @@ export interface GatewayChatCompletionOptions {
   readonly messages?: readonly GatewayChatMessage[];
   readonly promptCacheKey?: string;
   readonly temperature?: number;
+  readonly reasoningEffort?: GatewayReasoningEffort;
   readonly jsonMode?: boolean;
   readonly timeoutMs?: number;
 }
@@ -273,7 +276,9 @@ export async function gatewayChatCompletion(
       // With the Unicode flag this matches only unpaired surrogates, which strict JSON parsers reject.
       content: message.content.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'),
     })),
-    temperature: options.temperature ?? 0.2,
+    ...(options.reasoningEffort
+      ? { reasoning_effort: options.reasoningEffort }
+      : { temperature: options.temperature ?? 0.2 }),
   };
 
   let attemptPayload: Record<string, unknown> = {

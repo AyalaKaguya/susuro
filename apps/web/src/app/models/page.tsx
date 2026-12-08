@@ -5,6 +5,7 @@ import type {
   GatewayModelConfig,
   GatewayModelSelection,
   GatewayModelSettingsResponse,
+  GatewayReasoningEffort,
 } from '@susuro/contracts';
 import { SelectField, TextField } from '@/components/ConfigFields';
 import { ProviderSettings } from '@/components/models/ProviderSettings';
@@ -56,7 +57,7 @@ function configPayload(draft: GatewayModelConfig): string {
     const model = selection.model.trim();
     if (!Object.hasOwn(providers, selection.provider)) throw new Error(`请选择 ${role.name} 的 Provider。`);
     if (!/^[\w./:@-]{1,256}$/u.test(model)) throw new Error(`请填写有效的 ${role.name} 模型标识。`);
-    models[role.id] = { provider: selection.provider, model };
+    models[role.id] = { ...selection, model };
   }
   const asrUrl = draft.asr?.base_url.trim();
   const tts = draft.tts;
@@ -250,6 +251,7 @@ function ModelsContent() {
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
         {ROLES.map(role => {
           const selection = values[role.id];
+          const memorySelection = role.id === 'memory' ? values.memory : undefined;
           const savedSelection = settings.config[role.id];
           const credStatus = selection?.provider ? settings.credentials[selection.provider] : undefined;
           const providerMissingKey = Boolean(selection?.provider && credStatus && !credStatus.configured);
@@ -291,6 +293,21 @@ function ModelsContent() {
                       placeholder={role.id === 'bert' ? 'Qwen/Qwen3-Embedding-0.6B' : 'gpt-4o-mini'}
                       suggestions={suggestions}
                       onChange={model => changeSelection(role.id, { ...selection, model })}
+                    />
+                  ) : null}
+                  {memorySelection ? (
+                    <SelectField<GatewayReasoningEffort | ''>
+                      label="思考强度"
+                      value={memorySelection.reasoning_effort ?? ''}
+                      options={[
+                        { value: '', label: '供应商默认' },
+                        { value: 'low', label: '低' },
+                        { value: 'medium', label: '中' },
+                        { value: 'high', label: '高' },
+                        { value: 'xhigh', label: '很高' },
+                        { value: 'max', label: '最高' },
+                      ]}
+                      onChange={effort => change({ memory: { ...memorySelection, reasoning_effort: effort || undefined } })}
                     />
                   ) : null}
                 </fieldset>

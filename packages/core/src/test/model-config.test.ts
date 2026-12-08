@@ -248,6 +248,16 @@ test('gateway model config unifies bert/memory roles, rejects legacy llm/embeddi
   assert.equal(direct?.model, 'qwen-plus');
   assert.equal(direct?.resolvedFromRole, 'memory');
 
+  const reasoning = GatewayModelTomlSchema.parse({
+    ...parsed,
+    memory: { ...parsed.memory, reasoning_effort: 'low' },
+  });
+  assert.equal(reasoning.memory?.reasoning_effort, 'low');
+  assert.equal(GatewayModelTomlSchema.safeParse({
+    ...parsed,
+    bert: { ...parsed.bert, reasoning_effort: 'low' },
+  }).success, false);
+
   const resolvedBert = await resolveGatewayRoleEndpoint(parsed, 'bert');
   assert.equal(resolvedBert?.model, 'Qwen/Qwen3-Embedding-0.6B');
   assert.equal(resolvedBert?.resolvedFromRole, 'bert');
