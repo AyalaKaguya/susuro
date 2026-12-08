@@ -187,6 +187,12 @@ function buildSanitizedEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     'NODE_EXTRA_CA_CERTS',
     'LANG',
     'LC_ALL',
+    'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME',
+    'XDG_CACHE_HOME',
+    'USER',
+    'LOGNAME',
+    'SHELL',
   ];
   for (const key of allowKeys) {
     if (baseEnv[key] !== undefined) env[key] = baseEnv[key];

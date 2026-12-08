@@ -12,6 +12,7 @@ import { ConversationLoop, type MemoryRecallContextRequest } from '../bridge/con
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
 import { ConfigService, buildSusuroConfig } from '../config.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
+import { PermissionEngine } from '../infra/permission/engine.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
 import type { QQInbound } from '../onebot/protocol.js';
 
@@ -1001,6 +1002,90 @@ test('ConversationLoop cold-start hydrates private awareness history and retains
     assert.ok(prompts[1]!.includes('今天继续那个部署脚本吗？'));
     await loop.stop();
   } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ConversationLoop switches private session mode between admin agent-full-access and member read-only with synced cwd and context', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-priv-switch-'));
+  let perm: PermissionEngine | undefined;
+  try {
+    let currentRole: 'admin' | 'member' = 'admin';
+    const scopeId = 'private:100000004';
+    const botId = 100000005;
+    const cfgSvc = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'nonexistent.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: String(botId),
+        QQ_PRIVATE_ENABLED: '1',
+      },
+    });
+    perm = new PermissionEngine(cfgSvc);
+    perm.resolveRole = () => currentRole;
+    const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
+
+    let seq = 0;
+    const createdOpts: Array<AcpSessionCreateOptions | undefined> = [];
+    const prompts: string[] = [];
+    const closed: string[] = [];
+    const mockDriver: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        createdOpts.push(options);
+        return { sessionId: `priv-sess-${++seq}` };
+      },
+      async promptSession(_sessionId: string, text: string): Promise<AcpPromptResult> {
+        prompts.push(text);
+        return { outputText: '收到', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession(sessionId: string) {
+        closed.push(sessionId);
+      },
+      async stop() {},
+    };
+
+    const loop = new ConversationLoop(scopeId, botId, mockDriver, cfgSvc.get().bridge, async () => 'reply-1', {
+      permission: perm,
+      sandbox,
+      mapper: new OpaqueIdMapper(scopeId, botId),
+    });
+
+    const t0 = Date.now();
+    loop.enqueueInbound(makeInbound({
+      groupId: scopeId,
+      messageId: 'sw-1',
+      text: '先用 glab 查一下最近的 MR',
+      directText: '先用 glab 查一下最近的 MR',
+      ts: t0,
+    }), {});
+    await loop.drain();
+
+    currentRole = 'member';
+    loop.enqueueInbound(makeInbound({
+      groupId: scopeId,
+      messageId: 'sw-2',
+      text: '刚才查的结果在 outbox 里继续整理下',
+      directText: '刚才查的结果在 outbox 里继续整理下',
+      ts: t0 + 10_000,
+    }), {});
+    await loop.drain();
+
+    assert.equal(createdOpts.length, 2);
+    assert.equal(createdOpts[0]?.initialMode, 'agent-full-access');
+    assert.equal(createdOpts[1]?.initialMode, undefined);
+    assert.ok(createdOpts[0]?.cwd);
+    assert.equal(createdOpts[0]?.cwd, createdOpts[1]?.cwd);
+    assert.deepEqual(closed, ['priv-sess-1']);
+    assert.ok(prompts[0]!.includes('[管理员权限已注入]'));
+    assert.ok(prompts[0]!.includes('exec_command'));
+    assert.equal(prompts[1]!.includes('[管理员权限已注入]'), false);
+    assert.ok(prompts[1]!.includes('先用 glab 查一下最近的 MR'));
+
+    await loop.stop();
+  } finally {
+    await perm?.audit.flush();
     await rm(tmpDir, { recursive: true, force: true });
   }
 });

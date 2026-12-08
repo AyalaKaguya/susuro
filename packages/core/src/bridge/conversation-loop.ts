@@ -420,9 +420,21 @@ export class ConversationLoop {
   }
 
   private async createScopedSession(actor?: ActorIdentity, modelOptions = this.sessionModelOptions()): Promise<{ sessionId: string }> {
-    const sandboxLevel = actor && this.infra.permission
-      ? this.infra.permission.resolvePermissions(actor).sandboxLevel
-      : 'none';
+    const perms = actor && this.infra.permission
+      ? this.infra.permission.resolvePermissions(actor)
+      : undefined;
+    const sandboxLevel = perms?.sandboxLevel ?? 'none';
+    const hasShellGrant = Boolean(
+      perms
+      && !perms.isBlocked
+      && perms.role === 'admin'
+      && perms.sandboxLevel === 'exec-sandboxed'
+      && perms.allowedTools.some(tool => {
+        const normalized = tool.trim().toLowerCase();
+        return normalized === '*' || normalized === 'execute' || normalized === 'shell' || normalized === 'shell_tool';
+      }),
+    );
+    const initialMode = hasShellGrant ? 'agent-full-access' : undefined;
     const wsHandle = this.infra.sandbox
       ? await this.infra.sandbox.prepareSessionWorkspace(this.scopeId, sandboxLevel)
       : undefined;
@@ -443,6 +455,7 @@ export class ConversationLoop {
       const handle = await this.acp.createSession({
         scopeId: this.scopeId,
         cwd: wsHandle?.cwd,
+        ...(initialMode ? { initialMode } : {}),
         sanitizeText: text => this.infra.contextStore?.sanitizeText(this.scopeId, text) ?? this.infra.mapper?.sanitizeText(text) ?? text,
         ...modelOptions,
         ...(mcpServers ? { mcpServers } : {}),

@@ -2016,6 +2016,7 @@ executor = "node-permission"
 
     let seq = 0;
     const sessionMcp = new Map<string, { url: string; headers: Record<string, string> }>();
+    const sessionCreateOpts = new Map<string, AcpSessionCreateOptions | undefined>();
     const promptSessions: Array<{ sessionId: string; text: string }> = [];
     const closedSessions: string[] = [];
     const memberReminderId = 'task-member-1';
@@ -2025,6 +2026,7 @@ executor = "node-permission"
     const mockAcp: AcpDriver = {
       async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
         const sessionId = `sess-${++seq}`;
+        sessionCreateOpts.set(sessionId, options);
         const srv = options?.mcpServers?.[0];
         if (srv) {
           sessionMcp.set(sessionId, {
@@ -2059,6 +2061,8 @@ executor = "node-permission"
           } else if (promptSessions.length === 2) {
             // Turn 2 (admin in group): isolated session with admin guidance & all 5 admin tools
             assert.ok(text.includes('[管理员权限已注入]'));
+            assert.ok(text.includes('exec_command'));
+            assert.ok(text.includes('outbox/'));
             for (const toolName of [
               'exec_sandbox_command',
               'get_runtime_status',
@@ -2198,6 +2202,10 @@ executor = "node-permission"
     assert.equal(promptSessions[0]?.sessionId, 'sess-1');
     assert.equal(promptSessions[1]?.sessionId, 'sess-2');
     assert.equal(promptSessions[2]?.sessionId, 'sess-1');
+    assert.equal(sessionCreateOpts.get('sess-1')?.initialMode, undefined);
+    assert.equal(sessionCreateOpts.get('sess-2')?.initialMode, 'agent-full-access');
+    assert.ok(sessionCreateOpts.get('sess-1')?.cwd);
+    assert.equal(sessionCreateOpts.get('sess-1')?.cwd, sessionCreateOpts.get('sess-2')?.cwd);
     assert.ok(closedSessions.includes('sess-2'));
     assert.equal(onebot.sent.some(s => s.action.action === 'delete_msg'), true);
   } finally {

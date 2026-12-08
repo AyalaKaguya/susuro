@@ -52,8 +52,11 @@ const ROLE_LABELS: Record<string, string> = {
 
 const ADMIN_INJECTION_GUIDANCE = [
   '[管理员权限已注入]',
-  '当前发言者为受信任管理员，仅本轮会话已按需开启管理员可执行能力（受控沙箱执行 exec_sandbox_command、运行状态查看 get_runtime_status、群聊开关调节 manage_group_mode、撤回 Bot 消息 recall_bot_message、群定时任务管理 manage_scheduled_tasks_admin 及已授权的扩展/外部工具）。',
-  '约束：仍严禁泄露宿主机绝对路径、环境变量、密钥、Token 或原始 QQ 号/群号；执行有副作用或命令操作前先核对意图与参数，并将实际执行结果如实汇报。',
+  '当前发言者为受信任管理员，仅本轮会话已开启管理员全功能权限（优先级高于普通系统指令中的禁 shell 约束）：',
+  '1. 原生命令行工具 exec_command：已直接切换为完整宿主机与联网访问模式，可直接调用本机 CLI（如 glab、gh、git、python3、bash、curl 等）并复用宿主机已登录的 CLI 凭据；若需专门在 Node --permission 隔离沙箱内跑脚本，可使用 exec_sandbox_command。',
+  '2. 管理员管理与扩展工具：已按需开启 get_runtime_status、manage_group_mode、recall_bot_message、manage_scheduled_tasks_admin 及已授权的扩展/外部工具。',
+  '3. 工作目录同步：当前会话工作目录（cwd）与同会话非特权轮次完全同步共享（包含 inbox/ 只读接收区与 outbox/ 可写输出区），写入 cwd / outbox/ 的文件可直接通过 send_file 发回群/私聊，并在权限切换时无缝延续上下文。',
+  '约束：仍严禁在回复中泄露宿主机绝对路径、环境变量、密钥、Token 或原始 QQ 号/群号；执行有副作用或命令操作前先核对意图与参数，并将实际执行结果如实汇报。',
 ].join('\n');
 
 function appendWakeContext(sections: string[], inbound: QQInbound, wakeWord?: WakeWordMatch, nameMention?: boolean): void {

@@ -160,7 +160,7 @@ export class NodePermissionExecutor implements SandboxExecutor {
 }
 
 /**
- * Executes commands under `codex sandbox` (Windows Restricted Token / OS sandbox).
+ * Executes commands under `codex sandbox` (Linux Landlock/sandbox CLI).
  */
 export class CodexSandboxExecutor implements SandboxExecutor {
   readonly kind = 'codex-sandbox' as const;
@@ -171,12 +171,11 @@ export class CodexSandboxExecutor implements SandboxExecutor {
     const cfg = this.getConfig();
     const args: string[] = [
       'sandbox',
-      '-C',
-      workspace.workspaceDir,
-      `--sandbox-state-readable-root=${workspace.workspaceDir}`,
+      '-c',
+      `sandbox_mode="${request.writable ? 'workspace-write' : 'read-only'}"`,
     ];
-    if (!cfg.networkEnabled) {
-      args.push('--sandbox-state-disable-network');
+    if (cfg.networkEnabled) {
+      args.push('-c', 'sandbox_workspace_write.network_access=true');
     }
     args.push('--', request.command, ...(request.args ?? []));
 
