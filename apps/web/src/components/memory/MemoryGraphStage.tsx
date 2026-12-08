@@ -24,6 +24,12 @@ const EMPTY_GROUPS = new Set<string>();
 const AUTO_COLLAPSE_THRESHOLD = 120;
 const MAIN_THREAD_FALLBACK_LIMIT = 150;
 
+function detectDarkMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  return document.documentElement.classList.contains('dark')
+    || window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
 export function MemoryGraphStage({
   graph,
   onEntityClick,
@@ -41,6 +47,7 @@ export function MemoryGraphStage({
   const [renderer, setRenderer] = useState<Graph | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [layoutVersion, setLayoutVersion] = useState(0);
+  const [isDark, setIsDark] = useState(detectDarkMode);
   const [expanded, setExpanded] = useState<ReadonlySet<string> | 'auto' | 'all'>('auto');
   const [layoutResult, setLayoutResult] = useState<{ key: string; layout: Layout } | null>(null);
   const layoutRequest = useRef<string | null>(null);
@@ -58,16 +65,24 @@ export function MemoryGraphStage({
     let instance: Graph | undefined;
     const colors = window.matchMedia('(prefers-color-scheme: dark)');
     const resize = new ResizeObserver(() => instance?.resize());
-    const updateTheme = () => instance?.setTheme(colors.matches ? 'dark' : 'light');
+    const updateTheme = () => {
+      const dark = detectDarkMode();
+      setIsDark(dark);
+      instance?.setTheme(dark ? 'dark' : 'light');
+    };
+    const classObserver = new MutationObserver(updateTheme);
+    classObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    setIsDark(detectDarkMode());
 
     void import('@antv/g6').then(({ EdgeEvent, Graph, NodeEvent }) => {
       if (disposed) return;
+      const dark = detectDarkMode();
       instance = new Graph({
         container,
         padding: [52, 24, 40, 24],
         zoomRange: [0.02, 4],
         animation: false,
-        theme: colors.matches ? 'dark' : 'light',
+        theme: dark ? 'dark' : 'light',
         devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2),
         node: {
           style: { cursor: 'pointer', labelFontSize: 13, labelOffsetY: 6, labelMaxWidth: 164 },
@@ -145,6 +160,7 @@ export function MemoryGraphStage({
     return () => {
       disposed = true;
       resize.disconnect();
+      classObserver.disconnect();
       colors.removeEventListener('change', updateTheme);
       instance?.destroy();
     };
@@ -210,15 +226,15 @@ export function MemoryGraphStage({
     return expanded;
   }, [groups, expanded, entityCount]);
   const projection = useMemo(
-    () => graph && layout ? buildMemoryGraphProjection(graph, layout, expandedGroups, COLORS) : null,
-    [graph, layout, expandedGroups],
+    () => graph && layout ? buildMemoryGraphProjection(graph, layout, expandedGroups, COLORS, isDark) : null,
+    [graph, layout, expandedGroups, isDark],
   );
   const projectionSignature = useMemo(() => {
     if (!projection || !layoutKey) return null;
     const nodeIds = (projection.data.nodes ?? []).map(n => n.id).join(',');
     const edgeCount = projection.data.edges?.length ?? 0;
-    return `${layoutKey}|${projection.compactMode ? 1 : 0}|${nodeIds}|${edgeCount}`;
-  }, [projection, layoutKey]);
+    return `${layoutKey}|${isDark ? 'dark' : 'light'}|${projection.compactMode ? 1 : 0}|${nodeIds}|${edgeCount}`;
+  }, [projection, layoutKey, isDark]);
 
   useEffect(() => {
     if (!renderer || !projection || !layout || !projectionSignature) return;

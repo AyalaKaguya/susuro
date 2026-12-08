@@ -16,7 +16,37 @@ export function buildMemoryGraphProjection(
   layout: ReturnType<typeof buildMemoryGraphLayout>,
   expandedGroups: ReadonlySet<string>,
   colors: Record<MemoryEntityType, string>,
+  isDark = false,
 ) {
+  const palette = isDark
+    ? {
+        groupFill: '#1e293b',
+        groupStroke: '#60a5fa',
+        groupLabelFill: '#f1f5f9',
+        nodeStroke: 'rgba(226, 232, 240, 0.85)',
+        labelFill: '#f1f5f9',
+        labelStroke: '#09090b',
+        labelBgFill: 'rgba(15, 23, 42, 0.88)',
+        edgeStroke: '#94a3b8',
+        edgeOpacityCompact: 0.22,
+        edgeOpacityNormal: 0.45,
+        edgeLabelFill: '#f8fafc',
+        edgeLabelBgFill: 'rgba(15, 23, 42, 0.92)',
+      }
+    : {
+        groupFill: '#dbeafe',
+        groupStroke: '#6d9bdb',
+        groupLabelFill: '#183b67',
+        nodeStroke: '#ffffff',
+        labelFill: '#172033',
+        labelStroke: '#ffffff',
+        labelBgFill: '#f8fafc',
+        edgeStroke: '#64748b',
+        edgeOpacityCompact: 0.35,
+        edgeOpacityNormal: 0.55,
+        edgeLabelFill: '#172033',
+        edgeLabelBgFill: '#f8fafc',
+      };
   const nodes: NodeData[] = [];
   const edges: EdgeData[] = [];
   const nodeEntities = new Map<string, string>();
@@ -53,12 +83,12 @@ export function buildMemoryGraphProjection(
           ...center,
           size: [GROUP_WIDTH, GROUP_HEIGHT],
           radius: 9,
-          fill: '#dbeafe',
-          stroke: '#6d9bdb',
+          fill: palette.groupFill,
+          stroke: palette.groupStroke,
           lineWidth: 1.5,
           labelText: `${groupName(names)}\n${members.length} 个节点`,
           labelPlacement: 'center',
-          labelFill: '#183b67',
+          labelFill: palette.groupLabelFill,
           labelFontWeight: 600,
           labelFontSize: 11,
           labelLineHeight: 15,
@@ -80,20 +110,27 @@ export function buildMemoryGraphProjection(
           ...layout.positions.get(entity.entityId),
           size: nodeRadius(entity) * 2,
           fill: colors[entity.entityType],
-          stroke: '#ffffff',
+          stroke: palette.nodeStroke,
           lineWidth: compactMode ? 1 : 2,
           labelText: compactMode && entity.mentionCount < 2 ? '' : entity.canonicalName,
           labelPlacement: 'bottom',
           labelFontSize: compactMode ? 11 : 12,
+          labelFontWeight: 500,
           labelMaxWidth: 144,
-          ...(compactMode ? {} : {
-            labelWordWrap: true,
-            labelMaxLines: 1,
-            labelBackground: true,
-            labelBackgroundFill: '#f8fafc',
-            labelBackgroundRadius: 3,
-          }),
-          labelFill: '#172033',
+          ...(compactMode
+            ? {
+                labelStroke: palette.labelStroke,
+                labelLineWidth: 3,
+              }
+            : {
+                labelWordWrap: true,
+                labelMaxLines: 1,
+                labelBackground: true,
+                labelBackgroundFill: palette.labelBgFill,
+                labelBackgroundRadius: 4,
+                labelPadding: [1, 4],
+              }),
+          labelFill: palette.labelFill,
           cursor: 'pointer',
         },
       });
@@ -121,8 +158,8 @@ export function buildMemoryGraphProjection(
       source,
       target,
       style: {
-        stroke: '#64748b',
-        strokeOpacity: compactMode ? 0.35 : 0.55,
+        stroke: palette.edgeStroke,
+        strokeOpacity: compactMode ? palette.edgeOpacityCompact : palette.edgeOpacityNormal,
         lineWidth: Math.min(3, 1 + Math.log2(relations.length) * 0.5),
         endArrow: !compactMode || relations.length > 1,
         endArrowSize: 7,
@@ -131,12 +168,10 @@ export function buildMemoryGraphProjection(
         labelText: text,
         labelAutoRotate: false,
         labelFontSize: 11,
-        labelFill: '#172033',
-        ...(compactMode ? {} : {
-          labelBackground: true,
-          labelBackgroundFill: '#f8fafc',
-          labelBackgroundRadius: 3,
-        }),
+        labelFill: palette.edgeLabelFill,
+        labelBackground: true,
+        labelBackgroundFill: palette.edgeLabelBgFill,
+        labelBackgroundRadius: 4,
         cursor: 'pointer',
       },
     };
