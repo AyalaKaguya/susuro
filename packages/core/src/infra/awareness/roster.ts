@@ -69,6 +69,15 @@ export class GroupRosterCache {
     return this.rosters.get(groupId)?.members.get(userId);
   }
 
+  hasMemberInGroups(userId: number, groupIds: readonly number[]): boolean {
+    for (const gid of groupIds) {
+      if (this.rosters.get(String(gid))?.members.has(userId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   getDisplayLabel(groupId: string, userId: number, fallback = `QQ:${userId}`): string {
     const profile = this.getMember(groupId, userId);
     const name = profile?.card || profile?.nickname || fallback;

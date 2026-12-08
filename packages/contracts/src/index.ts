@@ -356,6 +356,13 @@ export interface GroupTestMessageResponse {
   };
 }
 
+export interface ChatCapabilitiesRow {
+  readonly richOutbound: boolean;
+  readonly memoryAccess: boolean;
+  readonly scheduledTasks: boolean;
+  readonly adminActions: boolean;
+}
+
 export interface RolePolicyRow {
   readonly role: string;
   readonly canTrigger: boolean;
@@ -363,16 +370,20 @@ export interface RolePolicyRow {
   readonly sandboxLevel: string;
   readonly allowedTools: readonly string[];
   readonly allowedMcpServers: readonly string[];
+  readonly maxRequestsPerMin?: number;
+  readonly chatCapabilities: ChatCapabilitiesRow;
 }
 
 export interface PermissionsOverview {
   readonly auditEnabled: boolean;
+  readonly auditDir?: string;
   readonly rateLimit: {
     readonly userPerMinute: number;
     readonly groupPerMinute: number;
-    readonly superadminExempt: boolean;
+    readonly adminExempt: boolean;
   };
   readonly highPrivilegeIds: readonly number[];
+  readonly userRoles?: Readonly<Record<string, string>>;
   readonly roles: Readonly<Record<string, Omit<RolePolicyRow, 'role'>>>;
 }
 

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { StdioAcpClient } from './acp/client.js';
-import { collectRuntimeAllowedTools } from './acp/codex-home.js';
+import { collectRuntimeAllowedMcpServers, collectRuntimeAllowedTools } from './acp/codex-home.js';
 import { AcpBridge } from './bridge/bridge.js';
 import { AwarenessEngine } from './infra/awareness/engine.js';
 import { ConfigService } from './infra/config/service.js';
@@ -70,6 +70,10 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
     botId: initial.qq.botId,
   });
   directory.seedFromConfig(initial);
+  permission.setMembershipResolver((userId, managedGroupIds) =>
+    directory.isUserInGroups(userId, managedGroupIds)
+    || awareness.roster.hasMemberInGroups(userId, managedGroupIds),
+  );
 
   const sandbox = new SandboxManager(() => configService.get().sandbox, permission.audit);
   const acp = new StdioAcpClient(
@@ -77,6 +81,8 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
     (ctx, req) => permission.evaluateToolPermission(ctx, req),
     {
       getFeatureAllowedTools: () => collectRuntimeAllowedTools(configService.get()),
+      getFeatureAllowedMcpServers: () => collectRuntimeAllowedMcpServers(configService.get()),
+      canReadWorkspace: ctx => !ctx.actor || permission.resolvePermissions(ctx.actor).sandboxLevel !== 'none',
       ...(options.onAcpRuntimeStateChange ? { onRuntimeStateChange: options.onAcpRuntimeStateChange } : {}),
     },
   );

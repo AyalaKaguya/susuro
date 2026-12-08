@@ -197,6 +197,43 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     });
 
     this.wireEventObservers();
+    this.bridge.setGroupModeUpdater(async (scopeId, patch) => {
+      await this.mutateToml(current => {
+        const groups = record(current.groups);
+        const group = { ...record(groups[scopeId]) };
+        if (patch.readOnly !== undefined) group.read_only = patch.readOnly;
+        if (patch.humanlikeEnabled !== undefined || patch.proactivePeekEnabled !== undefined) {
+          const hl = { ...record(group.humanlike) };
+          if (patch.humanlikeEnabled !== undefined) hl.enabled = patch.humanlikeEnabled;
+          if (patch.proactivePeekEnabled !== undefined) hl.proactive_peek_enabled = patch.proactivePeekEnabled;
+          group.humanlike = hl;
+        }
+        if (patch.memoryRecallEnabled !== undefined || patch.scheduledTaskAgentEnabled !== undefined) {
+          const fw = { ...record(group.firewall) };
+          if (patch.memoryRecallEnabled !== undefined) fw.memory_recall_enabled = patch.memoryRecallEnabled;
+          if (patch.scheduledTaskAgentEnabled !== undefined) fw.scheduled_task_agent_enabled = patch.scheduledTaskAgentEnabled;
+          group.firewall = fw;
+        }
+        return {
+          ...current,
+          groups: {
+            ...groups,
+            [scopeId]: group,
+          },
+        };
+      });
+      const effective = this.configService.getEffectiveGroupConfig(scopeId);
+      return {
+        updated: true,
+        switches: {
+          readOnly: effective.readOnly,
+          humanlikeEnabled: effective.humanlike.enabled,
+          proactivePeekEnabled: effective.humanlike.proactivePeekEnabled,
+          memoryRecallEnabled: effective.firewall.memoryRecallEnabled,
+          scheduledTaskAgentEnabled: effective.firewall.scheduledTaskAgentEnabled,
+        },
+      };
+    });
   }
 
   async onModuleInit(): Promise<void> {
@@ -490,6 +527,12 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         sandbox_level: policy.sandboxLevel,
         allowed_tools: [...policy.allowedTools],
         allowed_mcp_servers: [...policy.allowedMcpServers],
+        chat_capabilities: {
+          rich_outbound: policy.chatCapabilities.richOutbound,
+          memory_access: policy.chatCapabilities.memoryAccess,
+          scheduled_tasks: policy.chatCapabilities.scheduledTasks,
+          admin_actions: policy.chatCapabilities.adminActions,
+        },
         ...(policy.maxRequestsPerMin !== undefined ? { max_requests_per_min: policy.maxRequestsPerMin } : {}),
       };
     }
@@ -579,7 +622,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         rate_limit: {
           user_per_minute: cfg.permissions.rateLimit.userPerMinute,
           group_per_minute: cfg.permissions.rateLimit.groupPerMinute,
-          superadmin_exempt: cfg.permissions.rateLimit.superadminExempt,
+          admin_exempt: cfg.permissions.rateLimit.adminExempt,
         },
         roles,
         user_roles: { ...cfg.permissions.userRoles },
@@ -1095,8 +1138,11 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     scopeId?: string;
     userId: number;
     qqRole?: QQSenderRole;
+    privateSubType?: 'friend' | 'group' | 'other';
+    sourceGroupId?: number;
     triggerMode?: 'explicit' | 'name_mention' | 'follow_up' | 'ambient';
     toolKind?: 'read' | 'search' | 'view_image' | 'edit' | 'execute' | 'fetch' | 'web_search' | 'subagent';
+    mcpServer?: string;
     toolTitle?: string;
   }) {
     const cfg = this.configService.get();
@@ -1105,6 +1151,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       scopeId,
       userId: Number(input.userId),
       qqRole: input.qqRole,
+      privateSubType: input.privateSubType,
+      sourceGroupId: input.sourceGroupId,
     };
 
     const resolvedPermissions = this.permission.resolvePermissions(actor);
@@ -1152,6 +1200,26 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         )
       : undefined;
 
+    const mcpServer = input.mcpServer?.trim();
+    const mcpDecision = mcpServer
+      ? this.permission.evaluateToolPermission(
+          { scopeId, actor },
+          {
+            sessionId: 'console-sim',
+            toolCall: {
+              toolCallId: 'sim-mcp-1',
+              kind: 'other',
+              title: `mcp.${mcpServer}.call`,
+              rawInput: { server: mcpServer },
+            },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+          },
+        )
+      : undefined;
+
     return {
       actor,
       resolvedPermissions,
@@ -1159,6 +1227,9 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       toolDecision: toolDecision
         ? { allowed: toolDecision.allowed, reason: toolDecision.reason }
         : undefined,
+      ...(mcpDecision
+        ? { mcpDecision: { server: mcpServer, allowed: mcpDecision.allowed, reason: mcpDecision.reason } }
+        : {}),
     };
   }
 }

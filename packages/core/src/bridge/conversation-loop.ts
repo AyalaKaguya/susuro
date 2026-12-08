@@ -1,7 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { AcpDriver, AcpPromptImage, AcpPromptResult, AcpSessionCreateOptions, AcpToolCallInfo } from '../acp/client.js';
-import type { AcpConfig, BridgeConfig, EffectiveGroupConfig } from '../config.js';
+import type { AcpConfig, BridgeConfig, EffectiveGroupConfig, RoleName } from '../config.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import type { WakeWordMatch } from '../infra/awareness/types.js';
 import type { PermissionEngine } from '../infra/permission/engine.js';
@@ -98,6 +98,7 @@ export interface LoopStatus {
 interface PrimarySessionState {
   sessionId: string;
   readonly modelOptions: SessionModelOptions;
+  readonly boundRole?: RoleName;
   turnCount: number;
   lastUsedAt: number;
   busy: boolean;
@@ -394,7 +395,7 @@ export class ConversationLoop {
     let mcpServers;
     if (this.infra.chatMcp) {
       await this.infra.chatMcp.start();
-      mcpToken = this.infra.chatMcp.registerSession(this.scopeId);
+      mcpToken = this.infra.chatMcp.registerSession(this.scopeId, actor);
       mcpServers = [this.infra.chatMcp.getMcpDeclaration(mcpToken)];
     }
 
@@ -420,10 +421,15 @@ export class ConversationLoop {
     await this.acp.waitForReload?.();
     const now = Date.now();
     const modelOptions = this.sessionModelOptions();
+    const isPrivate = this.scopeId.startsWith('private:');
+    const targetRole: RoleName | undefined = actor && this.infra.permission
+      ? (isPrivate ? this.infra.permission.resolveRole(actor) : 'member')
+      : undefined;
     if (
       this.primarySession &&
       !this.primarySession.busy &&
       (this.acp.hasSession?.(this.primarySession.sessionId) === false ||
+        (isPrivate && targetRole && this.primarySession.boundRole && this.primarySession.boundRole !== targetRole) ||
         this.primarySession.modelOptions.model !== modelOptions.model ||
         this.primarySession.modelOptions.reasoningEffort !== modelOptions.reasoningEffort ||
         now - this.primarySession.lastUsedAt > this.config.sessionIdleMs ||
@@ -441,6 +447,7 @@ export class ConversationLoop {
       this.primarySession = {
         sessionId: handle.sessionId,
         modelOptions,
+        boundRole: targetRole,
         turnCount: 0,
         lastUsedAt: now,
         busy: false,
@@ -552,10 +559,16 @@ export class ConversationLoop {
           maxImages: 4,
         })
       : [];
-    const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(actor, Boolean(meta.wakeWord?.persona));
+    const roleName = this.infra.permission?.resolveRole(actor);
+    const isGroupScope = !this.scopeId.startsWith('private:');
+    // Keep group primarySession pinned to member tier; inject admin turns via isolated sessions.
+    const adminIsolated = isGroupScope && roleName === 'admin';
+    const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(
+      actor,
+      Boolean(meta.wakeWord?.persona) || adminIsolated,
+    );
     const awarenessSnapshot = this.infra.awareness?.buildSnapshot(this.scopeId, inbound);
     const effectiveGroup = this.infra.getEffectiveConfig?.(this.scopeId);
-    const roleName = this.infra.permission?.resolveRole(actor);
     const audioHooks = this.infra.getAudioHooks?.();
     const mapper = this.infra.contextStore?.getMapper(this.scopeId) ?? this.infra.mapper;
     mapper?.registerSensitiveMessageIds(awarenessSnapshot?.replyChain.map(entry => entry.messageId) ?? []);
@@ -975,7 +988,12 @@ export class ConversationLoop {
         return;
       }
 
-      const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(item.actor, Boolean(item.wakeWord?.persona));
+      const itemRole = item.actor && this.infra.permission ? this.infra.permission.resolveRole(item.actor) : undefined;
+      const adminIsolated = !this.scopeId.startsWith('private:') && itemRole === 'admin';
+      const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(
+        item.actor,
+        Boolean(item.wakeWord?.persona) || adminIsolated,
+      );
       const primary = isPrimary && this.primarySession?.sessionId === sessionId ? this.primarySession : undefined;
       const missedSinceDetach = this.context.sinceSeq(
         this.context.currentSeq - interveningTurns,

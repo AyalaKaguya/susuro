@@ -33,6 +33,13 @@ export class ScheduledTaskService implements OnModuleInit, OnModuleDestroy {
         if (task) this.emit(task.id, '已取消定时任务');
         return task ?? null;
       },
+      listAllInScope: scopeId => this.agentEnabled(scopeId) ? this.store?.list(scopeId) ?? [] : [],
+      cancelAnyInScope: (scopeId, id) => {
+        if (!this.agentEnabled(scopeId)) return null;
+        const task = this.store?.cancel(id, scopeId);
+        if (task) this.emit(task.id, '管理员已取消定时任务');
+        return task ?? null;
+      },
     });
     this.timer = setInterval(() => this.tick(), 5_000);
     this.timer.unref();
@@ -86,7 +93,7 @@ export class ScheduledTaskService implements OnModuleInit, OnModuleDestroy {
     const { firewall } = this.runtime.configService.getEffectiveGroupConfig(scopeId);
     return !firewall.blockedGroups.includes(Number(scopeId))
       && !firewall.blockedUsers.includes(userId)
-      && this.runtime.permission.resolveRole({ scopeId, userId }) !== 'blocked';
+      && !this.runtime.permission.isBlocked({ scopeId, userId });
   }
 
   private tick(): void {

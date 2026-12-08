@@ -133,7 +133,7 @@ enabled = false
       configService,
       firewall,
       humanlike,
-      permission: { resolveRole: () => 'member' },
+      permission: { resolveRole: () => 'member', isBlocked: () => false },
       bridge: { getLoopStatus: () => ({ busy: false, hasPrimarySession: false, turnCount: 0 }) },
       awareness: { roster: { getRoster: () => undefined } },
       getMemoryPipelineBadges: () => [],

@@ -8,7 +8,14 @@ export type AcpPreset = 'codex' | 'custom';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'ultra' | 'inherit';
 export type CodexSandboxMode = 'read-only' | 'workspace-write';
 export type AsyncMode = 'tool' | 'turn';
-export type RoleName = 'superadmin' | 'group_owner' | 'group_admin' | 'trusted' | 'member' | 'blocked';
+export type RoleName = 'stranger' | 'member' | 'admin';
+export type LegacyRoleName =
+  | RoleName
+  | 'superadmin'
+  | 'group_owner'
+  | 'group_admin'
+  | 'trusted'
+  | 'blocked';
 export type SandboxLevel = 'none' | 'workspace-ro' | 'workspace-rw' | 'exec-sandboxed';
 export type SandboxExecutorType = 'none' | 'codex-sandbox' | 'node-permission' | 'docker';
 export type InboundOversizeAction = 'block' | 'truncate';
@@ -17,7 +24,17 @@ export type SemanticAction = 'block' | 'flag' | 'sanitize';
 export type InboundKind = 'message' | 'recall' | 'poke';
 export type DlpAction = 'block' | 'redact';
 
-export const RoleNameSchema = z.enum(['superadmin', 'group_owner', 'group_admin', 'trusted', 'member', 'blocked']);
+export const RoleNameSchema = z.enum(['stranger', 'member', 'admin']);
+export const LegacyRoleNameSchema = z.enum([
+  'stranger',
+  'member',
+  'admin',
+  'superadmin',
+  'group_owner',
+  'group_admin',
+  'trusted',
+  'blocked',
+]);
 export const SandboxLevelSchema = z.enum(['none', 'workspace-ro', 'workspace-rw', 'exec-sandboxed']);
 export const SandboxExecutorTypeSchema = z.enum(['none', 'codex-sandbox', 'node-permission', 'docker']);
 
@@ -34,6 +51,13 @@ const RegexPatternSchema = z.string().min(1).refine(
   'Invalid regex pattern',
 );
 
+const ChatCapabilitiesSchema = z.object({
+  rich_outbound: z.boolean().optional(),
+  memory_access: z.boolean().optional(),
+  scheduled_tasks: z.boolean().optional(),
+  admin_actions: z.boolean().optional(),
+}).strict();
+
 const RolePolicySchema = z.object({
   can_trigger: z.boolean().optional(),
   can_proactive_target: z.boolean().optional(),
@@ -41,11 +65,14 @@ const RolePolicySchema = z.object({
   allowed_tools: z.array(z.string().min(1)).optional(),
   allowed_mcp_servers: z.array(z.string().min(1)).optional(),
   max_requests_per_min: z.number().int().min(0).max(1000).optional(),
+  chat_capabilities: ChatCapabilitiesSchema.optional(),
 }).strict();
 
 const RateLimitSchema = z.object({
   user_per_minute: z.number().int().min(1).max(1000).optional(),
   group_per_minute: z.number().int().min(1).max(5000).optional(),
+  admin_exempt: z.boolean().optional(),
+  // Legacy alias accepted for existing susuro.toml files.
   superadmin_exempt: z.boolean().optional(),
 }).strict();
 
@@ -177,11 +204,14 @@ const BridgeTomlSchema = z.object({
 }).strict();
 
 const RolesMapTomlSchema = z.object({
+  admin: RolePolicySchema.optional(),
+  member: RolePolicySchema.optional(),
+  stranger: RolePolicySchema.optional(),
+  // Legacy 6-tier keys accepted for seamless migration of existing TOML files.
   superadmin: RolePolicySchema.optional(),
   group_owner: RolePolicySchema.optional(),
   group_admin: RolePolicySchema.optional(),
   trusted: RolePolicySchema.optional(),
-  member: RolePolicySchema.optional(),
   blocked: RolePolicySchema.optional(),
 }).strict();
 
@@ -190,7 +220,7 @@ const PermissionsTomlSchema = z.object({
   audit_dir: z.string().min(1).optional(),
   rate_limit: RateLimitSchema.optional(),
   roles: RolesMapTomlSchema.optional(),
-  user_roles: z.record(z.string().regex(/^[1-9]\d*$/u), RoleNameSchema).optional(),
+  user_roles: z.record(z.string().regex(/^[1-9]\d*$/u), LegacyRoleNameSchema).optional(),
 }).strict();
 
 const WakeWordSchema = z.string().trim().min(1).max(64);
@@ -421,6 +451,13 @@ export interface BridgeConfig {
   readonly groupReplyToBotTriggers: boolean;
 }
 
+export interface ChatCapabilities {
+  readonly richOutbound: boolean;
+  readonly memoryAccess: boolean;
+  readonly scheduledTasks: boolean;
+  readonly adminActions: boolean;
+}
+
 export interface RolePolicy {
   readonly canTrigger: boolean;
   readonly canProactiveTarget: boolean;
@@ -428,12 +465,13 @@ export interface RolePolicy {
   readonly allowedTools: readonly string[];
   readonly allowedMcpServers: readonly string[];
   readonly maxRequestsPerMin?: number;
+  readonly chatCapabilities: ChatCapabilities;
 }
 
 export interface RateLimitConfig {
   readonly userPerMinute: number;
   readonly groupPerMinute: number;
-  readonly superadminExempt: boolean;
+  readonly adminExempt: boolean;
 }
 
 export interface PermissionsConfig {
@@ -442,6 +480,7 @@ export interface PermissionsConfig {
   readonly rateLimit: RateLimitConfig;
   readonly roles: Readonly<Record<RoleName, RolePolicy>>;
   readonly userRoles: Readonly<Record<string, RoleName>>;
+  readonly legacyBlockedUsers: readonly number[];
 }
 
 export interface AwarenessConfig {
@@ -564,6 +603,16 @@ export interface FirewallConfig {
   readonly outboundDropEmpty: boolean;
 }
 
+export interface RolePolicyPatch {
+  readonly canTrigger?: boolean;
+  readonly canProactiveTarget?: boolean;
+  readonly sandboxLevel?: SandboxLevel;
+  readonly allowedTools?: readonly string[];
+  readonly allowedMcpServers?: readonly string[];
+  readonly maxRequestsPerMin?: number;
+  readonly chatCapabilities?: Partial<ChatCapabilities>;
+}
+
 export interface GroupOverrideConfig {
   readonly readOnly?: boolean;
   readonly persona?: string;
@@ -571,8 +620,9 @@ export interface GroupOverrideConfig {
   readonly humanlike?: Partial<HumanlikeConfig>;
   readonly permissions?: {
     readonly rateLimit?: Partial<RateLimitConfig>;
-    readonly roles?: Partial<Record<RoleName, Partial<RolePolicy>>>;
+    readonly roles?: Partial<Record<RoleName, RolePolicyPatch>>;
     readonly userRoles?: Readonly<Record<string, RoleName>>;
+    readonly legacyBlockedUsers?: readonly number[];
   };
   readonly sandbox?: Partial<Omit<SandboxConfig, 'rootDir'>>;
   readonly firewall?: Partial<FirewallConfig>;
@@ -652,33 +702,18 @@ export function resolveBridgeSystemPrompt(persisted: string | undefined): string
 }
 
 export const DEFAULT_ROLE_POLICIES: Readonly<Record<RoleName, RolePolicy>> = Object.freeze({
-  superadmin: Object.freeze({
+  admin: Object.freeze({
     canTrigger: true,
     canProactiveTarget: true,
-    sandboxLevel: 'workspace-rw',
-    allowedTools: DEFAULT_READONLY_TOOLS,
-    allowedMcpServers: Object.freeze([]),
-  }),
-  group_owner: Object.freeze({
-    canTrigger: true,
-    canProactiveTarget: true,
-    sandboxLevel: 'workspace-rw',
-    allowedTools: DEFAULT_READONLY_TOOLS,
-    allowedMcpServers: Object.freeze([]),
-  }),
-  group_admin: Object.freeze({
-    canTrigger: true,
-    canProactiveTarget: true,
-    sandboxLevel: 'workspace-rw',
-    allowedTools: DEFAULT_READONLY_TOOLS,
-    allowedMcpServers: Object.freeze([]),
-  }),
-  trusted: Object.freeze({
-    canTrigger: true,
-    canProactiveTarget: true,
-    sandboxLevel: 'workspace-rw',
-    allowedTools: DEFAULT_READONLY_TOOLS,
-    allowedMcpServers: Object.freeze([]),
+    sandboxLevel: 'exec-sandboxed',
+    allowedTools: Object.freeze([...DEFAULT_READONLY_TOOLS, 'edit', 'execute']),
+    allowedMcpServers: Object.freeze(['*']),
+    chatCapabilities: Object.freeze({
+      richOutbound: true,
+      memoryAccess: true,
+      scheduledTasks: true,
+      adminActions: true,
+    }),
   }),
   member: Object.freeze({
     canTrigger: true,
@@ -686,14 +721,26 @@ export const DEFAULT_ROLE_POLICIES: Readonly<Record<RoleName, RolePolicy>> = Obj
     sandboxLevel: 'workspace-rw',
     allowedTools: DEFAULT_READONLY_TOOLS,
     allowedMcpServers: Object.freeze([]),
+    chatCapabilities: Object.freeze({
+      richOutbound: true,
+      memoryAccess: true,
+      scheduledTasks: true,
+      adminActions: false,
+    }),
   }),
-  blocked: Object.freeze({
-    canTrigger: false,
+  stranger: Object.freeze({
+    canTrigger: true,
     canProactiveTarget: false,
     sandboxLevel: 'none',
     allowedTools: Object.freeze([]),
     allowedMcpServers: Object.freeze([]),
-    maxRequestsPerMin: 0,
+    maxRequestsPerMin: 3,
+    chatCapabilities: Object.freeze({
+      richOutbound: false,
+      memoryAccess: false,
+      scheduledTasks: false,
+      adminActions: false,
+    }),
   }),
 });
 

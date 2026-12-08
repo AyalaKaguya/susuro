@@ -688,7 +688,7 @@ test('OpaqueIdMapper and ContextBuffer eliminate raw QQ, group, and message IDs 
     fullSnapshot: true,
     awarenessSection: '群聊: 测试群 (100000001)\n近期发言成员: Alice(QQ:20001)',
     speakerLabel: 'Bob',
-    roleName: 'group_admin',
+    roleName: 'member',
     assetRefs: ['a1'],
   });
 
@@ -1593,11 +1593,11 @@ test('AcpBridge provides workspace read/analysis & write MCP tools with sandbox 
 audit_enabled = true
 audit_dir = ${JSON.stringify(auditDir)}
 
-[permissions.roles.trusted]
+[permissions.roles.stranger]
 sandbox_level = "workspace-ro"
 
 [permissions.user_roles]
-"20009" = "trusted"
+"20009" = "stranger"
 `,
       'utf8',
     );
@@ -1958,4 +1958,334 @@ test('user-requested reminders use scoped tools and due sessions can only delive
     assert.equal(deliveries[0]?.targetUserId, userId);
     assert.deepEqual(deliveries[0]?.segments[0], { type: 'at', data: { qq: String(userId) } });
   } finally { await server.stop(); }
+});
+
+test('AcpBridge isolates group admin injection without polluting member primarySession and executes 5 admin tools cleanly', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-admin-inject-'));
+  let bridge: AcpBridge | undefined;
+  let perm: PermissionEngine | undefined;
+  try {
+    const auditDir = path.join(tmpDir, 'audit');
+    const tomlPath = path.join(tmpDir, 'susuro.toml');
+    await writeFile(
+      tomlPath,
+      `
+[permissions]
+audit_enabled = true
+audit_dir = ${JSON.stringify(auditDir)}
+
+[sandbox]
+executor = "node-permission"
+`,
+      'utf8',
+    );
+
+    const configService = new ConfigService({
+      baseDir: tmpDir,
+      configPath: tomlPath,
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+        HIGH_PRIV_QQ_SET: '100000004',
+      },
+    });
+    const onebot = new MockOneBot();
+    onebot.send = async function (groupId: string, requested: QQAction): Promise<QQActionResult> {
+      this.sent.push({ scopeId: groupId, action: requested });
+      const messageId = String(9000 + this.sent.length);
+      if (requested.action !== 'delete_msg') {
+        this.ownIds.add(`${groupId}:${messageId}`);
+      } else {
+        this.ownIds.delete(`${groupId}:${requested.params.message_id}`);
+      }
+      return {
+        groupId,
+        action: requested.action,
+        echo: `echo-${this.sent.length}`,
+        outcome: 'confirmed',
+        messageId,
+        retcode: 0,
+      };
+    };
+
+    perm = new PermissionEngine(configService);
+    const firewall = new FirewallEngine(configService, perm.audit);
+    const awareness = new AwarenessEngine(configService, onebot as unknown as OneBotClient);
+    const sandbox = new SandboxManager(() => configService.get().sandbox, perm.audit);
+
+    let seq = 0;
+    const sessionMcp = new Map<string, { url: string; headers: Record<string, string> }>();
+    const promptSessions: Array<{ sessionId: string; text: string }> = [];
+    const closedSessions: string[] = [];
+    const memberReminderId = 'task-member-1';
+    let canceledByAdmin = false;
+    let testErr: unknown;
+
+    const mockAcp: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        const sessionId = `sess-${++seq}`;
+        const srv = options?.mcpServers?.[0];
+        if (srv) {
+          sessionMcp.set(sessionId, {
+            url: srv.url,
+            headers: Object.fromEntries(srv.headers.map(h => [h.name, h.value])),
+          });
+        }
+        return { sessionId };
+      },
+      async promptSession(sessionId: string, text: string): Promise<AcpPromptResult> {
+        promptSessions.push({ sessionId, text });
+        const mcp = sessionMcp.get(sessionId)!;
+        const call = async (method: string, params: Record<string, unknown> = {}) => {
+          const res = await callMcpHttp(mcp.url, mcp.headers, method, params, bridge?.chatMcp);
+          return res.body.result as { tools?: Array<{ name: string }>; isError?: boolean; content: Array<{ text: string }> };
+        };
+        try {
+          const listed = (await call('tools/list')).tools?.map(t => t.name) ?? [];
+          if (promptSessions.length === 1) {
+            // Turn 1 (member): no admin tools visible, calling one is rejected
+            assert.equal(listed.includes('exec_sandbox_command'), false);
+            assert.equal(listed.includes('get_runtime_status'), false);
+            assert.equal(listed.includes('manage_group_mode'), false);
+            assert.equal(text.includes('[管理员权限已注入]'), false);
+            const denied = await call('tools/call', { name: 'get_runtime_status', arguments: {} });
+            assert.equal(denied.isError, true);
+            const sendRes = await call('tools/call', {
+              name: 'send_message',
+              arguments: { segments: [{ type: 'text', text: '群友消息收到' }] },
+            });
+            assert.equal(sendRes.isError, false);
+          } else if (promptSessions.length === 2) {
+            // Turn 2 (admin in group): isolated session with admin guidance & all 5 admin tools
+            assert.ok(text.includes('[管理员权限已注入]'));
+            for (const toolName of [
+              'exec_sandbox_command',
+              'get_runtime_status',
+              'manage_group_mode',
+              'recall_bot_message',
+              'manage_scheduled_tasks_admin',
+            ]) {
+              assert.ok(listed.includes(toolName), `Expected admin session to list ${toolName}`);
+            }
+
+            // 1) exec_sandbox_command via node-permission
+            const execRes = await call('tools/call', {
+              name: 'exec_sandbox_command',
+              arguments: { command: 'node', args: ['-e', 'console.log("ok-admin-exec")'] },
+            });
+            assert.equal(execRes.isError, false);
+            const execData = JSON.parse(execRes.content[0]!.text) as { ok: boolean; stdout: string };
+            assert.equal(execData.ok, true);
+            assert.ok(execData.stdout.includes('ok-admin-exec'));
+
+            // 2) get_runtime_status
+            const statusRes = await call('tools/call', { name: 'get_runtime_status', arguments: {} });
+            assert.equal(statusRes.isError, false);
+            const statusData = JSON.parse(statusRes.content[0]!.text) as { role: string; sandboxExecutor: string };
+            assert.equal(statusData.role, 'admin');
+            assert.equal(statusData.sandboxExecutor, 'node-permission');
+
+            // 3) manage_group_mode
+            const modeRes = await call('tools/call', {
+              name: 'manage_group_mode',
+              arguments: { humanlike_enabled: true },
+            });
+            assert.equal(modeRes.isError, false);
+            assert.equal(configService.getEffectiveGroupConfig('100000001').humanlike.enabled, true);
+
+            // 4) manage_scheduled_tasks_admin (list returns opaque user_ref, cancel cancels task)
+            const listTasks = await call('tools/call', {
+              name: 'manage_scheduled_tasks_admin',
+              arguments: { action: 'list' },
+            });
+            assert.equal(listTasks.isError, false);
+            const listData = JSON.parse(listTasks.content[0]!.text) as { tasks: Array<{ id: string; user_ref: string }> };
+            assert.equal(listData.tasks[0]?.id, memberReminderId);
+            assert.equal(listData.tasks[0]?.user_ref.startsWith('u'), true);
+            assert.equal(listTasks.content[0]!.text.includes('20001'), false);
+
+            const cancelTask = await call('tools/call', {
+              name: 'manage_scheduled_tasks_admin',
+              arguments: { action: 'cancel', id: memberReminderId },
+            });
+            assert.equal(cancelTask.isError, false);
+            assert.equal(canceledByAdmin, true);
+
+            // 5) recall_bot_message
+            const msgListRes = await call('tools/call', {
+              name: 'search_chat_messages',
+              arguments: { user_ref: 'bot', limit: 5 },
+            });
+            const botMsgRef = (JSON.parse(msgListRes.content[0]!.text) as { messages: Array<{ msg_ref: string }> }).messages[0]?.msg_ref;
+            assert.ok(botMsgRef);
+            const recallRes = await call('tools/call', {
+              name: 'recall_bot_message',
+              arguments: { msg_ref: botMsgRef },
+            });
+            assert.equal(recallRes.isError, false);
+            assert.equal((JSON.parse(recallRes.content[0]!.text) as { recalled: boolean }).recalled, true);
+          } else {
+            // Turn 3 (subsequent member turn): still reuses sess-1 without admin tools!
+            assert.equal(listed.includes('exec_sandbox_command'), false);
+            assert.equal(text.includes('[管理员权限已注入]'), false);
+          }
+        } catch (err) {
+          testErr = err;
+        }
+        return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession(sessionId: string) {
+        closedSessions.push(sessionId);
+      },
+      async stop() {},
+    };
+
+    bridge = new AcpBridge(configService, onebot as unknown as OneBotClient, mockAcp, awareness, perm, sandbox, firewall, async () => {});
+    bridge.setScheduledTaskHooks({
+      enabled: () => true,
+      list: () => [],
+      schedule: () => null,
+      cancel: () => null,
+      listAllInScope: () => [{ id: memberReminderId, title: '测试提醒', dueAt: Date.now() + 60_000, status: 'pending', userId: 20001 }],
+      cancelAnyInScope: (_scopeId, id) => {
+        if (id !== memberReminderId) return null;
+        canceledByAdmin = true;
+        return { id, title: '测试提醒', dueAt: Date.now() + 60_000, status: 'cancelled', userId: 20001 };
+      },
+    });
+    bridge.start();
+
+    const makeGroupMsg = (userId: number, msgId: string, body: string): QQInbound => {
+      const parsed = parseMessageContent(`[CQ:at,qq=100000005] ${body}`, 100000005);
+      return {
+        kind: 'message',
+        groupId: '100000001',
+        userId,
+        botId: 100000005,
+        messageId: msgId,
+        sender: { nickname: `U${userId}`, role: userId === 20001 ? 'owner' : 'member' },
+        segments: parsed.segments,
+        text: parsed.text,
+        directText: parsed.directText,
+        mentionedUserIds: [100000005],
+        isAtBot: true,
+        hasForward: false,
+        imageCount: 0,
+        faceIds: [],
+        ts: Date.now(),
+        trust: userId === 100000004 ? 'HIGH' : 'NORMAL',
+      };
+    };
+
+    const waitTurns = async (minPrompts: number) => {
+      for (let i = 0; i < 80; i++) {
+        if (promptSessions.length >= minPrompts && !bridge!.getLoopStatus('100000001').busy) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    };
+
+    onebot.emit('inbound', makeGroupMsg(20001, '1001', '普通群友发消息'));
+    await waitTurns(1);
+    onebot.emit('inbound', makeGroupMsg(100000004, '1002', '管理员执行运维命令'));
+    await waitTurns(2);
+    onebot.emit('inbound', makeGroupMsg(20002, '1003', '另一位群友发言'));
+    await waitTurns(3);
+
+    assert.ifError(testErr);
+    assert.equal(promptSessions.length, 3);
+    assert.equal(promptSessions[0]?.sessionId, 'sess-1');
+    assert.equal(promptSessions[1]?.sessionId, 'sess-2');
+    assert.equal(promptSessions[2]?.sessionId, 'sess-1');
+    assert.ok(closedSessions.includes('sess-2'));
+    assert.equal(onebot.sent.some(s => s.action.action === 'delete_msg'), true);
+  } finally {
+    await bridge?.stop();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ChatMcpServer enforces 3-tier stranger vs member gates in both tools/list and tools/call', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-stranger-mcp-'));
+  let perm: PermissionEngine | undefined;
+  let server: ChatMcpServer | undefined;
+  try {
+    const cfgSvc = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'nonexistent.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+        QQ_PRIVATE_ENABLED: '1',
+      },
+    });
+    perm = new PermissionEngine(cfgSvc);
+    const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
+    const store = new ChatContextStore({ botId: 100000005, sandbox });
+    server = new ChatMcpServer(store, {
+      resolvePermissions: (_scope, actor) => (actor ? perm!.resolvePermissions(actor) : undefined),
+      canRecallMemory: () => true,
+      recallMemory: async () => ({ formattedSection: 'secret-group-mem', hitCount: 1, mode: 'semantic' }),
+      canWriteWorkspace: ({ actor }) => {
+        const p = actor ? perm!.resolvePermissions(actor) : undefined;
+        return p && (p.sandboxLevel === 'workspace-rw' || p.sandboxLevel === 'exec-sandboxed')
+          ? { allowed: true, role: p.role, sandboxLevel: p.sandboxLevel, reason: 'ok' }
+          : { allowed: false, role: p?.role, sandboxLevel: p?.sandboxLevel, reason: 'sandbox_none' };
+      },
+      sendSegments: async () => ({ sent: true, messageId: '1' }),
+      sendForwardBundle: async () => ({ sent: true, messageId: '2' }),
+      sendFile: async () => ({ sent: true, fileName: 'x.txt' }),
+    });
+    await server.start();
+
+    const strangerScope = 'private:99901';
+    const strangerActor = { scopeId: strangerScope, userId: 99901, privateSubType: 'friend' as const };
+    const strangerToken = server.registerSession(strangerScope, strangerActor);
+    const strangerDecl = server.getMcpDeclaration(strangerToken);
+    const strangerHeaders = Object.fromEntries(strangerDecl.headers.map(h => [h.name, h.value]));
+
+    const listed = ((await callMcpHttp(strangerDecl.url, strangerHeaders, 'tools/list', {}, server)).body.result as {
+      tools: Array<{ name: string }>;
+    }).tools.map(t => t.name);
+
+    assert.ok(listed.includes('send_message'));
+    for (const blockedTool of [
+      'list_workspace_files',
+      'read_workspace_file',
+      'write_workspace_file',
+      'send_forward_bundle',
+      'send_file',
+      'list_chat_assets',
+      'read_chat_asset',
+      'recall_memory',
+      'exec_sandbox_command',
+    ]) {
+      assert.equal(listed.includes(blockedTool), false, `Stranger must not see ${blockedTool}`);
+    }
+
+    for (const toolCall of [
+      { name: 'list_workspace_files', arguments: {} },
+      { name: 'write_workspace_file', arguments: { path: 'outbox/x.txt', content: 'hi' } },
+      { name: 'send_forward_bundle', arguments: { items: [{ segments: [{ type: 'text', text: 'hi' }] }] } },
+      { name: 'send_file', arguments: { workspace_path: 'outbox/x.txt' } },
+    ]) {
+      const res = (await callMcpHttp(strangerDecl.url, strangerHeaders, 'tools/call', toolCall, server)).body.result as {
+        isError?: boolean;
+      };
+      assert.equal(res.isError, true, `Stranger call to ${toolCall.name} must fail`);
+    }
+
+    const okPlain = (await callMcpHttp(strangerDecl.url, strangerHeaders, 'tools/call', {
+      name: 'send_message',
+      arguments: { segments: [{ type: 'text', text: '你好陌生人' }] },
+    }, server)).body.result as { isError?: boolean };
+    assert.equal(okPlain.isError, false);
+  } finally {
+    await server?.stop();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

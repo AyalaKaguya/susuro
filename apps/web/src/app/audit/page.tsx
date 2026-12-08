@@ -30,6 +30,7 @@ const AUDIT_KIND_OPTIONS = [
   'tool_permission',
   'workspace_read',
   'workspace_write',
+  'admin_action',
   'trigger',
   'rate_limit',
   'sandbox_exec',

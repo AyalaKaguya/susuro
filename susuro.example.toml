@@ -73,50 +73,47 @@ audit_dir = ".run/audit"
 [permissions.rate_limit]
 user_per_minute = 8
 group_per_minute = 24
-superadmin_exempt = true
+admin_exempt = true
 
-[permissions.roles.superadmin]
+[permissions.roles.admin]
 can_trigger = true
 can_proactive_target = true
-sandbox_level = "workspace-ro"
-allowed_tools = []
-allowed_mcp_servers = []
+sandbox_level = "exec-sandboxed"
+allowed_tools = ["read", "search", "fetch", "view_image", "web_search", "subagent", "edit", "execute"]
+allowed_mcp_servers = ["*"]
 
-[permissions.roles.group_owner]
-can_trigger = true
-can_proactive_target = true
-sandbox_level = "workspace-ro"
-allowed_tools = []
-allowed_mcp_servers = []
-
-[permissions.roles.group_admin]
-can_trigger = true
-can_proactive_target = true
-sandbox_level = "none"
-allowed_tools = []
-allowed_mcp_servers = []
-
-[permissions.roles.trusted]
-can_trigger = true
-can_proactive_target = true
-sandbox_level = "none"
-allowed_tools = []
-allowed_mcp_servers = []
+[permissions.roles.admin.chat_capabilities]
+rich_outbound = true
+memory_access = true
+scheduled_tasks = true
+admin_actions = true
 
 [permissions.roles.member]
 can_trigger = true
 can_proactive_target = true
-sandbox_level = "none"
-allowed_tools = []
+sandbox_level = "workspace-rw"
+allowed_tools = ["read", "search", "fetch", "view_image", "web_search", "subagent"]
 allowed_mcp_servers = []
 
-[permissions.roles.blocked]
-can_trigger = false
+[permissions.roles.member.chat_capabilities]
+rich_outbound = true
+memory_access = true
+scheduled_tasks = true
+admin_actions = false
+
+[permissions.roles.stranger]
+can_trigger = true
 can_proactive_target = false
 sandbox_level = "none"
 allowed_tools = []
 allowed_mcp_servers = []
-max_requests_per_min = 0
+max_requests_per_min = 3
+
+[permissions.roles.stranger.chat_capabilities]
+rich_outbound = false
+memory_access = false
+scheduled_tasks = false
+admin_actions = false
 
 [awareness]
 roster_ttl_ms = 600000

@@ -31,8 +31,11 @@ export class PermissionsController {
       scopeId?: string;
       userId: number;
       qqRole?: 'owner' | 'admin' | 'member';
+      privateSubType?: 'friend' | 'group' | 'other';
+      sourceGroupId?: number;
       triggerMode?: 'explicit' | 'name_mention' | 'follow_up' | 'ambient';
       toolKind?: 'read' | 'search' | 'view_image' | 'edit' | 'execute' | 'fetch' | 'web_search' | 'subagent';
+      mcpServer?: string;
       toolTitle?: string;
     },
   ) {

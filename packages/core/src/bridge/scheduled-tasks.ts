@@ -5,6 +5,10 @@ export interface ScheduledTaskSummary {
   readonly status: string;
 }
 
+export interface AdminScheduledTaskSummary extends ScheduledTaskSummary {
+  readonly userId: number;
+}
+
 export interface ScheduleTaskInput {
   readonly id?: string;
   readonly title: string;
@@ -16,6 +20,8 @@ export interface ScheduledTaskHooks {
   list(scopeId: string, userId: number): readonly ScheduledTaskSummary[] | Promise<readonly ScheduledTaskSummary[]>;
   schedule(scopeId: string, userId: number, input: ScheduleTaskInput): ScheduledTaskSummary | null | Promise<ScheduledTaskSummary | null>;
   cancel(scopeId: string, userId: number, id: string): ScheduledTaskSummary | null | Promise<ScheduledTaskSummary | null>;
+  listAllInScope?(scopeId: string): readonly AdminScheduledTaskSummary[] | Promise<readonly AdminScheduledTaskSummary[]>;
+  cancelAnyInScope?(scopeId: string, id: string): AdminScheduledTaskSummary | null | Promise<AdminScheduledTaskSummary | null>;
 }
 
 export interface ScheduledTaskWake {

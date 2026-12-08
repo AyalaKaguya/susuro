@@ -54,15 +54,13 @@ export function hasSubagentTool(allowedTools: readonly string[]): boolean {
 }
 
 const ACTIVE_FEATURE_ROLES: readonly RoleName[] = [
-  'superadmin',
-  'group_owner',
-  'group_admin',
-  'trusted',
+  'admin',
   'member',
+  'stranger',
 ];
 
 /**
- * Aggregate all tools enabled across global ACP config, non-blocked role policies,
+ * Aggregate all tools enabled across global ACP config, 3-tier role policies,
  * and per-group overrides so Codex's process-level feature flags match runtime RBAC grants.
  */
 export function collectRuntimeAllowedTools(config: SusuroConfig): string[] {
@@ -88,6 +86,32 @@ export function collectRuntimeAllowedTools(config: SusuroConfig): string[] {
 }
 
 /**
+ * Aggregate all external MCP servers granted across global ACP config, 3-tier role policies,
+ * and per-group overrides so Codex loads approved MCP servers once while runtime RBAC filters per turn.
+ */
+export function collectRuntimeAllowedMcpServers(config: SusuroConfig): string[] {
+  const servers = new Set<string>(config.acp.allowedMcpServers);
+  for (const role of ACTIVE_FEATURE_ROLES) {
+    for (const srv of config.permissions.roles[role].allowedMcpServers) {
+      servers.add(srv);
+    }
+  }
+  for (const group of Object.values(config.groups)) {
+    for (const srv of group.acp?.allowedMcpServers ?? []) {
+      servers.add(srv);
+    }
+    const groupRoles = group.permissions?.roles;
+    if (!groupRoles) continue;
+    for (const role of ACTIVE_FEATURE_ROLES) {
+      for (const srv of groupRoles[role]?.allowedMcpServers ?? []) {
+        servers.add(srv);
+      }
+    }
+  }
+  return [...servers];
+}
+
+/**
  * Build a sanitized TOML config from local ~/.codex/config.toml.
  * Preserves model/provider/auth settings while stripping desktop plugins,
  * hooks, notify commands, memories, and unapproved MCP servers.
@@ -96,10 +120,11 @@ export function buildSanitizedCodexConfig(
   sourceToml: string,
   acpConfig: AcpConfig,
   extraAllowedTools?: readonly string[],
+  extraAllowedMcpServers?: readonly string[],
 ): string {
   const parsed = parseSourceConfig(sourceToml);
   const { effective } = resolveModels(parsed, acpConfig);
-  return renderCodexConfig(parsed, acpConfig, extraAllowedTools, effective);
+  return renderCodexConfig(parsed, acpConfig, extraAllowedTools, effective, false, undefined, extraAllowedMcpServers);
 }
 
 function renderCodexConfig(
@@ -109,6 +134,7 @@ function renderCodexConfig(
   effective: ResolvedAcpModelSettings,
   useEphemeralAuth = false,
   globalSkills = loadGlobalAcpSkills(acpConfig.globalSkills),
+  extraAllowedMcpServers?: readonly string[],
 ): string {
   const output: Record<string, unknown> = {};
   for (const field of ['model', 'model_provider', 'openai_base_url', 'chatgpt_base_url',
@@ -156,12 +182,16 @@ function renderCodexConfig(
   }
   output.features = features;
 
+  const effectiveAllowedMcp = extraAllowedMcpServers?.length
+    ? [...acpConfig.allowedMcpServers, ...extraAllowedMcpServers]
+    : acpConfig.allowedMcpServers;
   const sourceMcp = asObject(parsed.mcp_servers);
-  if (sourceMcp && acpConfig.allowedMcpServers.length > 0) {
-    const allowSet = new Set(acpConfig.allowedMcpServers);
+  if (sourceMcp && effectiveAllowedMcp.length > 0) {
+    const allowAllMcp = effectiveAllowedMcp.some(entry => entry.trim() === '*');
+    const allowSet = new Set(effectiveAllowedMcp.map(entry => entry.trim()).filter(Boolean));
     const filteredMcp: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(sourceMcp)) {
-      if (allowSet.has(key)) filteredMcp[key] = value;
+      if (allowAllMcp || allowSet.has(key)) filteredMcp[key] = value;
     }
     if (Object.keys(filteredMcp).length > 0) {
       output.mcp_servers = filteredMcp;
@@ -433,7 +463,11 @@ export async function updateAcpProviderApiKey(
   return true;
 }
 
-export async function prepareCodexRuntime(cfg: AcpConfig, extraAllowedTools?: readonly string[]) {
+export async function prepareCodexRuntime(
+  cfg: AcpConfig,
+  extraAllowedTools?: readonly string[],
+  extraAllowedMcpServers?: readonly string[],
+) {
   const models = await readModelConfig(cfg);
   const { effective } = models;
   const { source } = models;
@@ -455,7 +489,15 @@ export async function prepareCodexRuntime(cfg: AcpConfig, extraAllowedTools?: re
   const ephemeralAuth = activeProvider === 'openai' && Boolean(key || usesNonDefaultEndpoint);
   const runtimeFields = { ...effective, model_providers: providers };
   const globalSkills = loadGlobalAcpSkills(cfg.globalSkills);
-  const rendered = renderCodexConfig(source, cfg, extraAllowedTools, runtimeFields, ephemeralAuth, globalSkills);
+  const rendered = renderCodexConfig(
+    source,
+    cfg,
+    extraAllowedTools,
+    runtimeFields,
+    ephemeralAuth,
+    globalSkills,
+    extraAllowedMcpServers,
+  );
   const home = cfg.codexIsolatedHome;
   await mkdir(home, { recursive: true, mode: 0o700 });
   const sourceHome = await realpath(cfg.codexSourceHome).catch(() => path.resolve(cfg.codexSourceHome));
@@ -475,6 +517,10 @@ export async function prepareCodexRuntime(cfg: AcpConfig, extraAllowedTools?: re
   return { home: isolatedHome, env, resolved: effective, globalSkills: globalSkills.map(skill => skill.id) };
 }
 
-export async function prepareIsolatedCodexHome(cfg: AcpConfig, extraAllowedTools?: readonly string[]): Promise<string> {
-  return (await prepareCodexRuntime(cfg, extraAllowedTools)).home;
+export async function prepareIsolatedCodexHome(
+  cfg: AcpConfig,
+  extraAllowedTools?: readonly string[],
+  extraAllowedMcpServers?: readonly string[],
+): Promise<string> {
+  return (await prepareCodexRuntime(cfg, extraAllowedTools, extraAllowedMcpServers)).home;
 }

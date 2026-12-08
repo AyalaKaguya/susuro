@@ -611,6 +611,14 @@ export class FirewallConsoleService {
     const actorRole = this.runtime.permission.resolveRole({
       scopeId: effectiveScopeId,
       userId,
+      privateSubType: input.privateSubType,
+      sourceGroupId: input.sourceGroupId,
+    });
+    const actorBlocked = this.runtime.permission.isBlocked({
+      scopeId: effectiveScopeId,
+      userId,
+      privateSubType: input.privateSubType,
+      sourceGroupId: input.sourceGroupId,
     });
 
     const synthetic: QQInbound = {
@@ -636,6 +644,7 @@ export class FirewallConsoleService {
     const inboundVerdict = this.runtime.firewall.inspectInbound(synthetic, now, {
       replyText: input.replyText,
       actorRole,
+      actorBlocked,
       dryRun: true,
     });
 

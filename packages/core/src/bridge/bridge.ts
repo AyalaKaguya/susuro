@@ -1,8 +1,11 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
+import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import type { AcpDriver } from '../acp/client.js';
 import type { ConfigService } from '../infra/config/service.js';
-import type { HumanlikeConfig } from '../infra/config/schema.js';
+import { TomlConfigSchema, toPlainObject, type HumanlikeConfig } from '../infra/config/schema.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import { findWakeWord } from '../infra/awareness/wake-words.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
@@ -16,7 +19,7 @@ import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.j
 import { numericId, parseMessageContent, positiveId } from '../onebot/protocol.js';
 import type { ChatAudioHooks, ChatImageHooks } from './audio.js';
 import { ChatContextStore, type ChatIdentityHooks } from './chat-context-store.js';
-import { ChatMcpServer } from './chat-mcp-server.js';
+import { ChatMcpServer, type GroupModePatchInput } from './chat-mcp-server.js';
 import type { PersonMemoryHooks } from './person-memory.js';
 import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import { countVisibleChars } from './reply-format.js';
@@ -90,6 +93,7 @@ export class AcpBridge {
   private scheduledTaskHooks?: ScheduledTaskHooks;
   private audioHooks?: ChatAudioHooks;
   private imageHooks?: ChatImageHooks;
+  private groupModeUpdater?: (scopeId: string, patch: GroupModePatchInput) => Promise<Record<string, unknown>>;
   private readonly pendingAudioWakes = new Map<string, {
     readonly inbound: QQInbound;
     readonly meta: InboundTurnMeta;
@@ -121,6 +125,7 @@ export class AcpBridge {
       return [...mapper.sensitiveIdentityIds(), ...mapper.sensitiveMessageIds()];
     });
     this.chatMcp = new ChatMcpServer(this.contextStore, {
+      resolvePermissions: (_scopeId, actor) => (actor ? this.permission.resolvePermissions(actor) : undefined),
       canSendVoice: scopeId => Boolean(this.resolveOneBotTarget(scopeId))
         && Boolean(this.configService.get().gatewayModels.tts)
         && !this.sendLifetime.signal.aborted,
@@ -130,13 +135,77 @@ export class AcpBridge {
       canAccessAudio: (scopeId, actor, download) => {
         if (!actor || actor.scopeId !== scopeId || this.sendLifetime.signal.aborted) return false;
         const access = this.permission.resolvePermissions(actor);
-        return access.role !== 'blocked' && (!download || access.sandboxLevel !== 'none');
+        return !access.isBlocked
+          && access.chatCapabilities.memoryAccess
+          && (!download || access.sandboxLevel !== 'none');
       },
       canRecallMemory: scopeId => Boolean(this.memoryRecallProvider)
         && this.configService.getEffectiveGroupConfig(scopeId).firewall.memoryRecallEnabled,
       recallMemory: req => this.memoryRecallProvider?.(req) ?? Promise.resolve(null),
       getPersonMemoryHooks: () => this.personMemoryHooks,
       getScheduledTaskHooks: () => this.scheduledTaskHooks,
+      execSandboxCommand: async ({ scopeId, actor, command, args, stdin, writable, timeoutMs }) => {
+        const perms = this.permission.resolvePermissions(actor);
+        return await this.sandbox.execute(
+          scopeId,
+          perms.sandboxLevel,
+          { command, args, stdin, writable, timeoutMs },
+          actor.userId,
+        );
+      },
+      getRuntimeStatus: async ({ scopeId, actor }) => {
+        const effective = this.configService.getEffectiveGroupConfig(scopeId);
+        const quota = await this.sandbox.workspaces.checkQuota(scopeId);
+        const perms = this.permission.resolvePermissions(actor);
+        return {
+          scopeType: scopeId.startsWith('private:') ? 'private' : 'group',
+          role: perms.role,
+          sandboxLevel: perms.sandboxLevel,
+          sandboxExecutor: effective.sandbox.executor,
+          sandboxNetworkEnabled: effective.sandbox.networkEnabled,
+          workspaceQuota: {
+            ok: quota.ok,
+            totalBytes: quota.totalBytes,
+            maxBytes: quota.maxBytes,
+            fileCount: quota.fileCount,
+            maxFiles: quota.maxFiles,
+          },
+          switches: {
+            readOnly: effective.readOnly,
+            humanlikeEnabled: effective.humanlike.enabled,
+            proactivePeekEnabled: effective.humanlike.proactivePeekEnabled,
+            memoryRecallEnabled: effective.firewall.memoryRecallEnabled,
+            scheduledTaskAgentEnabled: effective.firewall.scheduledTaskAgentEnabled,
+          },
+          model: {
+            name: effective.acp.model ?? 'default',
+            reasoningEffort: effective.acp.reasoningEffort,
+          },
+          loop: this.getLoopStatus(scopeId),
+        };
+      },
+      manageGroupMode: async ({ scopeId, patch }) => await this.applyGroupModePatch(scopeId, patch),
+      recallBotMessage: async ({ scopeId, messageId }) => {
+        if (!this.onebot.isOwnMessage(scopeId, messageId)) {
+          return { recalled: false, reason: 'not_own_or_expired_message' };
+        }
+        const messageNum = numericId(messageId);
+        if (messageNum === undefined) {
+          return { recalled: false, reason: 'invalid_message_id' };
+        }
+        try {
+          const receipt = await this.onebot.send(scopeId, {
+            action: 'delete_msg',
+            params: { message_id: messageNum },
+          });
+          return {
+            recalled: receipt.outcome === 'confirmed',
+            ...(receipt.outcome !== 'confirmed' ? { reason: `onebot_${receipt.outcome}` } : {}),
+          };
+        } catch (error) {
+          return { recalled: false, reason: error instanceof Error ? error.message : String(error) };
+        }
+      },
       sendSegments: params => this.sendRichSegments(params),
       sendForwardBundle: params => this.sendForwardBundle(params),
       sendFile: params => this.uploadConversationFile(params),
@@ -145,7 +214,7 @@ export class AcpBridge {
           return { allowed: false, reason: 'missing_actor' };
         }
         const perms = this.permission.resolvePermissions(actor);
-        if (perms.role === 'blocked') {
+        if (perms.isBlocked) {
           return { allowed: false, role: perms.role, sandboxLevel: perms.sandboxLevel, reason: 'role_blocked' };
         }
         if (perms.sandboxLevel !== 'workspace-rw' && perms.sandboxLevel !== 'exec-sandboxed') {
@@ -157,6 +226,19 @@ export class AcpBridge {
         const role = event.actor ? this.permission.resolveRole(event.actor) : undefined;
         this.permission.audit.record({
           kind: event.kind,
+          scopeId: event.scopeId,
+          userId: event.actor?.userId,
+          role,
+          action: event.action,
+          allowed: event.allowed,
+          reason: event.reason,
+          meta: event.meta,
+        });
+      },
+      recordAdminAudit: event => {
+        const role = event.actor ? this.permission.resolveRole(event.actor) : undefined;
+        this.permission.audit.record({
+          kind: 'admin_action',
           scopeId: event.scopeId,
           userId: event.actor?.userId,
           role,
@@ -295,6 +377,74 @@ export class AcpBridge {
     this.scheduledTaskHooks = hooks;
   }
 
+  setGroupModeUpdater(
+    updater?: (scopeId: string, patch: GroupModePatchInput) => Promise<Record<string, unknown>>,
+  ): void {
+    this.groupModeUpdater = updater;
+  }
+
+  private async applyGroupModePatch(scopeId: string, patch: GroupModePatchInput): Promise<Record<string, unknown>> {
+    if (this.groupModeUpdater) {
+      return await this.groupModeUpdater(scopeId, patch);
+    }
+    const cfgPath = this.configService.configPath;
+    let rawObj: Record<string, unknown> = {};
+    try {
+      const content = await readFile(cfgPath, 'utf8');
+      rawObj = (content.trim() ? toPlainObject(parseToml(content)) : {}) as Record<string, unknown>;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error(`无法读取配置文件: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const groups = (rawObj.groups && typeof rawObj.groups === 'object' && !Array.isArray(rawObj.groups)
+      ? { ...(rawObj.groups as Record<string, unknown>) }
+      : {}) as Record<string, Record<string, unknown>>;
+    const group = { ...(groups[scopeId] ?? {}) };
+    if (patch.readOnly !== undefined) group.read_only = patch.readOnly;
+    if (patch.humanlikeEnabled !== undefined || patch.proactivePeekEnabled !== undefined) {
+      const hl = { ...((group.humanlike as Record<string, unknown> | undefined) ?? {}) };
+      if (patch.humanlikeEnabled !== undefined) hl.enabled = patch.humanlikeEnabled;
+      if (patch.proactivePeekEnabled !== undefined) hl.proactive_peek_enabled = patch.proactivePeekEnabled;
+      group.humanlike = hl;
+    }
+    if (patch.memoryRecallEnabled !== undefined || patch.scheduledTaskAgentEnabled !== undefined) {
+      const fw = { ...((group.firewall as Record<string, unknown> | undefined) ?? {}) };
+      if (patch.memoryRecallEnabled !== undefined) fw.memory_recall_enabled = patch.memoryRecallEnabled;
+      if (patch.scheduledTaskAgentEnabled !== undefined) fw.scheduled_task_agent_enabled = patch.scheduledTaskAgentEnabled;
+      group.firewall = fw;
+    }
+    groups[scopeId] = group;
+    const nextRaw = { ...rawObj, groups };
+    const validated = TomlConfigSchema.safeParse(nextRaw);
+    if (!validated.success) {
+      throw new Error('群配置变更未通过校验');
+    }
+    const rendered = `${stringifyToml(nextRaw as Record<string, unknown>)}\n`;
+    const tempPath = path.join(path.dirname(cfgPath), `.${path.basename(cfgPath)}.${randomUUID()}.tmp`);
+    try {
+      await writeFile(tempPath, rendered, 'utf8');
+      await rename(tempPath, cfgPath);
+    } finally {
+      await rm(tempPath, { force: true }).catch(() => {});
+    }
+    const reloaded = this.configService.reload();
+    if (!reloaded.ok) {
+      throw reloaded.error;
+    }
+    const effective = this.configService.getEffectiveGroupConfig(scopeId);
+    return {
+      updated: true,
+      switches: {
+        readOnly: effective.readOnly,
+        humanlikeEnabled: effective.humanlike.enabled,
+        proactivePeekEnabled: effective.humanlike.proactivePeekEnabled,
+        memoryRecallEnabled: effective.firewall.memoryRecallEnabled,
+        scheduledTaskAgentEnabled: effective.firewall.scheduledTaskAgentEnabled,
+      },
+    };
+  }
+
   async wakeScheduledTask(event: ScheduledTaskWake, canDeliver: () => boolean = () => true): Promise<ScheduledTaskWakeResult> {
     const { scopeId, userId } = event;
     const group = positiveId(scopeId);
@@ -306,7 +456,7 @@ export class AcpBridge {
           || (event.expiresAt !== undefined && Date.now() >= event.expiresAt) || !canDeliver()) return false;
       const role = this.awareness.roster.getMember(scopeId, userId)?.role;
       const permissions = this.permission.resolvePermissions({ scopeId, userId, qqRole: role });
-      return permissions.canTrigger;
+      return !permissions.isBlocked && permissions.canTrigger;
     };
     if (!canRun()) return 'unavailable';
     return this.getOrCreateLoop(scopeId).enqueueScheduledTask(event, { scopeId, userId }, canRun);
@@ -390,14 +540,19 @@ export class AcpBridge {
       ? this.awareness.extractReplyChain(rawInbound.groupId, rawInbound.replyToMsgId, 1)[0]?.text
       : undefined;
     const rawMemberProfile = this.awareness.roster.getMember(rawInbound.groupId, rawInbound.userId);
-    const actorRole = this.permission.resolveRole({
+    const rawActor: ActorIdentity = {
       scopeId: rawInbound.groupId,
       userId: rawInbound.userId,
       qqRole: rawInbound.sender?.role ?? rawMemberProfile?.role,
-    });
+      privateSubType: rawInbound.privateSubType,
+      sourceGroupId: rawInbound.sourceGroupId,
+    };
+    const actorRole = this.permission.resolveRole(rawActor);
+    const actorBlocked = this.permission.isBlocked(rawActor);
     const fwVerdict = this.firewall.inspectInbound(rawInbound, Date.now(), {
       replyText,
       actorRole,
+      actorBlocked,
     });
     if (!fwVerdict.allowed) {
       process.stderr.write(
@@ -413,7 +568,7 @@ export class AcpBridge {
     const mapper = this.contextStore.getMapper(inbound.groupId);
     const displayName = this.awareness.roster.getDisplayLabel(inbound.groupId, inbound.userId, mapper.toUserRef(inbound.userId));
     const recorded = this.contextStore.recordInbound(inbound, displayName, rawInbound);
-    if (actorRole !== 'blocked' && inbound.messageId && inbound.images?.length) this.imageHooks?.ingest(inbound);
+    if (!actorBlocked && inbound.messageId && inbound.images?.length) this.imageHooks?.ingest(inbound);
     const loop = this.getOrCreateLoop(inbound.groupId);
     const isReplyToBot = Boolean(
       inbound.replyToMsgId && this.onebot.isOwnMessage(inbound.groupId, inbound.replyToMsgId),
@@ -428,9 +583,11 @@ export class AcpBridge {
       userId: inbound.userId,
       qqRole: inbound.sender?.role ?? memberProfile?.role,
       displayName,
+      privateSubType: inbound.privateSubType,
+      sourceGroupId: inbound.sourceGroupId,
     };
 
-    if (this.audioHooks && actorRole !== 'blocked' && inbound.messageId && inbound.audios?.length) {
+    if (this.audioHooks && !actorBlocked && inbound.messageId && inbound.audios?.length) {
       if (!uploadedAudio && !intervention.trigger && !inbound.groupId.startsWith('private:')) {
         const key = `${inbound.groupId}:${inbound.messageId}`;
         this.pendingAudioWakes.set(key, {
@@ -464,7 +621,7 @@ export class AcpBridge {
         && isGroupScope
         && this.humanlike
         && !this.coalescePending.has(inbound.groupId)
-        && actorRole !== 'blocked'
+        && !actorBlocked
         && !effectiveGroup.readOnly
       ) {
         const activity = this.awareness.getActivityMetrics(inbound.groupId, inbound.ts);

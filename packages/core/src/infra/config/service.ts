@@ -12,13 +12,16 @@ import {
   type AcpConfig,
   type AwarenessConfig,
   type BridgeConfig,
+  type ChatCapabilities,
   type EffectiveGroupConfig,
   type FirewallConfig,
   type GroupOverrideConfig,
   type HumanlikeConfig,
+  type LegacyRoleName,
   type PermissionsConfig,
   type RoleName,
   type RolePolicy,
+  type RolePolicyPatch,
   type SandboxConfig,
   type SusuroConfig,
   type TomlConfig,
@@ -107,14 +110,36 @@ function parseArgs(raw: string | undefined): readonly string[] {
   return Object.freeze(trimmed.split(/\s+/u).filter(Boolean));
 }
 
-function mergeRolePolicy(base: RolePolicy, patch?: {
+type TomlRolePolicyPatch = {
   can_trigger?: boolean;
   can_proactive_target?: boolean;
   sandbox_level?: RolePolicy['sandboxLevel'];
   allowed_tools?: readonly string[];
   allowed_mcp_servers?: readonly string[];
   max_requests_per_min?: number;
-}): RolePolicy {
+  chat_capabilities?: {
+    rich_outbound?: boolean;
+    memory_access?: boolean;
+    scheduled_tasks?: boolean;
+    admin_actions?: boolean;
+  };
+};
+
+function mergeChatCapabilities(
+  base: ChatCapabilities,
+  patch?: TomlRolePolicyPatch['chat_capabilities'] | Partial<ChatCapabilities>,
+): ChatCapabilities {
+  if (!patch) return base;
+  const raw = patch as Record<string, boolean | undefined>;
+  return Object.freeze({
+    richOutbound: raw.richOutbound ?? raw.rich_outbound ?? base.richOutbound,
+    memoryAccess: raw.memoryAccess ?? raw.memory_access ?? base.memoryAccess,
+    scheduledTasks: raw.scheduledTasks ?? raw.scheduled_tasks ?? base.scheduledTasks,
+    adminActions: raw.adminActions ?? raw.admin_actions ?? base.adminActions,
+  });
+}
+
+function mergeRolePolicy(base: RolePolicy, patch?: TomlRolePolicyPatch): RolePolicy {
   if (!patch) return base;
   return Object.freeze({
     canTrigger: patch.can_trigger ?? base.canTrigger,
@@ -123,7 +148,66 @@ function mergeRolePolicy(base: RolePolicy, patch?: {
     allowedTools: patch.allowed_tools ? Object.freeze([...patch.allowed_tools]) : base.allowedTools,
     allowedMcpServers: patch.allowed_mcp_servers ? Object.freeze([...patch.allowed_mcp_servers]) : base.allowedMcpServers,
     maxRequestsPerMin: patch.max_requests_per_min ?? base.maxRequestsPerMin,
+    chatCapabilities: mergeChatCapabilities(base.chatCapabilities, patch.chat_capabilities),
   });
+}
+
+function toRolePolicyPatch(patch: TomlRolePolicyPatch): RolePolicyPatch {
+  return {
+    ...(patch.can_trigger !== undefined ? { canTrigger: patch.can_trigger } : {}),
+    ...(patch.can_proactive_target !== undefined ? { canProactiveTarget: patch.can_proactive_target } : {}),
+    ...(patch.sandbox_level !== undefined ? { sandboxLevel: patch.sandbox_level } : {}),
+    ...(patch.allowed_tools !== undefined ? { allowedTools: Object.freeze([...patch.allowed_tools]) } : {}),
+    ...(patch.allowed_mcp_servers !== undefined
+      ? { allowedMcpServers: Object.freeze([...patch.allowed_mcp_servers]) }
+      : {}),
+    ...(patch.max_requests_per_min !== undefined ? { maxRequestsPerMin: patch.max_requests_per_min } : {}),
+    ...(patch.chat_capabilities
+      ? {
+          chatCapabilities: {
+            ...(patch.chat_capabilities.rich_outbound !== undefined
+              ? { richOutbound: patch.chat_capabilities.rich_outbound }
+              : {}),
+            ...(patch.chat_capabilities.memory_access !== undefined
+              ? { memoryAccess: patch.chat_capabilities.memory_access }
+              : {}),
+            ...(patch.chat_capabilities.scheduled_tasks !== undefined
+              ? { scheduledTasks: patch.chat_capabilities.scheduled_tasks }
+              : {}),
+            ...(patch.chat_capabilities.admin_actions !== undefined
+              ? { adminActions: patch.chat_capabilities.admin_actions }
+              : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function normalizeUserRolesMap(raw?: Readonly<Record<string, LegacyRoleName>>): {
+  userRoles: Record<string, RoleName>;
+  legacyBlockedUsers: number[];
+} {
+  const userRoles: Record<string, RoleName> = {};
+  const blocked = new Set<number>();
+  if (!raw) return { userRoles, legacyBlockedUsers: [] };
+  for (const [uid, role] of Object.entries(raw)) {
+    if (role === 'blocked') {
+      const numeric = Number(uid);
+      if (Number.isSafeInteger(numeric) && numeric > 0) blocked.add(numeric);
+      continue;
+    }
+    if (role === 'superadmin' || role === 'admin') {
+      userRoles[uid] = 'admin';
+      continue;
+    }
+    if (role === 'stranger') {
+      userRoles[uid] = 'stranger';
+      continue;
+    }
+    // Legacy 'group_owner' | 'group_admin' | 'trusted' | 'member'
+    userRoles[uid] = 'member';
+  }
+  return { userRoles, legacyBlockedUsers: [...blocked].sort((a, b) => a - b) };
 }
 
 function mapAwarenessSection(raw?: NonNullable<TomlConfig['awareness']>): Partial<AwarenessConfig> {
@@ -395,10 +479,15 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     ? csvList(env.ACP_ALLOWED_MCP_SERVERS)
     : Object.freeze([...new Set(toml.acp?.allowed_mcp_servers ?? [])]);
 
-  const roleNames: RoleName[] = ['superadmin', 'group_owner', 'group_admin', 'trusted', 'member', 'blocked'];
+  const roleNames: RoleName[] = ['admin', 'member', 'stranger'];
   const roles = {} as Record<RoleName, RolePolicy>;
   for (const roleName of roleNames) {
-    roles[roleName] = mergeRolePolicy(DEFAULT_ROLE_POLICIES[roleName], toml.permissions?.roles?.[roleName]);
+    let policy = DEFAULT_ROLE_POLICIES[roleName];
+    if (roleName === 'admin' && toml.permissions?.roles?.superadmin) {
+      policy = mergeRolePolicy(policy, toml.permissions.roles.superadmin);
+    }
+    policy = mergeRolePolicy(policy, toml.permissions?.roles?.[roleName]);
+    roles[roleName] = policy;
   }
 
   const awareness: AwarenessConfig = Object.freeze({
@@ -522,38 +611,38 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     ...mapFirewallSection(toml.firewall),
   });
 
+  const rootNormalizedUsers = normalizeUserRolesMap(toml.permissions?.user_roles);
   const permissions: PermissionsConfig = Object.freeze({
     auditEnabled: toml.permissions?.audit_enabled ?? true,
     auditDir: path.resolve(baseDir, toml.permissions?.audit_dir ?? defaults.auditDir),
     rateLimit: Object.freeze({
       userPerMinute: toml.permissions?.rate_limit?.user_per_minute ?? 8,
       groupPerMinute: toml.permissions?.rate_limit?.group_per_minute ?? 24,
-      superadminExempt: toml.permissions?.rate_limit?.superadmin_exempt ?? true,
+      adminExempt: toml.permissions?.rate_limit?.admin_exempt
+        ?? toml.permissions?.rate_limit?.superadmin_exempt
+        ?? true,
     }),
     roles: Object.freeze(roles),
-    userRoles: Object.freeze({ ...(toml.permissions?.user_roles ?? {}) }),
+    userRoles: Object.freeze(rootNormalizedUsers.userRoles),
+    legacyBlockedUsers: Object.freeze(rootNormalizedUsers.legacyBlockedUsers),
   });
 
   const groups: Record<string, GroupOverrideConfig> = {};
   if (toml.groups) {
     for (const [scopeKey, rawGroup] of Object.entries(toml.groups)) {
-      const groupRoles: Partial<Record<RoleName, Partial<RolePolicy>>> = {};
+      const groupRoles: Partial<Record<RoleName, RolePolicyPatch>> = {};
       if (rawGroup.permissions?.roles) {
-        for (const [roleKey, patch] of Object.entries(rawGroup.permissions.roles)) {
+        if (rawGroup.permissions.roles.superadmin) {
+          groupRoles.admin = toRolePolicyPatch(rawGroup.permissions.roles.superadmin);
+        }
+        for (const roleName of roleNames) {
+          const patch = rawGroup.permissions.roles[roleName];
           if (patch) {
-            groupRoles[roleKey as RoleName] = {
-              ...(patch.can_trigger !== undefined ? { canTrigger: patch.can_trigger } : {}),
-              ...(patch.can_proactive_target !== undefined ? { canProactiveTarget: patch.can_proactive_target } : {}),
-              ...(patch.sandbox_level !== undefined ? { sandboxLevel: patch.sandbox_level } : {}),
-              ...(patch.allowed_tools !== undefined ? { allowedTools: Object.freeze([...patch.allowed_tools]) } : {}),
-              ...(patch.allowed_mcp_servers !== undefined
-                ? { allowedMcpServers: Object.freeze([...patch.allowed_mcp_servers]) }
-                : {}),
-              ...(patch.max_requests_per_min !== undefined ? { maxRequestsPerMin: patch.max_requests_per_min } : {}),
-            };
+            groupRoles[roleName] = toRolePolicyPatch(patch);
           }
         }
       }
+      const groupNormalizedUsers = normalizeUserRolesMap(rawGroup.permissions?.user_roles);
 
       groups[scopeKey] = Object.freeze({
         ...(rawGroup.read_only !== undefined ? { readOnly: rawGroup.read_only } : {}),
@@ -572,15 +661,22 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
                         ...(rawGroup.permissions.rate_limit.group_per_minute !== undefined
                           ? { groupPerMinute: rawGroup.permissions.rate_limit.group_per_minute }
                           : {}),
-                        ...(rawGroup.permissions.rate_limit.superadmin_exempt !== undefined
-                          ? { superadminExempt: rawGroup.permissions.rate_limit.superadmin_exempt }
+                        ...((rawGroup.permissions.rate_limit.admin_exempt ?? rawGroup.permissions.rate_limit.superadmin_exempt) !== undefined
+                          ? {
+                              adminExempt:
+                                rawGroup.permissions.rate_limit.admin_exempt
+                                ?? rawGroup.permissions.rate_limit.superadmin_exempt,
+                            }
                           : {}),
                       },
                     }
                   : {}),
                 ...(Object.keys(groupRoles).length > 0 ? { roles: Object.freeze(groupRoles) } : {}),
-                ...(rawGroup.permissions.user_roles
-                  ? { userRoles: Object.freeze({ ...rawGroup.permissions.user_roles }) }
+                ...(Object.keys(groupNormalizedUsers.userRoles).length > 0
+                  ? { userRoles: Object.freeze(groupNormalizedUsers.userRoles) }
+                  : {}),
+                ...(groupNormalizedUsers.legacyBlockedUsers.length > 0
+                  ? { legacyBlockedUsers: Object.freeze(groupNormalizedUsers.legacyBlockedUsers) }
                   : {}),
               }),
             }
@@ -748,6 +844,7 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
           allowedTools: patch.allowedTools ?? base.allowedTools,
           allowedMcpServers: patch.allowedMcpServers ?? base.allowedMcpServers,
           maxRequestsPerMin: patch.maxRequestsPerMin ?? base.maxRequestsPerMin,
+          chatCapabilities: mergeChatCapabilities(base.chatCapabilities, patch.chatCapabilities),
         });
       }
     }
@@ -756,6 +853,12 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
       ...cfg.permissions.userRoles,
       ...(override?.permissions?.userRoles ?? {}),
     };
+    const mergedLegacyBlocked = Object.freeze([
+      ...new Set([
+        ...cfg.permissions.legacyBlockedUsers,
+        ...(override?.permissions?.legacyBlockedUsers ?? []),
+      ]),
+    ]);
 
     const effectivePermissions: PermissionsConfig = Object.freeze({
       auditEnabled: cfg.permissions.auditEnabled,
@@ -766,6 +869,7 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
       }),
       roles: Object.freeze(mergedRoles),
       userRoles: Object.freeze(mergedUserRoles),
+      legacyBlockedUsers: mergedLegacyBlocked,
     });
 
     const effectiveAwareness: AwarenessConfig = Object.freeze({

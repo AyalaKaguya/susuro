@@ -196,6 +196,8 @@ function buildSanitizedEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 export interface StdioAcpClientOptions {
   readonly getFeatureAllowedTools?: () => readonly string[];
+  readonly getFeatureAllowedMcpServers?: () => readonly string[];
+  readonly canReadWorkspace?: (context: { readonly scopeId: string; readonly actor?: ActorIdentity }) => boolean;
   readonly onRuntimeStateChange?: (status: AcpRuntimeStatus) => void;
 }
 
@@ -251,7 +253,11 @@ export class StdioAcpClient implements AcpDriver {
     private readonly permissionEvaluator?: AcpPermissionEvaluator,
     private readonly options?: StdioAcpClientOptions,
   ) {
-    this.desiredFeatureSignature = this.computeFeatureSignature(config, options?.getFeatureAllowedTools?.() ?? []);
+    this.desiredFeatureSignature = this.computeFeatureSignature(
+      config,
+      options?.getFeatureAllowedTools?.() ?? [],
+      options?.getFeatureAllowedMcpServers?.() ?? [],
+    );
   }
 
   setSessionActor(sessionId: string, actor: ActorIdentity | undefined): void {
@@ -267,7 +273,8 @@ export class StdioAcpClient implements AcpDriver {
   reconfigure(nextConfig: AcpConfig): void {
     this.config = nextConfig;
     const extraTools = this.options?.getFeatureAllowedTools?.() ?? [];
-    const nextSignature = this.computeFeatureSignature(nextConfig, extraTools);
+    const extraMcp = this.options?.getFeatureAllowedMcpServers?.() ?? [];
+    const nextSignature = this.computeFeatureSignature(nextConfig, extraTools, extraMcp);
     const changed = nextSignature !== this.desiredFeatureSignature;
     this.desiredFeatureSignature = nextSignature;
     if (changed && this.runtimeState !== 'idle') {
@@ -361,9 +368,13 @@ export class StdioAcpClient implements AcpDriver {
     this.startScheduledReload();
   }
 
-  private computeFeatureSignature(cfg: AcpConfig, extraTools: readonly string[]): string {
+  private computeFeatureSignature(
+    cfg: AcpConfig,
+    extraTools: readonly string[],
+    extraMcpServers: readonly string[] = [],
+  ): string {
     const mergedTools = [...new Set([...cfg.allowedTools, ...extraTools].map(t => t.trim().toLowerCase()).filter(Boolean))].sort();
-    const mergedMcp = [...new Set(cfg.allowedMcpServers.map(s => s.trim()).filter(Boolean))].sort();
+    const mergedMcp = [...new Set([...cfg.allowedMcpServers, ...extraMcpServers].map(s => s.trim()).filter(Boolean))].sort();
     return JSON.stringify({
       preset: cfg.preset,
       command: cfg.command,
@@ -517,13 +528,14 @@ export class StdioAcpClient implements AcpDriver {
     const env = buildSanitizedEnv(process.env);
     const config = this.config;
     const extraTools = this.options?.getFeatureAllowedTools?.() ?? [];
+    const extraMcpServers = this.options?.getFeatureAllowedMcpServers?.() ?? [];
     let modelSettings: ResolvedAcpModelSettings | undefined;
     let globalSkills: readonly string[] | undefined;
     let command: string;
     let args: string[];
 
     if (config.preset === 'codex' && !config.command) {
-      const runtime = await prepareCodexRuntime(config, extraTools);
+      const runtime = await prepareCodexRuntime(config, extraTools, extraMcpServers);
       modelSettings = runtime.resolved;
       globalSkills = runtime.globalSkills;
       Object.assign(env, runtime.env);
@@ -588,6 +600,9 @@ export class StdioAcpClient implements AcpDriver {
             { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
           ],
         };
+        if (this.options?.canReadWorkspace && !this.options.canReadWorkspace(meta)) {
+          throw new Error('Read permission denied: sandbox_none');
+        }
         const decision = this.permissionEvaluator
           ? this.permissionEvaluator(meta, permReq)
           : evaluatePermission(permReq, this.config.allowedTools);

@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AcpMcpServerDeclaration } from '../acp/client.js';
 import type { RoleName } from '../infra/config/schema.js';
-import type { ActorIdentity } from '../infra/permission/types.js';
+import type { ActorIdentity, EffectivePermissions } from '../infra/permission/types.js';
+import type { SandboxExecResult } from '../infra/sandbox/types.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
 import { faceNameToId, listKnownFaces } from '../onebot/qq-faces.js';
 import { projectChatAudio, type ChatAudioHooks, type ChatImageHooks } from './audio.js';
@@ -37,7 +38,25 @@ export interface WorkspaceAuditRecord {
   readonly meta?: Record<string, unknown>;
 }
 
+export interface GroupModePatchInput {
+  readonly readOnly?: boolean;
+  readonly humanlikeEnabled?: boolean;
+  readonly proactivePeekEnabled?: boolean;
+  readonly memoryRecallEnabled?: boolean;
+  readonly scheduledTaskAgentEnabled?: boolean;
+}
+
+export interface AdminAuditRecord {
+  readonly scopeId: string;
+  readonly actor?: ActorIdentity;
+  readonly action: string;
+  readonly allowed: boolean;
+  readonly reason: string;
+  readonly meta?: Record<string, unknown>;
+}
+
 export interface ChatMcpOutboundCallbacks {
+  resolvePermissions?: (scopeId: string, actor?: ActorIdentity) => EffectivePermissions | undefined;
   canSendVoice?: (scopeId: string) => boolean;
   sendVoice?: (params: { readonly scopeId: string; readonly text: string; readonly targetUserId?: number; readonly canSend: () => boolean }) =>
     Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }>;
@@ -48,6 +67,29 @@ export interface ChatMcpOutboundCallbacks {
   recallMemory?: MemoryRecallProvider;
   getPersonMemoryHooks?: () => PersonMemoryHooks | undefined;
   getScheduledTaskHooks?: () => ScheduledTaskHooks | undefined;
+  execSandboxCommand?: (params: {
+    readonly scopeId: string;
+    readonly actor: ActorIdentity;
+    readonly command: string;
+    readonly args: readonly string[];
+    readonly stdin?: string;
+    readonly writable: boolean;
+    readonly timeoutMs?: number;
+  }) => Promise<SandboxExecResult>;
+  getRuntimeStatus?: (params: {
+    readonly scopeId: string;
+    readonly actor: ActorIdentity;
+  }) => Record<string, unknown> | Promise<Record<string, unknown>>;
+  manageGroupMode?: (params: {
+    readonly scopeId: string;
+    readonly actor: ActorIdentity;
+    readonly patch: GroupModePatchInput;
+  }) => Record<string, unknown> | Promise<Record<string, unknown>>;
+  recallBotMessage?: (params: {
+    readonly scopeId: string;
+    readonly actor: ActorIdentity;
+    readonly messageId: string;
+  }) => Promise<{ readonly recalled: boolean; readonly reason?: string }>;
   sendSegments(params: {
     readonly scopeId: string;
     readonly segments: readonly QQSendSegment[];
@@ -80,6 +122,7 @@ export interface ChatMcpOutboundCallbacks {
   }) => WorkspaceWritePermissionCheck;
 
   recordWorkspaceAudit?: (event: WorkspaceAuditRecord) => void;
+  recordAdminAudit?: (event: AdminAuditRecord) => void;
 }
 
 interface TurnDelivery {
@@ -277,6 +320,107 @@ const SCHEDULED_TASK_TOOLS: readonly ToolDefinition[] = [
     },
   },
 ];
+
+const ADMIN_TOOLS: readonly ToolDefinition[] = [
+  {
+    name: 'exec_sandbox_command',
+    description: '【管理员】在当前会话隔离沙箱工作区内执行受控命令/脚本（如 node / python3），受执行器、工作区配额、网络开关与超时限制，并自动脱敏输出。',
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['command'],
+      properties: {
+        command: { type: 'string', minLength: 1, maxLength: 120, description: '要执行的命令名，如 node、python3' },
+        args: {
+          type: 'array',
+          maxItems: 32,
+          items: { type: 'string', maxLength: 1000 },
+          description: '命令行参数数组',
+        },
+        stdin: { type: 'string', maxLength: 32_768, description: '可选标准输入内容' },
+        writable: { type: 'boolean', default: false, description: '是否允许写入当前隔离工作区' },
+        timeout_ms: { type: 'integer', minimum: 500, maximum: 60_000, description: '可选执行超时毫秒数，上限受全局沙箱配置约束' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_runtime_status',
+    description: '【管理员】查看当前群聊或私聊的脱敏运行状态（模式开关、生效模型、沙箱执行器与工作区配额、当前会话与后台任务数）。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'manage_group_mode',
+    description: '【管理员】热更新当前群聊的安全运行开关（read_only / humanlike_enabled / proactive_peek_enabled / memory_recall_enabled / scheduled_task_agent_enabled），自动持久化并生效。',
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        read_only: { type: 'boolean' },
+        humanlike_enabled: { type: 'boolean' },
+        proactive_peek_enabled: { type: 'boolean' },
+        memory_recall_enabled: { type: 'boolean' },
+        scheduled_task_agent_enabled: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'recall_bot_message',
+    description: '【管理员】撤回 Bot 自己在该会话发送的消息，需传入消息句柄 msg_ref（如 m12）。',
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['msg_ref'],
+      properties: {
+        msg_ref: { type: 'string', minLength: 1, description: 'Bot 自己发出的消息句柄，如 m12' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'manage_scheduled_tasks_admin',
+    description: '【管理员】查看或取消当前群内所有成员的待执行定时提醒（成员以不透明 user_ref 展示）。',
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['list', 'cancel'] },
+        id: { type: 'string', description: 'action=cancel 时必填的任务 ID' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+const WORKSPACE_READ_TOOL_NAMES = new Set([
+  'list_workspace_files',
+  'read_workspace_file',
+  'find_workspace_files',
+  'search_workspace_files',
+  'stat_workspace_file',
+]);
+
+const WORKSPACE_WRITE_TOOL_NAMES = new Set([
+  'write_workspace_file',
+  'edit_workspace_file',
+  'delete_workspace_file',
+  'make_workspace_dir',
+]);
+
+const RICH_OUTBOUND_TOOL_NAMES = new Set([
+  'send_forward_bundle',
+  'send_file',
+]);
+
+const MEMORY_CHAT_TOOL_NAMES = new Set([
+  'list_chat_assets',
+  'read_chat_asset',
+]);
+
+const ADMIN_TOOL_NAMES = new Set(ADMIN_TOOLS.map(tool => tool.name));
 
 const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
@@ -714,9 +858,14 @@ export class ChatMcpServer {
     return this.listenUrl;
   }
 
-  registerSession(scopeId: string): string {
+  registerSession(scopeId: string, initialActor?: ActorIdentity): string {
     const token = randomBytes(20).toString('hex');
-    this.sessions.set(token, { token, scopeId, turnDelivery: { sentCount: 0 } });
+    this.sessions.set(token, {
+      token,
+      scopeId,
+      ...(initialActor ? { actor: initialActor } : {}),
+      turnDelivery: { sentCount: 0 },
+    });
     return token;
   }
 
@@ -1026,6 +1175,47 @@ export class ChatMcpServer {
     };
   }
 
+  private resolveSessionPermissions(session: SessionState): EffectivePermissions | undefined {
+    return this.callbacks.resolvePermissions?.(session.scopeId, session.actor);
+  }
+
+  private canReadWorkspace(session: SessionState): boolean {
+    const perms = this.resolveSessionPermissions(session);
+    if (!perms) return true;
+    return !perms.isBlocked && perms.sandboxLevel !== 'none';
+  }
+
+  private canWriteWorkspace(session: SessionState): boolean {
+    const perms = this.resolveSessionPermissions(session);
+    if (perms) {
+      return !perms.isBlocked && (perms.sandboxLevel === 'workspace-rw' || perms.sandboxLevel === 'exec-sandboxed');
+    }
+    if (this.callbacks.canWriteWorkspace) {
+      return this.callbacks.canWriteWorkspace({ scopeId: session.scopeId, actor: session.actor }).allowed;
+    }
+    return true;
+  }
+
+  private canUseRichOutbound(session: SessionState): boolean {
+    const perms = this.resolveSessionPermissions(session);
+    return perms ? !perms.isBlocked && perms.chatCapabilities.richOutbound : true;
+  }
+
+  private canUseMemoryTools(session: SessionState): boolean {
+    const perms = this.resolveSessionPermissions(session);
+    return perms ? !perms.isBlocked && perms.chatCapabilities.memoryAccess : true;
+  }
+
+  private canUseScheduledTasks(session: SessionState): boolean {
+    const perms = this.resolveSessionPermissions(session);
+    return perms ? !perms.isBlocked && perms.chatCapabilities.scheduledTasks : true;
+  }
+
+  private canUseAdminActions(session: SessionState): boolean {
+    const perms = this.resolveSessionPermissions(session);
+    return Boolean(perms && !perms.isBlocked && perms.role === 'admin' && perms.chatCapabilities.adminActions);
+  }
+
   private async runAuditedWorkspaceOp<T>(
     session: SessionState,
     kind: 'workspace_read' | 'workspace_write',
@@ -1033,6 +1223,24 @@ export class ChatMcpServer {
     baseMeta: Record<string, unknown>,
     fn: () => Promise<{ readonly result: T; readonly meta?: Record<string, unknown> }>,
   ): Promise<T> {
+    if (kind === 'workspace_read' && !this.canReadWorkspace(session)) {
+      const perms = this.resolveSessionPermissions(session);
+      const reason = perms?.isBlocked ? 'role_blocked' : 'sandbox_none_forbidden';
+      this.callbacks.recordWorkspaceAudit?.({
+        kind: 'workspace_read',
+        scopeId: session.scopeId,
+        actor: session.actor,
+        action,
+        allowed: false,
+        reason,
+        meta: {
+          ...baseMeta,
+          ...(perms ? { sandboxLevel: perms.sandboxLevel } : {}),
+        },
+      });
+      throw new Error(`Workspace read denied: ${reason}`);
+    }
+
     if (kind === 'workspace_write' && this.callbacks.canWriteWorkspace) {
       const check = this.callbacks.canWriteWorkspace({
         scopeId: session.scopeId,
@@ -1089,15 +1297,43 @@ export class ChatMcpServer {
 
   private listTools(session: SessionState): readonly ToolDefinition[] {
     if (session.scheduled) return TOOL_DEFINITIONS.filter(tool => tool.name === 'send_message');
-    const scheduled = this.scheduledTaskHooks(session.scopeId) ? SCHEDULED_TASK_TOOLS : [];
+    const allowReadWs = this.canReadWorkspace(session);
+    const allowWriteWs = this.canWriteWorkspace(session);
+    const allowRichOutbound = this.canUseRichOutbound(session);
+    const allowMemory = this.canUseMemoryTools(session);
+    const allowScheduled = this.canUseScheduledTasks(session);
+    const allowAdmin = this.canUseAdminActions(session);
+
+    const baseTools = TOOL_DEFINITIONS.filter(tool => {
+      if (WORKSPACE_READ_TOOL_NAMES.has(tool.name)) return allowReadWs;
+      if (WORKSPACE_WRITE_TOOL_NAMES.has(tool.name)) return allowWriteWs;
+      if (RICH_OUTBOUND_TOOL_NAMES.has(tool.name)) return allowRichOutbound;
+      if (MEMORY_CHAT_TOOL_NAMES.has(tool.name)) return allowMemory;
+      return true;
+    });
+    const scheduled = allowScheduled && this.scheduledTaskHooks(session.scopeId) ? SCHEDULED_TASK_TOOLS : [];
+    const admin = allowAdmin
+      ? ADMIN_TOOLS.filter(tool => {
+          if (tool.name === 'exec_sandbox_command') return Boolean(this.callbacks.execSandboxCommand);
+          if (tool.name === 'get_runtime_status') return Boolean(this.callbacks.getRuntimeStatus);
+          if (tool.name === 'manage_group_mode') return Boolean(this.callbacks.manageGroupMode) && /^[1-9]\d*$/u.test(session.scopeId);
+          if (tool.name === 'recall_bot_message') return Boolean(this.callbacks.recallBotMessage);
+          if (tool.name === 'manage_scheduled_tasks_admin') {
+            const hooks = this.scheduledTaskHooks(session.scopeId);
+            return Boolean(hooks?.listAllInScope || hooks?.cancelAnyInScope);
+          }
+          return false;
+        })
+      : [];
     return [
-      ...TOOL_DEFINITIONS,
-      ...(this.callbacks.sendVoice && this.callbacks.canSendVoice?.(session.scopeId) ? [VOICE_REPLY_TOOL] : []),
-      ...(this.callbacks.getAudioHooks?.() ? AUDIO_TOOLS : []),
-      ...(this.callbacks.getImageHooks?.() ? [IMAGE_TOOL] : []),
-      ...(this.canRecallMemory(session.scopeId) ? [RECALL_MEMORY_TOOL] : []),
-      ...(this.personMemoryHooks(session.scopeId) ? [PERSON_PROFILE_TOOL] : []),
+      ...baseTools,
+      ...(allowRichOutbound && this.callbacks.sendVoice && this.callbacks.canSendVoice?.(session.scopeId) ? [VOICE_REPLY_TOOL] : []),
+      ...(allowMemory && this.callbacks.getAudioHooks?.() ? AUDIO_TOOLS : []),
+      ...(allowMemory && this.callbacks.getImageHooks?.() ? [IMAGE_TOOL] : []),
+      ...(allowMemory && this.canRecallMemory(session.scopeId) ? [RECALL_MEMORY_TOOL] : []),
+      ...(allowMemory && this.personMemoryHooks(session.scopeId) ? [PERSON_PROFILE_TOOL] : []),
       ...scheduled,
+      ...admin,
     ];
   }
 
@@ -1220,6 +1456,236 @@ export class ChatMcpServer {
     });
   }
 
+  private async executeAdminTool(
+    session: SessionState,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<ToolContentBlock[]> {
+    const scopeId = session.scopeId;
+    const actor = session.actor;
+    const mapper = this.contextStore.getMapper(scopeId);
+    const perms = this.resolveSessionPermissions(session);
+    if (!actor || !perms || perms.isBlocked || perms.role !== 'admin' || !perms.chatCapabilities.adminActions) {
+      this.callbacks.recordAdminAudit?.({
+        scopeId,
+        actor,
+        action: name,
+        allowed: false,
+        reason: 'admin_role_required',
+      });
+      throw new Error('仅管理员启用该可执行工具');
+    }
+
+    switch (name) {
+      case 'exec_sandbox_command': {
+        if (!this.callbacks.execSandboxCommand) {
+          throw new Error('当前运行时未接入沙箱执行器');
+        }
+        if (perms.sandboxLevel !== 'exec-sandboxed') {
+          this.callbacks.recordAdminAudit?.({
+            scopeId,
+            actor,
+            action: name,
+            allowed: false,
+            reason: `sandbox_level_${perms.sandboxLevel}`,
+          });
+          throw new Error(`当前权限沙箱等级 (${perms.sandboxLevel}) 不支持命令执行`);
+        }
+        const allowedKeys = new Set(['command', 'args', 'stdin', 'writable', 'timeout_ms']);
+        if (Object.keys(args).some(k => !allowedKeys.has(k))) {
+          throw new Error('exec_sandbox_command 参数包含未支持字段');
+        }
+        const command = asStr(args.command);
+        if (!command || command.length > 120) {
+          throw new Error('command 必须是非空字符串');
+        }
+        let cmdArgs: string[] = [];
+        if (args.args !== undefined) {
+          if (!Array.isArray(args.args) || args.args.length > 32 || args.args.some(item => typeof item !== 'string')) {
+            throw new Error('args 必须是最多 32 项的字符串数组');
+          }
+          cmdArgs = [...args.args];
+        }
+        if (args.stdin !== undefined && typeof args.stdin !== 'string') {
+          throw new Error('stdin 必须是字符串');
+        }
+        if (args.writable !== undefined && typeof args.writable !== 'boolean') {
+          throw new Error('writable 必须是布尔值');
+        }
+        const timeoutMs = integerOption(args.timeout_ms, 'timeout_ms', 500, 60_000);
+        const result = await this.callbacks.execSandboxCommand({
+          scopeId,
+          actor,
+          command,
+          args: cmdArgs,
+          stdin: typeof args.stdin === 'string' ? args.stdin : undefined,
+          writable: args.writable === true,
+          timeoutMs,
+        });
+        this.callbacks.recordAdminAudit?.({
+          scopeId,
+          actor,
+          action: `${name}:${command}`,
+          allowed: !result.denied,
+          reason: result.denied ? result.stderr || 'denied' : `exit=${result.exitCode ?? 'null'}`,
+          meta: { executor: result.executor, ok: result.ok, timedOut: result.timedOut, writable: args.writable === true },
+        });
+        return [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: result.ok,
+            executor: result.executor,
+            exitCode: result.exitCode,
+            stdout: mapper.sanitizeText(result.stdout),
+            stderr: mapper.sanitizeText(result.stderr),
+            timedOut: result.timedOut,
+            denied: result.denied,
+            truncated: result.truncated,
+          }),
+        }];
+      }
+
+      case 'get_runtime_status': {
+        if (Object.keys(args).length > 0) {
+          throw new Error('get_runtime_status 不接受参数');
+        }
+        if (!this.callbacks.getRuntimeStatus) {
+          throw new Error('当前运行时未提供状态查询');
+        }
+        const status = await this.callbacks.getRuntimeStatus({ scopeId, actor });
+        this.callbacks.recordAdminAudit?.({
+          scopeId,
+          actor,
+          action: name,
+          allowed: true,
+          reason: 'ok',
+        });
+        return [{ type: 'text', text: JSON.stringify(status) }];
+      }
+
+      case 'manage_group_mode': {
+        if (!/^[1-9]\d*$/u.test(scopeId)) {
+          throw new Error('manage_group_mode 仅支持在受管群聊中使用');
+        }
+        if (!this.callbacks.manageGroupMode) {
+          throw new Error('当前运行时未接入群配置修改能力');
+        }
+        const allowedKeys = new Set([
+          'read_only',
+          'humanlike_enabled',
+          'proactive_peek_enabled',
+          'memory_recall_enabled',
+          'scheduled_task_agent_enabled',
+        ]);
+        const keys = Object.keys(args);
+        if (keys.length === 0 || keys.some(k => !allowedKeys.has(k))) {
+          throw new Error('manage_group_mode 须至少提供一个受支持的布尔开关');
+        }
+        for (const key of keys) {
+          if (typeof args[key] !== 'boolean') {
+            throw new Error(`${key} 必须是布尔值`);
+          }
+        }
+        const patch: GroupModePatchInput = {
+          ...(args.read_only !== undefined ? { readOnly: args.read_only as boolean } : {}),
+          ...(args.humanlike_enabled !== undefined ? { humanlikeEnabled: args.humanlike_enabled as boolean } : {}),
+          ...(args.proactive_peek_enabled !== undefined ? { proactivePeekEnabled: args.proactive_peek_enabled as boolean } : {}),
+          ...(args.memory_recall_enabled !== undefined ? { memoryRecallEnabled: args.memory_recall_enabled as boolean } : {}),
+          ...(args.scheduled_task_agent_enabled !== undefined
+            ? { scheduledTaskAgentEnabled: args.scheduled_task_agent_enabled as boolean }
+            : {}),
+        };
+        const updated = await this.callbacks.manageGroupMode({ scopeId, actor, patch });
+        this.callbacks.recordAdminAudit?.({
+          scopeId,
+          actor,
+          action: name,
+          allowed: true,
+          reason: 'ok',
+          meta: patch as Record<string, unknown>,
+        });
+        return [{ type: 'text', text: JSON.stringify(updated) }];
+      }
+
+      case 'recall_bot_message': {
+        if (!this.callbacks.recallBotMessage) {
+          throw new Error('当前运行时未接入消息撤回能力');
+        }
+        const msgRef = asStr(args.msg_ref);
+        if (!msgRef || Object.keys(args).some(k => k !== 'msg_ref')) {
+          throw new Error('recall_bot_message 仅接受 msg_ref 参数');
+        }
+        const messageId = mapper.resolveMessageId(msgRef);
+        if (!messageId) {
+          throw new Error(`未知消息句柄: ${msgRef}`);
+        }
+        const res = await this.callbacks.recallBotMessage({ scopeId, actor, messageId });
+        this.callbacks.recordAdminAudit?.({
+          scopeId,
+          actor,
+          action: name,
+          allowed: res.recalled,
+          reason: res.reason ?? (res.recalled ? 'ok' : 'failed'),
+          meta: { msgRef },
+        });
+        return [{ type: 'text', text: JSON.stringify({ ...res, msg_ref: msgRef }) }];
+      }
+
+      case 'manage_scheduled_tasks_admin': {
+        const hooks = this.scheduledTaskHooks(scopeId);
+        if (!hooks) {
+          throw new Error('当前群聊未启用定时任务');
+        }
+        const action = asStr(args.action);
+        const id = asStr(args.id);
+        if (action === 'list') {
+          if (Object.keys(args).some(k => k !== 'action') || !hooks.listAllInScope) {
+            throw new Error('当前不支持管理员查看定时任务列表');
+          }
+          const rows = await hooks.listAllInScope(scopeId);
+          this.callbacks.recordAdminAudit?.({ scopeId, actor, action: `${name}:list`, allowed: true, reason: 'ok' });
+          return [{
+            type: 'text',
+            text: JSON.stringify({
+              tasks: rows.map(task => ({
+                ...this.projectScheduledTask(scopeId, task),
+                user_ref: mapper.toUserRef(task.userId),
+              })),
+            }),
+          }];
+        }
+        if (action === 'cancel') {
+          if (!id || Object.keys(args).some(k => k !== 'action' && k !== 'id') || !hooks.cancelAnyInScope) {
+            throw new Error('取消定时任务须指定有效 id');
+          }
+          const canceled = await hooks.cancelAnyInScope(scopeId, id);
+          if (!canceled) {
+            throw new Error('任务不存在或当前状态不可取消');
+          }
+          this.callbacks.recordAdminAudit?.({
+            scopeId,
+            actor,
+            action: `${name}:cancel`,
+            allowed: true,
+            reason: 'ok',
+            meta: { id },
+          });
+          return [{
+            type: 'text',
+            text: JSON.stringify({
+              ...this.projectScheduledTask(scopeId, canceled),
+              user_ref: mapper.toUserRef(canceled.userId),
+            }),
+          }];
+        }
+        throw new Error('action 必须是 list 或 cancel');
+      }
+
+      default:
+        throw new Error(`Unknown admin tool: ${name}`);
+    }
+  }
+
   private async executeTool(
     session: SessionState,
     name: string,
@@ -1229,7 +1695,23 @@ export class ChatMcpServer {
       if (name !== 'send_message') throw new Error('定时提醒轮次仅允许发送一条提醒');
       return this.sendScheduledMessage(session, args);
     }
+    if (ADMIN_TOOL_NAMES.has(name)) {
+      return this.executeAdminTool(session, name, args);
+    }
+    const perms = this.resolveSessionPermissions(session);
+    if (perms?.isBlocked) {
+      throw new Error('当前账号权限受限，无法调用工具');
+    }
+    if (RICH_OUTBOUND_TOOL_NAMES.has(name) && !this.canUseRichOutbound(session)) {
+      throw new Error('当前权限等级未开放富媒体外发工具');
+    }
+    if (MEMORY_CHAT_TOOL_NAMES.has(name) && !this.canUseMemoryTools(session)) {
+      throw new Error('当前权限等级未开放群聊资源/记忆查询');
+    }
     if (SCHEDULED_TASK_TOOLS.some(tool => tool.name === name)) {
+      if (!this.canUseScheduledTasks(session)) {
+        throw new Error('当前权限等级未开放定时任务');
+      }
       return this.callScheduledTaskTool(session, name, args);
     }
     const scopeId = session.scopeId;
@@ -1238,6 +1720,7 @@ export class ChatMcpServer {
 
     switch (name) {
       case 'get_chat_image_description': {
+        if (!this.canUseMemoryTools(session)) throw new Error('当前权限等级未开放图片识别查询');
         const hooks = this.callbacks.getImageHooks?.();
         if (!hooks || !this.callbacks.canAccessAudio?.(scopeId, session.actor, false)
           || Object.keys(args).some(key => key !== 'msg_ref' && key !== 'wait_ms')) throw new Error('无法查看图片识别结果');
@@ -1254,6 +1737,9 @@ export class ChatMcpServer {
         } : { status: 'unavailable' }) }];
       }
       case 'send_voice_reply': {
+        if (!this.canUseRichOutbound(session)) {
+          throw new Error('当前权限等级未开放语音回复');
+        }
         if (!this.callbacks.sendVoice || !this.callbacks.canSendVoice?.(scopeId)) {
           throw new Error('当前会话未启用语音合成');
         }
@@ -1277,6 +1763,7 @@ export class ChatMcpServer {
       }
       case 'get_chat_audio':
       case 'download_chat_audio': {
+        if (!this.canUseMemoryTools(session)) throw new Error('当前权限等级未开放音频读取');
         const hooks = this.callbacks.getAudioHooks?.();
         const download = name === 'download_chat_audio';
         const canAccess = () => this.sessions.get(session.token) === session
@@ -1340,6 +1827,7 @@ export class ChatMcpServer {
       }
 
       case 'recall_memory': {
+        if (!this.canUseMemoryTools(session)) throw new Error('当前权限等级未开放长期记忆召回');
         const recall = this.callbacks.recallMemory;
         if (!recall || !this.canRecallMemory(scopeId)) throw new Error('当前会话未启用长期记忆召回');
         const query = asStr(args.query)?.trim();
@@ -1369,6 +1857,7 @@ export class ChatMcpServer {
       }
 
       case 'get_person_profile': {
+        if (!this.canUseMemoryTools(session)) throw new Error('当前权限等级未开放成员画像查询');
         const hooks = this.personMemoryHooks(scopeId);
         if (!hooks) throw new Error('当前会话未启用人员记忆查询');
         if (Object.keys(args).some(key => !['user_ref', 'window_days', 'include_stats', 'include_episodes', 'include_relations', 'sample_messages'].includes(key))) {
@@ -1414,6 +1903,7 @@ export class ChatMcpServer {
         const beforeMessageId = beforeRef ? mapper.resolveMessageId(beforeRef) : undefined;
         if (args.before_msg_ref !== undefined && !beforeMessageId) throw new Error('消息游标无效');
         if (source === 'archive') {
+          if (!this.canUseMemoryTools(session)) throw new Error('当前权限等级未开放群聊归档查询');
           const hooks = this.personMemoryHooks(scopeId);
           if (!hooks) throw new Error('当前会话未启用群聊归档查询');
           const result = hooks.searchArchiveMessages(scopeId, { userId, query, kind, afterTs, beforeTs, beforeMessageId, limit, offset });

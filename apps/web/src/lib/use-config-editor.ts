@@ -11,12 +11,9 @@ import { useLiveSync } from '@/lib/use-live-sync';
 export type PlainRecord = Record<string, unknown>;
 
 export const ROLE_NAMES = [
-  'superadmin',
-  'group_owner',
-  'group_admin',
-  'trusted',
+  'admin',
   'member',
-  'blocked',
+  'stranger',
 ] as const;
 
 export const SANDBOX_LEVEL_OPTS = [
@@ -91,6 +88,18 @@ export function mergeEditableConfig(parsed: PlainRecord, effective: PlainRecord)
     private_enabled: asBool(parsedQq.private_enabled, asBool(effQq.private_enabled, false)),
   };
 
+  const parsedRateLimit = asObj(parsedPerms.rate_limit);
+  const effRateLimit = asObj(effPerms.rate_limit);
+  const rateLimit: PlainRecord = {
+    ...effRateLimit,
+    ...parsedRateLimit,
+    admin_exempt: asBool(
+      parsedRateLimit.admin_exempt ?? parsedRateLimit.superadmin_exempt,
+      asBool(effRateLimit.admin_exempt, true),
+    ),
+  };
+  delete rateLimit.superadmin_exempt;
+
   return {
     qq: nextQq,
     acp: nextAcp,
@@ -98,7 +107,7 @@ export function mergeEditableConfig(parsed: PlainRecord, effective: PlainRecord)
     permissions: {
       ...effPerms,
       ...parsedPerms,
-      rate_limit: { ...asObj(effPerms.rate_limit), ...asObj(parsedPerms.rate_limit) },
+      rate_limit: rateLimit,
       roles: mergedRoles,
       user_roles: { ...asObj(effPerms.user_roles), ...asObj(parsedPerms.user_roles) },
     },

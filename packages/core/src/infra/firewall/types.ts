@@ -73,6 +73,7 @@ export interface FirewallDecisionRecord {
 export interface InboundInspectOptions {
   readonly replyText?: string;
   readonly actorRole?: string;
+  readonly actorBlocked?: boolean;
   readonly dryRun?: boolean;
 }
 

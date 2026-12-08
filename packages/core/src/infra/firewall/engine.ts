@@ -433,7 +433,7 @@ export class FirewallEngine {
     if (fw.blockedUsers.includes(inbound.userId)) {
       return finalizeBlock('user_blacklist', t2, 'blocked_user', 'blocked_users');
     }
-    if (options.actorRole === 'blocked') {
+    if (options.actorBlocked || options.actorRole === 'blocked') {
       return finalizeBlock('user_blacklist', t2, 'actor_role_blocked', 'permissions_blocked_role');
     }
     traces.push({

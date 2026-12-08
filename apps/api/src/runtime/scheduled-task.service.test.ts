@@ -33,7 +33,7 @@ test('explicit user reminders are delivered when due without a memory service', 
       get: () => ({ qq: { groupIds: [Number(scopeId)] } }),
       getEffectiveGroupConfig: () => ({ firewall, readOnly: false }),
     },
-    permission: { resolveRole: () => 'member' },
+    permission: { resolveRole: () => 'member', isBlocked: () => false },
     isOneBotConnected: () => connected,
     emitScheduledTaskEvent: () => {},
   } as unknown as SusuroRuntimeService;

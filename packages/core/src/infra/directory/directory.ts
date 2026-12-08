@@ -686,6 +686,16 @@ export class ContactDirectory {
     return { groups, users };
   }
 
+  isUserInGroups(userId: number, groupIds: readonly number[]): boolean {
+    if (groupIds.length === 0) return false;
+    const user = this.users.get(userId);
+    if (!user || user.groups.size === 0) return false;
+    for (const gid of groupIds) {
+      if (user.groups.has(gid)) return true;
+    }
+    return false;
+  }
+
   getSummary(cfg: SusuroConfig): DirectorySummaryRecord {
     this.ensureSeeded(cfg);
     let friendCount = 0;

@@ -1,4 +1,4 @@
-import type { RoleName, SandboxLevel } from '../config/schema.js';
+import type { ChatCapabilities, RoleName, SandboxLevel } from '../config/schema.js';
 import type { QQSenderRole } from '../../onebot/protocol.js';
 
 export interface ActorIdentity {
@@ -6,18 +6,22 @@ export interface ActorIdentity {
   readonly userId: number;
   readonly qqRole?: QQSenderRole;
   readonly displayName?: string;
+  readonly privateSubType?: 'friend' | 'group' | 'other';
+  readonly sourceGroupId?: number;
 }
 
 export interface EffectivePermissions {
   readonly role: RoleName;
+  readonly isBlocked: boolean;
   readonly canTrigger: boolean;
   readonly canProactiveTarget: boolean;
   readonly sandboxLevel: SandboxLevel;
   readonly allowedTools: readonly string[];
   readonly allowedMcpServers: readonly string[];
+  readonly chatCapabilities: ChatCapabilities;
   readonly userRatePerMin: number;
   readonly groupRatePerMin: number;
-  readonly superadminExempt: boolean;
+  readonly adminExempt: boolean;
 }
 
 export interface TriggerCheckResult {
@@ -36,6 +40,7 @@ export interface AuditEvent {
     | 'sandbox_exec'
     | 'workspace_read'
     | 'workspace_write'
+    | 'admin_action'
     | 'firewall_inbound'
     | 'firewall_outbound';
   readonly scopeId: string;

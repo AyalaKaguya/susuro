@@ -13,6 +13,7 @@ export {
   type AppConfig,
   type AwarenessConfig,
   type BridgeConfig,
+  type ChatCapabilities,
   type EffectiveGroupConfig,
   type FirewallConfig,
   type GatewayModelConfig,
@@ -27,6 +28,7 @@ export {
   type RateLimitConfig,
   type RoleName,
   type RolePolicy,
+  type RolePolicyPatch,
   type SandboxConfig,
   type SandboxExecutorType,
   type SandboxLevel,
@@ -61,6 +63,7 @@ export type {
 export { faceIdToName, faceNameToId, listKnownFaces, replaceFaceIdsInText } from './onebot/qq-faces.js';
 export {
   buildSanitizedCodexConfig,
+  collectRuntimeAllowedMcpServers,
   collectRuntimeAllowedTools,
   inspectCodexNativeSettings,
   prepareIsolatedCodexHome,
@@ -85,7 +88,7 @@ export type {
 } from './acp/client.js';
 export { AuditLogger } from './infra/permission/audit.js';
 export { SlidingWindowRateLimiter } from './infra/permission/rate-limiter.js';
-export { PermissionEngine } from './infra/permission/engine.js';
+export { PermissionEngine, type GroupMembershipResolver } from './infra/permission/engine.js';
 export type { ActorIdentity, AuditEvent, EffectivePermissions, TriggerCheckResult } from './infra/permission/types.js';
 export { GroupRosterCache } from './infra/awareness/roster.js';
 export {
@@ -163,7 +166,12 @@ export {
   type ReadWorkspaceFileResult,
   type WorkspaceFileEntry,
 } from './bridge/chat-context-store.js';
-export { ChatMcpServer, type ChatMcpOutboundCallbacks } from './bridge/chat-mcp-server.js';
+export {
+  ChatMcpServer,
+  type AdminAuditRecord,
+  type ChatMcpOutboundCallbacks,
+  type GroupModePatchInput,
+} from './bridge/chat-mcp-server.js';
 export type { PersonMemoryHooks, PersonProfileOptions, PersonProfileResult } from './bridge/person-memory.js';
 export { ContextBuffer } from './bridge/context-buffer.js';
 export {
@@ -176,6 +184,7 @@ export {
 } from './bridge/conversation-loop.js';
 export { AcpBridge } from './bridge/bridge.js';
 export type {
+  AdminScheduledTaskSummary,
   ScheduleTaskInput,
   ScheduledTaskHooks,
   ScheduledTaskSummary,
