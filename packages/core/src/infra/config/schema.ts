@@ -689,7 +689,7 @@ const SEND_MESSAGE_GUIDANCE = `${SEND_MESSAGE_LIMITS}先看本轮[群聊回复�
 const FORWARD_BUNDLE_GUIDANCE = '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、多人并发群聊中的多要点总结/发言梳理、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。';
 
 const CONTEXT_TOOLS_GUIDANCE =
-  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员画像、长期记忆、成员句柄与图片/文件/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive") 按日期或关键词补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 常规检索与读图/读表可用 search_chat_messages / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；3) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。';
+  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员画像、长期记忆、成员句柄与图片/文件/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive" 或 source="onebot") 按日期、关键词或游标补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 常规检索与读图/读表可用 search_chat_messages（local 近期会自动同步 OneBot，若本地归档缺失或 Bot 曾离线请直接传 source="onebot" 通过 OneBot 协议实时分页拉取 QQ 端真实群聊/私聊历史） / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；3) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。';
 
 export const DEFAULT_SYSTEM_PROMPT = [
   '你是接入 QQ 会话的群聊助理 Susuro，用自然口语化的中文参与群聊（除非用户要求其他语言）。',
@@ -714,6 +714,8 @@ const LEGACY_CONTEXT_TOOLS_GUIDANCE =
 const LEGACY_SEND_MESSAGE_GUIDANCE_V2 = `${SEND_MESSAGE_LIMITS}群聊按本轮回复规则，把多个要点拆成多条短消息依次发送。${SEND_MESSAGE_QUOTE_GUIDANCE_V1}`;
 const LEGACY_FORWARD_BUNDLE_GUIDANCE_V2 = '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。';
 const V1_V2_CONTEXT_BASE = DEFAULT_SYSTEM_PROMPT.replace(CONTEXT_TOOLS_GUIDANCE, LEGACY_CONTEXT_TOOLS_GUIDANCE);
+const LEGACY_CONTEXT_TOOLS_GUIDANCE_V3 =
+  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员画像、长期记忆、成员句柄与图片/文件/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive") 按日期或关键词补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 常规检索与读图/读表可用 search_chat_messages / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；3) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。';
 const LEGACY_SYSTEM_PROMPTS = new Set([
   V1_V2_CONTEXT_BASE
     .replace(SEND_MESSAGE_GUIDANCE, `${SEND_MESSAGE_LIMITS}超出 100 字时优先精简为 100 字以内的短句；确实内容较多时可拆成 2~3 条短句分次发送（避免刷屏），或改用 send_forward_bundle。${SEND_MESSAGE_QUOTE_GUIDANCE_V1}`)
@@ -722,6 +724,7 @@ const LEGACY_SYSTEM_PROMPTS = new Set([
     .replace(SEND_MESSAGE_GUIDANCE, LEGACY_SEND_MESSAGE_GUIDANCE_V2)
     .replace(FORWARD_BUNDLE_GUIDANCE, LEGACY_FORWARD_BUNDLE_GUIDANCE_V2),
   V1_V2_CONTEXT_BASE,
+  DEFAULT_SYSTEM_PROMPT.replace(CONTEXT_TOOLS_GUIDANCE, LEGACY_CONTEXT_TOOLS_GUIDANCE_V3),
 ]);
 
 export function resolveBridgeSystemPrompt(persisted: string | undefined): string {

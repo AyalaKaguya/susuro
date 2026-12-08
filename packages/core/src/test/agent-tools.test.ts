@@ -2222,7 +2222,7 @@ test('ChatMcpServer enforces 3-tier stranger vs member gates in both tools/list 
         QQ_PRIVATE_ENABLED: '1',
       },
     });
-    perm = new PermissionEngine(cfgSvc);
+    perm = new PermissionEngine(cfgSvc, undefined, uid => uid === 20001);
     const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
     const store = new ChatContextStore({ botId: 100000005, sandbox });
     server = new ChatMcpServer(store, {
@@ -2283,6 +2283,240 @@ test('ChatMcpServer enforces 3-tier stranger vs member gates in both tools/list 
       arguments: { segments: [{ type: 'text', text: '你好陌生人' }] },
     }, server)).body.result as { isError?: boolean };
     assert.equal(okPlain.isError, false);
+  } finally {
+    await server?.stop();
+    await perm?.audit.flush();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ChatMcpServer search_chat_messages(source="onebot") pages real group & friend history, syncs assets, and blocks infinite loops', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-onebot-search-'));
+  let perm: PermissionEngine | undefined;
+  let server: ChatMcpServer | undefined;
+  try {
+    const cfgSvc = new ConfigService({
+      baseDir: tmpDir,
+      configPath: path.join(tmpDir, 'nonexistent.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+        QQ_PRIVATE_ENABLED: '1',
+      },
+    });
+    perm = new PermissionEngine(cfgSvc, undefined, uid => uid === 20001);
+    const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
+
+    const tBase = Math.floor(Date.UTC(2026, 11, 7, 10, 0, 0) / 1000);
+    const groupPageLatest = [
+      {
+        message_id: 9003,
+        user_id: 20001,
+        group_id: 100000001,
+        time: tBase + 300,
+        sender: { user_id: 20001, nickname: '张三Dev', role: 'member' },
+        message: [{ type: 'text', data: { text: '今天继续聊部署' } }, { type: 'image', data: { file: 'snap.png', url: 'https://gchat.qpic.cn/gchatpic_new/0/0/0?term=2' } }],
+      },
+      {
+        message_id: 9004,
+        user_id: 20002,
+        group_id: 100000001,
+        time: tBase + 400,
+        sender: { user_id: 20002, nickname: '李四', role: 'member' },
+        message: [{ type: 'text', data: { text: '收到，准备上线' } }],
+      },
+    ];
+    // Simulate SnowLuma: passing message_id=9003 returns messages ending with 9003 inclusive
+    const groupPageOlder = [
+      {
+        message_id: 9001,
+        user_id: 20001,
+        group_id: 100000001,
+        time: tBase + 100,
+        sender: { user_id: 20001, nickname: '张三Dev', role: 'member' },
+        message: [{ type: 'text', data: { text: '昨晚发现网关超时 bug' } }],
+      },
+      {
+        message_id: 9002,
+        user_id: 20002,
+        group_id: 100000001,
+        time: tBase + 200,
+        sender: { user_id: 20002, nickname: '李四', role: 'member' },
+        message: [{ type: 'forward', data: { id: 'fwd-hist-1' } }],
+      },
+      groupPageLatest[0]!,
+    ];
+
+    const friendCalls: Array<Record<string, unknown>> = [];
+    const onebot = {
+      async query(action: string, params: Record<string, unknown> = {}) {
+        if (action === 'get_group_msg_history') {
+          if (params.message_id === undefined) return { messages: groupPageLatest };
+          if (Number(params.message_id) === 9003) return { messages: groupPageOlder };
+          if (Number(params.message_id) === 9001) return { messages: [groupPageOlder[0]!] };
+          return { messages: [] };
+        }
+        if (action === 'get_friend_msg_history') {
+          friendCalls.push(params);
+          if (Number(params.user_id) === 20001) {
+            // Return same page even on cursor to verify infinite-loop guard
+            return {
+              messages: [
+                {
+                  message_id: 7001,
+                  user_id: 20001,
+                  time: tBase + 50,
+                  sender: { user_id: 20001, nickname: '张三Dev' },
+                  message: [{ type: 'text', data: { text: '昨晚私聊说过这个' } }],
+                },
+                {
+                  message_id: 7002,
+                  user_id: 100000005,
+                  time: tBase + 80,
+                  sender: { user_id: 100000005, nickname: 'Susuro' },
+                  message: [{ type: 'text', data: { text: '记下了' } }],
+                },
+              ],
+            };
+          }
+          return { messages: [] };
+        }
+        if (action === 'get_forward_msg') {
+          return {
+            messages: [
+              {
+                sender: { user_id: 20001, nickname: '张三Dev' },
+                time: tBase + 150,
+                content: [{ type: 'text', data: { text: '历史转发排查日志' } }],
+              },
+            ],
+          };
+        }
+        return undefined;
+      },
+    } as unknown as OneBotClient;
+
+    const store = new ChatContextStore({ botId: 100000005, onebot, sandbox });
+    server = new ChatMcpServer(store, {
+      resolvePermissions: (_scope, actor) => (actor ? perm!.resolvePermissions(actor) : undefined),
+      sendSegments: async () => ({ sent: true, messageId: '1' }),
+      sendForwardBundle: async () => ({ sent: true, messageId: '2' }),
+      sendFile: async () => ({ sent: true, fileName: 'x.txt' }),
+    });
+    await server.start();
+
+    // 1. Group member cold start: recent auto-syncs OneBot, list_chat_assets sees OneBot image & forward, source=onebot pages backward
+    const groupActor = { scopeId: '100000001', userId: 20001, qqRole: 'member' as const };
+    const groupToken = server.registerSession('100000001', groupActor);
+    const groupDecl = server.getMcpDeclaration(groupToken);
+    const groupHeaders = Object.fromEntries(groupDecl.headers.map(h => [h.name, h.value]));
+
+    const recentRes = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/call', {
+      name: 'search_chat_messages',
+      arguments: { source: 'recent', limit: 10 },
+    }, server)).body.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(recentRes.isError, false);
+    const recentJson = JSON.parse(recentRes.content[0]!.text) as {
+      count: number;
+      messages: Array<{ msg_ref: string; text: string }>;
+    };
+    assert.equal(recentJson.count, 2);
+    assert.ok(recentJson.messages.some(m => m.text.includes('今天继续聊部署')));
+
+    const onebotPage1 = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/call', {
+      name: 'search_chat_messages',
+      arguments: { source: 'onebot', limit: 2 },
+    }, server)).body.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(onebotPage1.isError, false);
+    const page1Json = JSON.parse(onebotPage1.content[0]!.text) as {
+      source: string;
+      count: number;
+      hasMore: boolean;
+      next_before_msg_ref?: string;
+      messages: Array<{ msg_ref: string; text: string }>;
+    };
+    assert.equal(page1Json.source, 'onebot');
+    assert.equal(page1Json.count, 2);
+    assert.equal(page1Json.hasMore, true);
+    assert.ok(page1Json.next_before_msg_ref);
+
+    // Query older page filtering by query -> deduplicates 9003 cursor and reads 9001 & 9002
+    const onebotPage2 = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/call', {
+      name: 'search_chat_messages',
+      arguments: { source: 'onebot', before_msg_ref: page1Json.next_before_msg_ref, query: '网关超时', limit: 5 },
+    }, server)).body.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(onebotPage2.isError, false);
+    const page2Text = onebotPage2.content[0]!.text;
+    assert.equal(page2Text.includes('20001'), false);
+    assert.equal(page2Text.includes('9001'), false);
+    const page2Json = JSON.parse(page2Text) as { count: number; hasMore: boolean; messages: Array<{ msg_ref: string; text: string }> };
+    assert.equal(page2Json.count, 1);
+    assert.equal(page2Json.hasMore, false);
+    assert.match(page2Json.messages[0]!.text, /昨晚发现网关超时 bug/u);
+
+    // Embedded forward & image assets discovered from OneBot history are readable via list_chat_assets + read_chat_asset
+    const assetsRes = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/call', {
+      name: 'list_chat_assets',
+      arguments: { kind: 'all' },
+    }, server)).body.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(assetsRes.isError, false);
+    const assetsJson = JSON.parse(assetsRes.content[0]!.text) as {
+      assets: Array<{ asset_ref: string; kind: string }>;
+    };
+    assert.ok(assetsJson.assets.some(a => a.kind === 'image'));
+    const fwdAsset = assetsJson.assets.find(a => a.kind === 'forward');
+    assert.ok(fwdAsset);
+    const fwdRead = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/call', {
+      name: 'read_chat_asset',
+      arguments: { asset_ref: fwdAsset.asset_ref },
+    }, server)).body.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(fwdRead.isError, false);
+    assert.ok(fwdRead.content[0]!.text.includes('历史转发排查日志'));
+
+    // 2. Private member chat uses get_friend_msg_history and stops when server repeats same page
+    const privMemberScope = 'private:20001';
+    const privMemberToken = server.registerSession(privMemberScope, {
+      scopeId: privMemberScope,
+      userId: 20001,
+      privateSubType: 'friend',
+    });
+    const privMemberDecl = server.getMcpDeclaration(privMemberToken);
+    const privMemberHeaders = Object.fromEntries(privMemberDecl.headers.map(h => [h.name, h.value]));
+
+    const privRes = (await callMcpHttp(privMemberDecl.url, privMemberHeaders, 'tools/call', {
+      name: 'search_chat_messages',
+      arguments: { source: 'onebot', limit: 10 },
+    }, server)).body.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(privRes.isError, false);
+    const privJson = JSON.parse(privRes.content[0]!.text) as {
+      source: string;
+      count: number;
+      pages: number;
+      hasMore: boolean;
+      messages: Array<{ msg_ref: string; user_ref: string; text: string }>;
+    };
+    assert.equal(privJson.source, 'onebot');
+    assert.equal(privJson.count, 2);
+    assert.equal(privJson.pages, 1, 'should stop cleanly when mock returns duplicate page on cursor');
+    assert.equal(privJson.hasMore, false);
+    assert.ok(friendCalls.length >= 1);
+    assert.ok(privJson.messages.some(m => m.text.includes('昨晚私聊说过这个')));
+
+    // 3. Stranger role is denied source="onebot"
+    const strangerScope = 'private:99901';
+    const strangerToken = server.registerSession(strangerScope, {
+      scopeId: strangerScope,
+      userId: 99901,
+      privateSubType: 'friend',
+    });
+    const strangerDecl = server.getMcpDeclaration(strangerToken);
+    const strangerHeaders = Object.fromEntries(strangerDecl.headers.map(h => [h.name, h.value]));
+    const strangerRes = (await callMcpHttp(strangerDecl.url, strangerHeaders, 'tools/call', {
+      name: 'search_chat_messages',
+      arguments: { source: 'onebot' },
+    }, server)).body.result as { isError?: boolean };
+    assert.equal(strangerRes.isError, true);
   } finally {
     await server?.stop();
     await perm?.audit.flush();

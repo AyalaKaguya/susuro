@@ -425,7 +425,7 @@ const ADMIN_TOOL_NAMES = new Set(ADMIN_TOOLS.map(tool => tool.name));
 const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
     name: 'search_chat_messages',
-    description: '检索当前会话中的历史消息（按关键词、发言成员 user_ref、消息类型、日期或游标过滤，每次仅返回一页；在活跃大群里最新 20～40 条往往仅覆盖当天）。如需总结某成员多日发言或画像，请先调用 get_person_profile。所有编号均为不透明句柄（msg_ref/user_ref/asset_ref）。',
+    description: '检索当前会话中的历史消息（支持 source="recent" 近期缓存+自动同步 OneBot、"onebot" 实时通过 OneBot 协议分页拉取 QQ 端群聊/私聊历史并支持 before_msg_ref 向上翻页、"archive" 本地 SQLite 长期归档）。在活跃大群里最新 20～40 条往往仅覆盖当天；总结某成员多日画像请先调用 get_person_profile，本地归档缺失或 Bot 曾离线时可直接用 source="onebot"。所有编号均为不透明句柄（msg_ref/user_ref/asset_ref）。',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -435,7 +435,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
         kind: { type: 'string', enum: ['all', 'text', 'image', 'file', 'forward', 'reply'], default: 'all' },
         before_msg_ref: { type: 'string', description: '向上翻页：仅返回该消息之前的记录' },
         limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
-        source: { type: 'string', enum: ['recent', 'archive'], default: 'recent', description: 'archive 查启用记忆召回的当前群的完整归档，按时间倒序' },
+        source: { type: 'string', enum: ['recent', 'archive', 'onebot'], default: 'recent', description: 'recent 查近期会话并自动同步最新 OneBot 记录；onebot 实时向 QQ/OneBot 分页拉取群聊或私聊真实历史（支持 before_msg_ref 翻页）；archive 查本地长期记忆归档' },
         after_date: { type: 'string', description: '起始时间（含），YYYY-MM-DD 按北京时间解析，也可传带时区的 ISO 时间' },
         before_date: { type: 'string', description: '截止时间（不含），YYYY-MM-DD 按北京时间解析，也可传带时区的 ISO 时间' },
         offset: { type: 'integer', minimum: 0, default: 0 },
@@ -1886,7 +1886,7 @@ export class ChatMcpServer {
           ? kindRaw
           : 'all';
         const source = args.source ?? 'recent';
-        if (source !== 'recent' && source !== 'archive') throw new Error('source 无效');
+        if (source !== 'recent' && source !== 'archive' && source !== 'onebot') throw new Error('source 无效');
         if (Object.keys(args).some(key => !['source', 'query', 'user_ref', 'kind', 'before_msg_ref', 'after_date', 'before_date', 'limit', 'offset'].includes(key))) {
           throw new Error('消息检索仅支持当前会话');
         }
@@ -1913,7 +1913,21 @@ export class ChatMcpServer {
             ...(result.hasMore ? { next_offset: (offset ?? 0) + messages.length } : {}), messages,
           }) }];
         }
-        const rows = this.contextStore.searchMessages(scopeId, {
+        if (source === 'onebot') {
+          if (!this.canUseMemoryTools(session)) throw new Error('当前权限等级未开放群聊历史查询');
+          const result = await this.contextStore.searchMessagesFromOneBot(scopeId, {
+            query,
+            user_ref: userRef,
+            kind,
+            before_msg_ref: beforeRef,
+            limit,
+            offset,
+            afterTs,
+            beforeTs,
+          });
+          return [{ type: 'text', text: JSON.stringify(result, null, 2) }];
+        }
+        const rows = await this.contextStore.searchMessagesAsync(scopeId, {
           query,
           user_ref: userRef,
           kind,

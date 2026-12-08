@@ -32,6 +32,10 @@ const MAX_WORKSPACE_WRITE_BYTES = 2 * 1024 * 1024;
 const MAX_WORKSPACE_SEARCH_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_WORKSPACE_SEARCH_SCANNED_FILES = 400;
 const GROUP_FILES_CACHE_TTL_MS = 30_000;
+const ONEBOT_HISTORY_CACHE_TTL_MS = 15_000;
+const ONEBOT_HISTORY_PAGE_SIZE = 50;
+const ONEBOT_HISTORY_MAX_PAGES = 5;
+const ONEBOT_HISTORY_TIMEOUT_MS = 8_000;
 
 export interface ChatIdentityHooks extends OpaqueUserPersistence {
   knownIds(scopeId: string): { readonly userIds: readonly string[]; readonly messageIds: readonly string[] };
@@ -306,6 +310,7 @@ interface ScopeArchive {
   readonly assetByKey: Map<string, StoredAsset>;
   seededFromAwareness: boolean;
   groupFilesFetchedAt: number;
+  onebotHistoryFetchedAt: number;
   syntheticSeq: number;
 }
 
@@ -462,6 +467,10 @@ export class ChatContextStore {
     return this.deps.awareness?.isMessageRecalled(scopeId, messageId) ?? false;
   }
 
+  hasOneBotClient(): boolean {
+    return Boolean(this.deps.onebot);
+  }
+
   private getArchive(scopeId: string): ScopeArchive {
     let archive = this.archives.get(scopeId);
     if (!archive) {
@@ -475,6 +484,7 @@ export class ChatContextStore {
         assetByKey: new Map(),
         seededFromAwareness: false,
         groupFilesFetchedAt: 0,
+        onebotHistoryFetchedAt: 0,
         syntheticSeq: 0,
       };
       this.archives.set(scopeId, archive);
@@ -768,14 +778,19 @@ export class ChatContextStore {
         .catch(() => undefined),
     );
     const sourceGroup = positiveId(rawRes?.group_id);
-    if (!rawRes || (sourceGroup !== undefined && String(sourceGroup) !== scopeId)) {
+    const parsed = rawRes ? parseMessageContent(rawRes.message ?? rawRes.raw_message, this.deps.botId) : undefined;
+    const sender = rawRes ? parseSender(rawRes.sender) : undefined;
+    const uid = positiveId(rawRes?.user_id ?? asRecord(rawRes?.sender)?.user_id) ?? existing?.userId ?? 0;
+    const privMatch = /^private:([1-9]\d*)$/u.exec(scopeId);
+    const peerUserId = privMatch ? Number(privMatch[1]) : undefined;
+    const scopeMismatch = privMatch
+      ? (sourceGroup !== undefined || (uid > 0 && uid !== peerUserId && uid !== this.deps.botId))
+      : (sourceGroup !== undefined && String(sourceGroup) !== scopeId);
+    if (!rawRes || !parsed || scopeMismatch) {
       if (existing) existing.needsHydration = false;
       return existing;
     }
 
-    const parsed = parseMessageContent(rawRes.message ?? rawRes.raw_message, this.deps.botId);
-    const sender = parseSender(rawRes.sender);
-    const uid = positiveId(rawRes.user_id ?? asRecord(rawRes.sender)?.user_id) ?? existing?.userId ?? 0;
     const rawTime = numericId(rawRes.time);
     const ts = rawTime !== undefined && rawTime > 0 ? rawTime * 1000 : existing?.ts ?? Date.now();
     const msgRef = existing?.msgRef ?? archive.mapper.toMsgRef(rawMessageId);
@@ -864,6 +879,178 @@ export class ChatContextStore {
     };
   }
 
+  private ingestOneBotRawMessage(scopeId: string, archive: ScopeArchive, entryRaw: unknown): StoredMessage | undefined {
+    const rec = asRecord(entryRaw);
+    if (!rec) return undefined;
+    const rawIdVal = numericId(rec.message_id) ?? (typeof rec.message_id === 'string' && rec.message_id.trim() ? rec.message_id.trim() : undefined);
+    if (rawIdVal === undefined || rawIdVal === 0) return undefined;
+    const rawMessageId = String(rawIdVal);
+    if (this.isMessageRecalled(scopeId, rawMessageId)) return undefined;
+
+    const uid = positiveId(rec.user_id ?? asRecord(rec.sender)?.user_id);
+    if (!uid) return undefined;
+
+    const sourceGroup = positiveId(rec.group_id);
+    const privMatch = /^private:([1-9]\d*)$/u.exec(scopeId);
+    if (privMatch) {
+      const peerUserId = Number(privMatch[1]);
+      if (sourceGroup !== undefined || (uid !== peerUserId && uid !== this.deps.botId)) return undefined;
+    } else if (/^\d+$/u.test(scopeId)) {
+      if (sourceGroup !== undefined && String(sourceGroup) !== scopeId) return undefined;
+    } else {
+      return undefined;
+    }
+
+    const parsed = parseMessageContent(rec.message ?? rec.raw_message, this.deps.botId);
+    const sender = parseSender(rec.sender);
+    const rawTime = numericId(rec.time);
+    const ts = rawTime !== undefined && rawTime > 0 && rawTime <= Number.MAX_SAFE_INTEGER / 1000
+      ? rawTime * 1000
+      : Date.now();
+    const isBot = uid === this.deps.botId && this.deps.botId > 0;
+    const existing = archive.messageByRawId.get(rawMessageId);
+    const msgRef = existing?.msgRef ?? archive.mapper.toMsgRef(rawMessageId);
+    const mapper = this.getMapper(scopeId);
+    mapper.registerSensitiveUserIds([uid, ...parsed.mentionedUserIds]);
+    mapper.registerSensitiveMessageIds(parsed.replyToMsgId ? [rawMessageId, parsed.replyToMsgId] : [rawMessageId]);
+    if (!isBot) {
+      this.deps.awareness?.roster.observeSender(scopeId, uid, sender, ts);
+    }
+
+    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid, ts, parsed);
+    if (!parsed.text && assetRefs.length === 0) return existing;
+
+    if (existing) {
+      if (!existing.speakerHint) {
+        existing.speakerHint = isBot ? 'Susuro(Bot)' : (sender?.card || sender?.nickname);
+      }
+      if (parsed.text && (!existing.text || existing.text === '[图片]')) {
+        existing.text = parsed.text;
+      }
+      if (!existing.replyToMsgId && parsed.replyToMsgId) {
+        existing.replyToMsgId = parsed.replyToMsgId;
+      }
+      if (assetRefs.length > 0) {
+        existing.assetRefs = [...new Set([...existing.assetRefs, ...assetRefs])];
+      }
+      existing.needsHydration = false;
+      existing.forwardMatchText ??= forwardInspectionText(parsed);
+      return existing;
+    }
+
+    const created: StoredMessage = {
+      msgRef,
+      rawMessageId,
+      userId: uid,
+      userRef: archive.mapper.toUserRef(uid),
+      speakerHint: isBot ? 'Susuro(Bot)' : (sender?.card || sender?.nickname),
+      text: parsed.text || (assetRefs.length > 0 ? '[附件消息]' : ''),
+      forwardMatchText: forwardInspectionText(parsed),
+      ts,
+      replyToMsgId: parsed.replyToMsgId,
+      mentionedUserIds: [...parsed.mentionedUserIds],
+      assetRefs,
+      isBot,
+      needsHydration: false,
+    };
+    this.pushMessage(archive, created);
+    return created;
+  }
+
+  private async fetchOneBotHistoryPage(
+    scopeId: string,
+    opts: { readonly beforeRawMessageId?: string; readonly count?: number; readonly signal?: AbortSignal } = {},
+  ): Promise<StoredMessage[]> {
+    if (!this.deps.onebot) return [];
+    const archive = this.getArchive(scopeId);
+    const count = Math.max(1, Math.min(ONEBOT_HISTORY_PAGE_SIZE, Math.trunc(opts.count ?? ONEBOT_HISTORY_PAGE_SIZE)));
+    const cursorParam = opts.beforeRawMessageId
+      ? (numericId(opts.beforeRawMessageId) ?? opts.beforeRawMessageId)
+      : undefined;
+
+    let raw: unknown;
+    if (/^\d+$/u.test(scopeId)) {
+      raw = await this.deps.onebot.query('get_group_msg_history', {
+        group_id: Number(scopeId),
+        count,
+        ...(cursorParam !== undefined ? { message_id: cursorParam } : {}),
+      }, opts.signal);
+    } else {
+      const priv = /^private:([1-9]\d*)$/u.exec(scopeId);
+      if (!priv) return [];
+      raw = await this.deps.onebot.query('get_friend_msg_history', {
+        user_id: Number(priv[1]),
+        count,
+        ...(cursorParam !== undefined ? { message_id: cursorParam } : {}),
+      }, opts.signal);
+    }
+
+    const rec = asRecord(raw);
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray(rec?.messages)
+        ? rec.messages
+        : [];
+    if (list.length === 0) return [];
+
+    const beforeLen = archive.messages.length;
+    const byRef = new Map<string, StoredMessage>();
+    for (const item of list) {
+      const stored = this.ingestOneBotRawMessage(scopeId, archive, item);
+      if (stored && !byRef.has(stored.msgRef)) {
+        byRef.set(stored.msgRef, stored);
+      }
+    }
+    if (archive.messages.length > beforeLen) {
+      archive.messages.sort((a, b) => a.ts - b.ts);
+    }
+    return [...byRef.values()].sort((a, b) => a.ts - b.ts);
+  }
+
+  async syncRecentOneBotHistoryIfNeeded(scopeId: string, force = false): Promise<void> {
+    if (!this.deps.onebot) return;
+    const archive = this.getArchive(scopeId);
+    if (!force && Date.now() - archive.onebotHistoryFetchedAt < ONEBOT_HISTORY_CACHE_TTL_MS) return;
+    archive.onebotHistoryFetchedAt = Date.now();
+    try {
+      await this.fetchOneBotHistoryPage(scopeId, {
+        count: ONEBOT_HISTORY_PAGE_SIZE,
+        signal: AbortSignal.timeout(3_000),
+      });
+    } catch {
+      // Optional OneBot endpoint
+    }
+  }
+
+  private matchMessageDto(
+    scopeId: string,
+    archive: ScopeArchive,
+    msg: StoredMessage,
+    opts: {
+      readonly targetUserRef?: string;
+      readonly afterTs?: number;
+      readonly beforeTs?: number;
+      readonly kind: 'all' | 'text' | 'image' | 'file' | 'forward' | 'reply';
+      readonly term: string;
+    },
+  ): ChatMessageDto | undefined {
+    if (opts.targetUserRef && msg.userRef !== opts.targetUserRef) return undefined;
+    if (opts.afterTs !== undefined && msg.ts < opts.afterTs) return undefined;
+    if (opts.beforeTs !== undefined && msg.ts >= opts.beforeTs) return undefined;
+    if (opts.kind === 'reply' && !msg.replyToMsgId) return undefined;
+    if (opts.kind === 'image' || opts.kind === 'file' || opts.kind === 'forward') {
+      const hasKind = msg.assetRefs.some(ref => archive.assetByRef.get(ref)?.kind === opts.kind);
+      if (!hasKind) return undefined;
+    }
+    if (opts.kind === 'text' && msg.assetRefs.length > 0 && !msg.text.trim()) return undefined;
+    const dto = this.toMessageDto(scopeId, archive, msg);
+    if (opts.term) {
+      const hay = `${dto.speaker}\n${dto.text}\n${dto.assets.map(a => a.name).join(' ')}`.toLowerCase();
+      if (!hay.includes(opts.term)) return undefined;
+    }
+    return dto;
+  }
+
   searchMessages(
     scopeId: string,
     opts: {
@@ -896,21 +1083,14 @@ export class ChatContextStore {
     const matched: ChatMessageDto[] = [];
     let skip = opts.offset ?? 0;
     for (let i = upperIdx - 1; i >= 0; i--) {
-      const msg = archive.messages[i]!;
-      if (targetUserRef && msg.userRef !== targetUserRef) continue;
-      if (opts.afterTs !== undefined && msg.ts < opts.afterTs) continue;
-      if (opts.beforeTs !== undefined && msg.ts >= opts.beforeTs) continue;
-      if (kind === 'reply' && !msg.replyToMsgId) continue;
-      if (kind === 'image' || kind === 'file' || kind === 'forward') {
-        const hasKind = msg.assetRefs.some(ref => archive.assetByRef.get(ref)?.kind === kind);
-        if (!hasKind) continue;
-      }
-      if (kind === 'text' && msg.assetRefs.length > 0 && !msg.text.trim()) continue;
-      const dto = this.toMessageDto(scopeId, archive, msg);
-      if (term) {
-        const hay = `${dto.speaker}\n${dto.text}\n${dto.assets.map(a => a.name).join(' ')}`.toLowerCase();
-        if (!hay.includes(term)) continue;
-      }
+      const dto = this.matchMessageDto(scopeId, archive, archive.messages[i]!, {
+        targetUserRef,
+        afterTs: opts.afterTs,
+        beforeTs: opts.beforeTs,
+        kind,
+        term,
+      });
+      if (!dto) continue;
       if (skip > 0) {
         skip -= 1;
         continue;
@@ -921,6 +1101,147 @@ export class ChatContextStore {
 
     matched.reverse();
     return matched;
+  }
+
+  async searchMessagesAsync(
+    scopeId: string,
+    opts: {
+      readonly query?: string;
+      readonly user_ref?: string;
+      readonly kind?: 'all' | 'text' | 'image' | 'file' | 'forward' | 'reply';
+      readonly before_msg_ref?: string;
+      readonly limit?: number;
+      readonly afterTs?: number;
+      readonly beforeTs?: number;
+      readonly offset?: number;
+    } = {},
+  ): Promise<ChatMessageDto[]> {
+    this.seedFromAwarenessIfNeeded(scopeId);
+    await this.syncRecentOneBotHistoryIfNeeded(scopeId);
+    const archive = this.getArchive(scopeId);
+    if (opts.before_msg_ref && this.deps.onebot) {
+      const rawId = archive.mapper.resolveMessageId(opts.before_msg_ref.trim());
+      const target = archive.messageByRef.get(opts.before_msg_ref.trim());
+      const idx = target ? archive.messages.indexOf(target) : -1;
+      if (rawId && (idx === -1 || idx <= 1)) {
+        await this.fetchOneBotHistoryPage(scopeId, {
+          beforeRawMessageId: rawId,
+          count: ONEBOT_HISTORY_PAGE_SIZE,
+          signal: AbortSignal.timeout(3_000),
+        }).catch(() => []);
+      }
+    }
+    return this.searchMessages(scopeId, opts);
+  }
+
+  async searchMessagesFromOneBot(
+    scopeId: string,
+    opts: {
+      readonly query?: string;
+      readonly user_ref?: string;
+      readonly kind?: 'all' | 'text' | 'image' | 'file' | 'forward' | 'reply';
+      readonly before_msg_ref?: string;
+      readonly limit?: number;
+      readonly afterTs?: number;
+      readonly beforeTs?: number;
+      readonly offset?: number;
+      readonly maxPages?: number;
+    } = {},
+  ): Promise<{
+    readonly source: 'onebot';
+    readonly count: number;
+    readonly scanned: number;
+    readonly pages: number;
+    readonly hasMore: boolean;
+    readonly next_before_msg_ref?: string;
+    readonly messages: ChatMessageDto[];
+  }> {
+    if (!this.deps.onebot) {
+      throw new Error('当前 OneBot 连接不可用，无法实时查询 QQ 历史记录');
+    }
+    this.seedFromAwarenessIfNeeded(scopeId);
+    const archive = this.getArchive(scopeId);
+    const term = opts.query?.trim().toLowerCase() ?? '';
+    const targetUserRef = opts.user_ref?.trim();
+    const kind = opts.kind ?? 'all';
+    const limit = Math.max(1, Math.min(50, Math.trunc(opts.limit ?? 20)));
+    const maxPages = Math.max(1, Math.min(ONEBOT_HISTORY_MAX_PAGES, Math.trunc(opts.maxPages ?? ONEBOT_HISTORY_MAX_PAGES)));
+    let skip = Math.max(0, Math.trunc(opts.offset ?? 0));
+
+    let cursorRawId = opts.before_msg_ref
+      ? archive.mapper.resolveMessageId(opts.before_msg_ref.trim())
+      : undefined;
+    if (opts.before_msg_ref && !cursorRawId) {
+      throw new Error('消息游标无效');
+    }
+
+    const visitedRawIds = new Set<string>(cursorRawId ? [cursorRawId] : []);
+    const matched: ChatMessageDto[] = [];
+    const signal = AbortSignal.timeout(ONEBOT_HISTORY_TIMEOUT_MS);
+    let pages = 0;
+    let scanned = 0;
+    let exhausted = false;
+    let lastOldestRawId: string | undefined;
+
+    for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
+      const page = await this.fetchOneBotHistoryPage(scopeId, {
+        beforeRawMessageId: cursorRawId,
+        count: ONEBOT_HISTORY_PAGE_SIZE,
+        signal,
+      });
+      const fresh = page.filter(msg => !msg.rawMessageId || !visitedRawIds.has(msg.rawMessageId));
+      if (fresh.length === 0) {
+        exhausted = true;
+        break;
+      }
+      for (const msg of fresh) {
+        if (msg.rawMessageId) visitedRawIds.add(msg.rawMessageId);
+      }
+      pages += 1;
+      scanned += fresh.length;
+
+      for (let i = fresh.length - 1; i >= 0; i--) {
+        const dto = this.matchMessageDto(scopeId, archive, fresh[i]!, {
+          targetUserRef,
+          afterTs: opts.afterTs,
+          beforeTs: opts.beforeTs,
+          kind,
+          term,
+        });
+        if (!dto) continue;
+        if (skip > 0) {
+          skip -= 1;
+          continue;
+        }
+        matched.push(dto);
+        if (matched.length >= limit) break;
+      }
+
+      const oldestFresh = fresh[0];
+      lastOldestRawId = oldestFresh?.rawMessageId;
+      if (matched.length >= limit) break;
+      if (opts.afterTs !== undefined && oldestFresh && oldestFresh.ts < opts.afterTs) {
+        exhausted = true;
+        break;
+      }
+      if (!lastOldestRawId || page.length < 2) {
+        exhausted = true;
+        break;
+      }
+      cursorRawId = lastOldestRawId;
+    }
+
+    matched.reverse();
+    const nextBeforeRef = !exhausted && lastOldestRawId ? archive.mapper.toMsgRef(lastOldestRawId) : undefined;
+    return {
+      source: 'onebot',
+      count: matched.length,
+      scanned,
+      pages,
+      hasMore: !exhausted && Boolean(nextBeforeRef),
+      ...(nextBeforeRef ? { next_before_msg_ref: nextBeforeRef } : {}),
+      messages: matched,
+    };
   }
 
   getMessage(
@@ -977,6 +1298,8 @@ export class ChatContextStore {
     const archive = this.getArchive(scopeId);
     if (this.deps.awareness && /^\d+$/u.test(scopeId)) {
       await this.deps.awareness.roster.ensureFresh(scopeId, false).catch(() => {});
+    } else if (scopeId.startsWith('private:') && archive.messages.length === 0) {
+      await this.syncRecentOneBotHistoryIfNeeded(scopeId);
     }
 
     const roster = this.deps.awareness?.roster.getRoster(scopeId);
@@ -1078,6 +1401,7 @@ export class ChatContextStore {
     this.seedFromAwarenessIfNeeded(scopeId);
     const archive = this.getArchive(scopeId);
     const kind = opts.kind ?? 'all';
+    await this.syncRecentOneBotHistoryIfNeeded(scopeId);
     if (kind === 'all' || kind === 'file') {
       await this.refreshGroupRootFilesIfNeeded(scopeId, archive);
     }
