@@ -80,6 +80,9 @@ test('opaque handles persist across restart and ACP prompt sections, old workspa
     assert.equal(store.listOpaqueUsers(scope).length, 2);
     assert.equal(mapper.sanitizeText(`何言(${first})(u1)`), '何言(u1)');
     assert.equal(mapper.sanitizeText(`16${first}0 ${numbers}`), `16${first}0 ${numbers}`);
+    // Short stray numeric IDs (<5 digits) must never corrupt timestamps or "20～40" prompt guidance
+    mapper.registerSensitiveUserIds(['20', '36']);
+    assert.equal(mapper.sanitizeText('[03:44:20] 通常 20～40 字，戳一戳 0 次'), '[03:44:20] 通常 20～40 字，戳一戳 0 次');
     const archiveRef = mapper.toMsgRef('source-archive-msg');
     assert.equal(mapper.sanitizeText('原文 source-archive-msg.'), `原文 ${archiveRef}.`);
 

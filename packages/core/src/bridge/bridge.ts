@@ -948,7 +948,7 @@ export class AcpBridge {
         scopeId: params.scopeId,
         text: joined,
         cfg: hlCfg,
-        allowDestructiveTransforms: true,
+        allowDestructiveTransforms: false,
       });
       if (processedParts.length > 1) {
         let firstMsgId: string | undefined;

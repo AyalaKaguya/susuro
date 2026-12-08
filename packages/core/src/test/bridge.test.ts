@@ -81,7 +81,8 @@ test('group turns include nearby messages already delivered to the primary sessi
   const options = { includeSystem: false, fullSnapshot: false };
   const { prompt } = buffer.formatInboundPrompt(question, options);
   const [context, trigger] = prompt.split('[当前触发消息 - 当前群聊]');
-  assert.match(prompt, /\[群聊消息拆分\].*20～40 字/su);
+  assert.match(prompt, /\[群聊回复计划\].*20～40 字/su);
+  assert.match(prompt, /当前对话混乱度: 低/u);
   assert.ok(context?.includes('[本轮上下文判断]'));
   assert.ok(context?.includes('[近期会话上下文 - 当前群聊]'));
   for (const text of [...delivered, latestDiscussion]) {
@@ -96,7 +97,7 @@ test('group turns include nearby messages already delivered to the primary sessi
     ...options,
     humanlike: { enabled: true },
   }).prompt;
-  assert.match(quoted, /\[群聊消息拆分\].*20～40 字/su);
+  assert.match(quoted, /\[群聊回复计划\].*20～40 字/su);
   assert.match(quoted, /引用原消息 .*VR 头显选购和体验/u);
 
   const continued = buffer.formatAsyncContinuation({
@@ -106,7 +107,7 @@ test('group turns include nearby messages already delivered to the primary sessi
     outputText: '',
     missedSinceDetach: [],
   }, false);
-  assert.match(continued, /\[群聊消息拆分\].*20～40 字/su);
+  assert.match(continued, /\[群聊回复计划\].*20～40 字/su);
 });
 
 test('private turns retain incremental history in a reused session', () => {
@@ -123,7 +124,7 @@ test('private turns retain incremental history in a reused session', () => {
   assert.ok(prompt.includes(latest.text));
   assert.ok(!prompt.includes(earlier.text));
   assert.ok(!prompt.includes('[本轮上下文判断]'));
-  assert.ok(!prompt.includes('[群聊消息拆分]'));
+  assert.ok(!prompt.includes('[群聊回复计划]'));
 });
 
 test('buildSanitizedCodexConfig preserves provider and strips desktop plugins/hooks/MCPs', () => {
@@ -750,4 +751,76 @@ test('ConversationLoop shows and clears pending reaction on slow wake-word work 
   assert.equal(reactions.length, 4);
 
   await loop.stop();
+});
+
+test('ContextBuffer detects group chaos and adapts reply_to_msg_ref plan on interleaved and concurrent turns', () => {
+  const scopeId = '100000001';
+  const baseTs = Date.now();
+  const mapper = new OpaqueIdMapper(scopeId, 100000005);
+  const buffer = new ContextBuffer(scopeId, 100000005, makeConfig().bridge, mapper);
+
+  // 1. Calm single-line turn -> low chaos, default leave reply_to_msg_ref empty
+  const calmMsg = makeInbound({
+    groupId: scopeId,
+    userId: 100000004,
+    messageId: '301',
+    text: '@Susuro 今天天气怎么样',
+    directText: '今天天气怎么样',
+    isAtBot: true,
+    ts: baseTs,
+  });
+  buffer.appendUser(calmMsg, '群友A');
+  const calmPrompt = buffer.formatInboundPrompt(calmMsg, { includeSystem: false, fullSnapshot: false }).prompt;
+  assert.match(calmPrompt, /当前对话混乱度: 低/u);
+  assert.match(calmPrompt, /触发后插队 0 条.*1 人发言 \/ 1 人向你提问/u);
+  assert.match(calmPrompt, /日常接话默认不填 reply_to_msg_ref/u);
+
+  // 2. Intervening messages + another user concurrently @-ing the bot -> high chaos, requires reply_to_msg_ref & compact/bundle plan
+  const cutIn1 = makeInbound({
+    groupId: scopeId,
+    userId: 100000008,
+    messageId: '302',
+    text: '@Susuro 总结一下我的发言',
+    directText: '总结一下我的发言',
+    isAtBot: true,
+    ts: baseTs + 2_000,
+  });
+  const cutIn2 = makeInbound({
+    groupId: scopeId,
+    userId: 100000009,
+    messageId: '303',
+    text: '哈哈我也刚想问',
+    directText: '哈哈我也刚想问',
+    mentionedUserIds: [],
+    isAtBot: false,
+    ts: baseTs + 3_000,
+  });
+  buffer.appendUser(cutIn1, '群友B');
+  buffer.appendUser(cutIn2, '群友C');
+
+  const chaoticPrompt = buffer.formatInboundPrompt(calmMsg, { includeSystem: false, fullSnapshot: false }).prompt;
+  const calmMsgRef = mapper.toMsgRef('301');
+  assert.match(chaoticPrompt, /当前对话混乱度: 高/u);
+  assert.match(chaoticPrompt, /触发后插队 2 条.*3 人发言 \/ 2 人向你提问/u);
+  assert.match(chaoticPrompt, new RegExp(`首条 send_message 必须填写 reply_to_msg_ref="${calmMsgRef}"`, 'u'));
+  assert.match(chaoticPrompt, /send_forward_bundle/u);
+
+  // 3. Async continuation with missed messages since detach -> explicitly enforces reply_to_msg_ref
+  const asyncPrompt = buffer.formatAsyncContinuation({
+    taskId: 'T9',
+    triggerInbound: calmMsg,
+    toolCalls: [],
+    outputText: '查到了',
+    missedSinceDetach: [{
+      seq: 99,
+      messageId: '302',
+      userId: 100000008,
+      displayName: '群友B',
+      role: 'user',
+      text: '插队消息',
+      ts: baseTs + 2_000,
+    }],
+  }, false);
+  assert.match(asyncPrompt, /\[群聊回复计划\]/u);
+  assert.match(asyncPrompt, new RegExp(`新增 1 条消息，首条 send_message 必须填写 reply_to_msg_ref="${calmMsgRef}"`, 'u'));
 });

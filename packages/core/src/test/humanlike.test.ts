@@ -233,7 +233,40 @@ test('postprocess removes AI phrasing and trailing periods while protecting URLs
     effort: 'L3',
     rng: createSeededRng('pp-url'),
   });
-  assert.ok(codeParts.join(' ').includes('https://example.com/a_b_c'));
+  assert.match(codeParts.join(' '), /https:\/\/example\.com\/a_b_c/u);
+
+  // Regression: comma-containing clauses must NEVER be split mid-sentence with a dangling comma
+  const commaParts = postprocessReplyText('你今天就两件事：喊冷，然后被 Susuro 那张密密麻麻的图谱看懵了。', {
+    config: cfg,
+    style: { ...STYLE_PROFILES.hyper_talker, splitProb: 1 },
+    effort: 'L3',
+    rng: createSeededRng('pp-comma'),
+  });
+  assert.equal(commaParts.length, 1);
+  assert.equal(commaParts[0]!.endsWith('，'), false);
+  assert.ok(commaParts[0]!.includes('喊冷，然后被 Susuro'));
+
+  // Regression: complete sentences may split on sentence-ending punctuation without ASCII space noise
+  const twoSentenceParts = postprocessReplyText('DP-VR 延迟已经好了，这个不用担心。另外你发现服务端抢占了采集卡。', {
+    config: cfg,
+    style: { ...STYLE_PROFILES.hyper_talker, splitProb: 1 },
+    effort: 'L3',
+    rng: createSeededRng('pp-two-sentences'),
+  });
+  assert.equal(twoSentenceParts.length, 2);
+  assert.equal(twoSentenceParts[0], 'DP-VR 延迟已经好了，这个不用担心');
+  assert.equal(twoSentenceParts[1], '另外你发现服务端抢占了采集卡');
+
+  // Regression: bridge MCP send_message calls set allowDestructiveTransforms=false, never splitting or injecting typos
+  const mcpParts = postprocessReplyText('你也聊了 MiniMax M4 怎么用 SSD 读 KV 缓存，还说它比 Kimi 便宜。', {
+    config: { ...cfg, typoRate: 0.1 },
+    style: { ...STYLE_PROFILES.hyper_talker, splitProb: 1 },
+    effort: 'L3',
+    rng: createSeededRng('pp-mcp'),
+    allowDestructiveTransforms: false,
+  });
+  assert.equal(mcpParts.length, 1);
+  assert.equal(mcpParts[0], '你也聊了 MiniMax M4 怎么用 SSD 读 KV 缓存，还说它比 Kimi 便宜');
 });
 
 test('dynamic few-shot strictly redacts all real QQ numbers via OpaqueIdMapper', () => {

@@ -647,13 +647,13 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'send_message',
-    description: `向当前会话发送一条消息。单条纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝。${GROUP_SHORT_REPLY_GUIDANCE} 全程使用纯文本，Markdown 会被自动清理。除非群友明确要求，否则不要主动发送链接。日常聊天默认不填 reply_to_msg_ref。决定保持沉默时，直接结束本轮。`,
+    description: `向当前会话发送一条消息。单条纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝。${GROUP_SHORT_REPLY_GUIDANCE} 全程使用纯文本，Markdown 会被自动清理。除非群友明确要求，否则不要主动发送链接。群内安静紧跟时默认不填 reply_to_msg_ref；有插话、多人并发发言/提问或回指较早消息时，首条必须填 reply_to_msg_ref 消歧。决定保持沉默时，直接结束本轮。`,
     annotations: OUTBOUND_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       required: ['segments'],
       properties: {
-        reply_to_msg_ref: { type: 'string', description: '可选，仅在确需引用某条特定消息时填写 msg_ref；日常连续聊天请留空' },
+        reply_to_msg_ref: { type: 'string', description: '可选，填写目标消息的 msg_ref。安静单线紧跟时留空；若触发消息后已有插话、多人并发发言/提问或回指较早消息，首条回复必须填写以明确回复对象' },
         segments: {
           type: 'array',
           minItems: 1,
@@ -679,7 +679,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'send_forward_bundle',
-    description: '将需要整组阅读的长文、代码或已有 msg_ref 打包成合并转发，最多 30 个节点。普通群聊里的几个要点用 send_message 分条发送。同样禁止使用 Markdown 符号（将自动清理为纯文本）且非明确需求不要主动附带链接。',
+    description: '将需要整组阅读的长文、多要点总结/发言梳理、代码或已有 msg_ref 打包成合并转发，最多 30 个节点。安静单线聊天的 2~3 个短要点可用 send_message 分条发送；多人并发/较乱群聊中的多要点总结优先发 1 条带引用导语再打包发送。同样禁止使用 Markdown 符号（将自动清理为纯文本）且非明确需求不要主动附带链接。',
     annotations: OUTBOUND_ANNOTATIONS,
     inputSchema: {
       type: 'object',

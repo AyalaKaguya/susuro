@@ -23,7 +23,18 @@ const HUMANLIKE_STYLE_GUIDANCE = [
   '3. 顺着群友语境和自己的当前状态直接接话，不要用客服腔。',
 ].join('\n');
 
-const GROUP_MESSAGE_STYLE = `[群聊消息拆分]\n${GROUP_SHORT_REPLY_GUIDANCE} 需要整组阅读的内容可用 send_forward_bundle，完整代码或文档可用 send_file。`;
+const GROUP_CHAOS_WINDOW_MS = 180_000;
+
+export type GroupChaosLevel = 'calm' | 'mixed' | 'chaotic';
+
+export interface GroupChaosAnalysis {
+  readonly level: GroupChaosLevel;
+  readonly interveningCount: number;
+  readonly interveningSpeakers: number;
+  readonly recentHumanSpeakers: number;
+  readonly recentBotDirectedSpeakers: number;
+  readonly shouldQuoteTrigger: boolean;
+}
 
 const GROUP_CONTEXT_LOOKBACK = 8;
 const GROUP_CONTEXT_GUIDANCE = [
@@ -64,6 +75,7 @@ export interface ContextMessage {
   readonly text: string;
   readonly ts: number;
   readonly replyToMsgId?: string;
+  readonly directedAtBot?: boolean;
 }
 
 export interface AsyncContinuationInput {
@@ -119,6 +131,11 @@ export class ContextBuffer {
   }
 
   appendUser(inbound: QQInbound, displayName?: string): ContextMessage {
+    const directedAtBot = Boolean(
+      inbound.isAtBot
+      || inbound.mentionedUserIds.includes(this.botId)
+      || (inbound.replyToMsgId && this.findByMessageId(inbound.replyToMsgId)?.role === 'assistant'),
+    );
     return this.push({
       messageId: inbound.messageId,
       userId: inbound.userId,
@@ -127,6 +144,7 @@ export class ContextBuffer {
       text: inbound.text,
       ts: inbound.ts,
       replyToMsgId: inbound.replyToMsgId,
+      directedAtBot,
     });
   }
 
@@ -186,6 +204,67 @@ export class ContextBuffer {
       if (this.messages[i]!.messageId === messageId) return this.messages[i];
     }
     return undefined;
+  }
+
+  private analyzeGroupChaos(inbound: QQInbound): GroupChaosAnalysis {
+    const triggerMsg = inbound.messageId ? this.findByMessageId(inbound.messageId) : undefined;
+    const intervening = triggerMsg
+      ? this.messages.filter(m => m.seq > triggerMsg.seq)
+      : this.messages.filter(m => m.ts > inbound.ts && (!inbound.messageId || m.messageId !== inbound.messageId));
+    const interveningCount = intervening.length;
+    const interveningSpeakers = new Set(intervening.filter(m => m.role === 'user').map(m => m.userId)).size;
+
+    const cutoffTs = inbound.ts - GROUP_CHAOS_WINDOW_MS;
+    const recentWindow = this.messages.slice(-GROUP_CONTEXT_LOOKBACK).filter(m => m.ts >= cutoffTs);
+    const humanSpeakers = new Set<number>([inbound.userId]);
+    const botDirectedSpeakers = new Set<number>();
+    const triggerDirected = Boolean(
+      inbound.isAtBot
+      || inbound.mentionedUserIds.includes(this.botId)
+      || (inbound.replyToMsgId && this.findByMessageId(inbound.replyToMsgId)?.role === 'assistant'),
+    );
+    if (triggerDirected) botDirectedSpeakers.add(inbound.userId);
+
+    for (const msg of recentWindow) {
+      if (msg.role !== 'user') continue;
+      humanSpeakers.add(msg.userId);
+      if (msg.directedAtBot) botDirectedSpeakers.add(msg.userId);
+    }
+
+    const recentHumanSpeakers = humanSpeakers.size;
+    const recentBotDirectedSpeakers = botDirectedSpeakers.size;
+    const level: GroupChaosLevel = (interveningCount >= 2 || recentBotDirectedSpeakers >= 2 || recentHumanSpeakers >= 4)
+      ? 'chaotic'
+      : (interveningCount >= 1 || recentHumanSpeakers >= 3)
+        ? 'mixed'
+        : 'calm';
+
+    return {
+      level,
+      interveningCount,
+      interveningSpeakers,
+      recentHumanSpeakers,
+      recentBotDirectedSpeakers,
+      shouldQuoteTrigger: level !== 'calm',
+    };
+  }
+
+  private buildGroupReplyPlanSection(inbound: QQInbound, msgRef?: string): string {
+    const chaos = this.analyzeGroupChaos(inbound);
+    const levelLabel = chaos.level === 'chaotic'
+      ? '高（多人并发或明显插话）'
+      : chaos.level === 'mixed'
+        ? '中（存在插话或多人切换）'
+        : '低（单线安静）';
+    const anchorLine = chaos.shouldQuoteTrigger
+      ? `锚定建议: 当前存在插话或多人并发，首条 send_message 必须填写 reply_to_msg_ref="${msgRef ?? '当前消息句柄'}"（必要时配合 at 段点名提问者）以明确回复对象；请收敛为 1～2 条紧凑回复，若需总结多条要点请发 1 条带引用结论再配合 send_forward_bundle，避免多条零散消息被刷屏打断。`
+      : '锚定建议: 当前单线安静、紧接触发消息，日常接话默认不填 reply_to_msg_ref；仅在回指较早消息或转交他人时再引用。';
+    return [
+      '[群聊回复计划]',
+      `当前对话混乱度: ${levelLabel}（触发后插队 ${chaos.interveningCount} 条，近 3 分钟 ${chaos.recentHumanSpeakers} 人发言 / ${chaos.recentBotDirectedSpeakers} 人向你提问）`,
+      anchorLine,
+      `${GROUP_SHORT_REPLY_GUIDANCE} 需要整组阅读的内容可用 send_forward_bundle，完整代码或文档可用 send_file。`,
+    ].join('\n');
   }
 
   private formatLine(msg: ContextMessage, botDisplayName?: string): string {
@@ -318,7 +397,7 @@ export class ContextBuffer {
       sections.push(`[系统指令]\n${systemLines.join('\n')}`);
     }
     if (!this.scopeId.startsWith('private:')) {
-      sections.push(GROUP_MESSAGE_STYLE);
+      sections.push(this.buildGroupReplyPlanSection(inbound, msgRef));
     }
     if (hl?.stateFacts) {
       sections.push(`[当前状态]\n${this.sanitize(hl.stateFacts)}`);
@@ -461,7 +540,18 @@ export class ContextBuffer {
       sections.push(`[系统指令]\n${this.config.systemPrompt}`);
     }
     if (!this.scopeId.startsWith('private:')) {
-      sections.push(GROUP_MESSAGE_STYLE);
+      const triggerMsgRef = input.triggerInbound.messageId && this.mapper
+        ? this.mapper.toMsgRef(input.triggerInbound.messageId)
+        : undefined;
+      if (input.missedSinceDetach.length > 0) {
+        sections.push([
+          '[群聊回复计划]',
+          `当前后台任务等待期间群内已新增 ${input.missedSinceDetach.length} 条消息，首条 send_message 必须填写 reply_to_msg_ref${triggerMsgRef ? `="${triggerMsgRef}"` : ''} 指向原触发消息以消歧；请收敛为 1～2 条紧凑回复，多要点长总结优先发 1 条带引用导语配合 send_forward_bundle。`,
+          `${GROUP_SHORT_REPLY_GUIDANCE} 需要整组阅读的内容可用 send_forward_bundle，完整代码或文档可用 send_file。`,
+        ].join('\n'));
+      } else {
+        sections.push(this.buildGroupReplyPlanSection(input.triggerInbound, triggerMsgRef));
+      }
     }
     appendWakeContext(sections, input.triggerInbound, input.wakeWord, input.nameMention);
 

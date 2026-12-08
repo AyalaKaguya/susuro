@@ -35,24 +35,33 @@ function softTruncate(text: string, maxChars: number): string {
 function splitNaturalChunks(text: string, splitProb: number, rng: SeededRng): string[] {
   const clean = text.trim();
   if (!clean) return [];
-  if (clean.length < 18 || clean.includes('\n') || /https?:\/\//iu.test(clean)) return [clean];
+  if (clean.length < 32 || clean.includes('\n') || /https?:\/\//iu.test(clean)) return [clean];
   if (rng() > splitProb) return [clean];
 
+  // Never split mid-sentence on commas or colons; split strictly at complete sentence boundaries.
   const parts = clean
-    .split(/(?<=[？?！!。；;])\s*|(?<=[，,])(?=.{6,})/u)
+    .split(/(?<=[？?！!。；;])\s*/u)
     .map(part => part.trim())
     .filter(Boolean);
 
   if (parts.length <= 1) return [clean];
+  const joinPieces = (prev: string, next: string): string => {
+    const endsWithCjk = /[\p{Script=Han}。！？；，：]/u.test(prev.slice(-1));
+    return endsWithCjk ? `${prev}${next}` : `${prev} ${next}`;
+  };
+
   const merged: string[] = [];
   for (const part of parts) {
-    if (merged.length >= 2 || (merged.length > 0 && part.length < 4)) {
-      merged[merged.length - 1] = `${merged[merged.length - 1]} ${part}`.trim();
+    if (merged.length >= 2 || (merged.length > 0 && part.length < 8)) {
+      merged[merged.length - 1] = joinPieces(merged[merged.length - 1]!, part).trim();
     } else {
       merged.push(part);
     }
   }
-  return merged.length > 0 ? merged : [clean];
+  if (merged.length <= 1 || merged.some(chunk => chunk.length < 8)) {
+    return [clean];
+  }
+  return merged;
 }
 
 function maybeInjectTypo(text: string, rate: number, rng: SeededRng): string {
@@ -105,7 +114,7 @@ export function postprocessReplyText(raw: string, options: PostprocessOptions): 
   }
 
   if (options.config.stripTrailingPeriod && options.style.stripTrailingPeriod && !out.endsWith('...') && !out.endsWith('。。。')) {
-    out = out.replace(/。+$/u, '').trim();
+    out = out.replace(/[。；]+$/u, '').trim();
   }
 
   if (destructive) {
@@ -119,7 +128,7 @@ export function postprocessReplyText(raw: string, options: PostprocessOptions): 
 
   return chunks
     .map(chunk => options.config.stripTrailingPeriod && options.style.stripTrailingPeriod
-      ? chunk.replace(/。+$/u, '').trim()
+      ? chunk.replace(/[。；]+$/u, '').trim()
       : chunk.trim())
     .filter(Boolean);
 }

@@ -17,6 +17,7 @@ import {
 import { AwarenessEngine } from '../infra/awareness/engine.js';
 import { ConfigService } from '../infra/config/service.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
+import { HumanlikeEngine } from '../infra/humanlike/engine.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
 import type { OneBotClient, OneBotQueryAction, QQActionResult } from '../onebot/client.js';
@@ -272,8 +273,10 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
     try {
       // Prompt contains rules and converted group_prompt without raw QQ IDs
       assert.ok(capturedPrompt.includes('[回复规则]'));
+      assert.ok(capturedPrompt.includes('[群聊回复计划]'));
       assert.ok(capturedPrompt.includes('不得超过 100 字'));
       assert.match(sendToolDescription ?? '', /20～40 字.*分别调用一次 send_message/u);
+      assert.match(sendToolDescription ?? '', /reply_to_msg_ref/u);
       assert.ok(capturedPrompt.includes('严禁使用任何 Markdown 符号'));
       assert.ok(capturedPrompt.includes('严禁主动发送链接'));
       assert.ok(capturedPrompt.includes('[群聊特定提示词]'));
@@ -489,6 +492,129 @@ test('write_workspace_file supports strict base64 binary payloads and send_messa
       }
     } finally {
       await bridge.stop();
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AcpBridge preserves comma clauses in MCP send_message even when humanlike postprocessing is enabled', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-hl-no-split-'));
+  try {
+    const tomlPath = path.join(tmpDir, 'susuro.toml');
+    await writeFile(
+      tomlPath,
+      `
+[humanlike]
+enabled = true
+postprocess_enabled = true
+strip_trailing_period = true
+typo_rate = 0
+`,
+      'utf8',
+    );
+    const cfgSvc = new ConfigService({
+      baseDir: tmpDir,
+      configPath: tomlPath,
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+      },
+    });
+    const onebot = new MockOneBot();
+    const firewall = new FirewallEngine(cfgSvc);
+    const awareness = new AwarenessEngine(cfgSvc, onebot as unknown as OneBotClient, {
+      storageDir: path.join(tmpDir, 'awareness'),
+    });
+    const perm = new PermissionEngine(cfgSvc);
+    const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
+    const humanlike = new HumanlikeEngine({
+      stateDir: path.join(tmpDir, 'humanlike'),
+      auditDir: path.join(tmpDir, 'audit'),
+      awareness,
+    });
+
+    let sendRes: Record<string, unknown> | undefined;
+    let bridge: AcpBridge | undefined;
+    let mcpUrl = '';
+    let mcpHeaders: Record<string, string> = {};
+
+    const mockAcp: AcpDriver = {
+      async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        const srv = options?.mcpServers?.[0];
+        if (srv) {
+          mcpUrl = srv.url;
+          mcpHeaders = Object.fromEntries(srv.headers.map(h => [h.name, h.value]));
+        }
+        return { sessionId: 'sess-hl-no-split' };
+      },
+      async promptSession(): Promise<AcpPromptResult> {
+        sendRes = await invokeMcp(mcpUrl, mcpHeaders, 'tools/call', {
+          name: 'send_message',
+          arguments: {
+            segments: [{ type: 'text', text: '你今天就两件事：喊冷，然后被 Susuro 那张密密麻麻的图谱看懵了。' }],
+          },
+        }, bridge?.chatMcp);
+        return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession() {},
+      async closeSession() {},
+      async stop() {},
+    };
+
+    bridge = new AcpBridge(
+      cfgSvc,
+      onebot as unknown as OneBotClient,
+      mockAcp,
+      awareness,
+      perm,
+      sandbox,
+      firewall,
+      async () => {},
+      humanlike,
+    );
+    bridge.start();
+
+    const parsed = parseMessageContent('[CQ:at,qq=100000005] 总结下今天', 100000005);
+    onebot.emit('inbound', {
+      kind: 'message',
+      groupId: '100000001',
+      userId: 20001,
+      botId: 100000005,
+      messageId: '9501',
+      segments: [{ type: 'at', data: { qq: '100000005' } }, { type: 'text', data: { text: ' 总结下今天' } }],
+      text: parsed.text,
+      directText: parsed.directText,
+      mentionedUserIds: [100000005],
+      isAtBot: true,
+      hasForward: false,
+      imageCount: 0,
+      faceIds: [],
+      ts: Date.now(),
+      trust: 'NORMAL',
+    });
+
+    for (let i = 0; i < 60; i++) {
+      const st = bridge.getLoopStatus('100000001');
+      if (st.turnCount >= 1 && !st.busy) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+
+    try {
+      const result = sendRes?.result as { isError?: boolean };
+      assert.equal(result?.isError, false);
+      assert.equal(onebot.sent.length, 1);
+      const sent = onebot.sent[0]!.action;
+      assert.equal(sent.action, 'send_group_msg');
+      if (sent.action === 'send_group_msg') {
+        assert.deepEqual(sent.params.message, [
+          { type: 'text', data: { text: '你今天就两件事：喊冷，然后被 Susuro 那张密密麻麻的图谱看懵了' } },
+        ]);
+      }
+    } finally {
+      await bridge.stop();
+      await humanlike.flush();
     }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });

@@ -671,9 +671,10 @@ export const DEFAULT_READONLY_TOOLS: readonly string[] = Object.freeze([
 ]);
 
 const SEND_MESSAGE_LIMITS = `2. send_message：单条纯文本硬性上限 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字（超过会被直接拒绝发送），单条最多 30 个 segments。`;
-const SEND_MESSAGE_QUOTE_GUIDANCE = '日常聊天默认不要填写 reply_to_msg_ref；仅在回指较早消息、多人并发消歧、或引用提问转交他人/其他机器人代答时才填写 reply_to_msg_ref 并附带 at 段。';
-const SEND_MESSAGE_GUIDANCE = `${SEND_MESSAGE_LIMITS}群聊按本轮回复规则，把多个要点拆成多条短消息依次发送。${SEND_MESSAGE_QUOTE_GUIDANCE}`;
-const FORWARD_BUNDLE_GUIDANCE = '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。';
+const SEND_MESSAGE_QUOTE_GUIDANCE_V1 = '日常聊天默认不要填写 reply_to_msg_ref；仅在回指较早消息、多人并发消歧、或引用提问转交他人/其他机器人代答时才填写 reply_to_msg_ref 并附带 at 段。';
+const SEND_MESSAGE_QUOTE_GUIDANCE = '群内安静单线紧跟时默认不填 reply_to_msg_ref；若触发后已有插话、多人并发发言/提问、回指较早消息或转交他人代答，首条必须填写 reply_to_msg_ref（必要时附带 at 段）消歧。';
+const SEND_MESSAGE_GUIDANCE = `${SEND_MESSAGE_LIMITS}先看本轮[群聊回复计划]的混乱度再决定发消息方式：安静单线可按完整语义拆成 2～3 条完整短句，有插话或多人并发时收敛为 1～2 条并引用消歧。${SEND_MESSAGE_QUOTE_GUIDANCE}`;
+const FORWARD_BUNDLE_GUIDANCE = '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、多人并发群聊中的多要点总结/发言梳理、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。';
 
 export const DEFAULT_SYSTEM_PROMPT = [
   '你是接入 QQ 会话的群聊助理 Susuro，用自然口语化的中文参与群聊（除非用户要求其他语言）。',
@@ -693,12 +694,19 @@ export const DEFAULT_SYSTEM_PROMPT = [
 ].join('\n');
 
 // The console can persist a verbatim copy of the built-in prompt in TOML.
-const LEGACY_SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
-  .replace(SEND_MESSAGE_GUIDANCE, `${SEND_MESSAGE_LIMITS}超出 100 字时优先精简为 100 字以内的短句；确实内容较多时可拆成 2~3 条短句分次发送（避免刷屏），或改用 send_forward_bundle。${SEND_MESSAGE_QUOTE_GUIDANCE}`)
-  .replace(FORWARD_BUNDLE_GUIDANCE, '3. send_forward_bundle（合并转发回复容器）：用于容纳超过 100 字的长说明、代码片段、多条对比或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。');
+const LEGACY_SEND_MESSAGE_GUIDANCE_V2 = `${SEND_MESSAGE_LIMITS}群聊按本轮回复规则，把多个要点拆成多条短消息依次发送。${SEND_MESSAGE_QUOTE_GUIDANCE_V1}`;
+const LEGACY_FORWARD_BUNDLE_GUIDANCE_V2 = '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。';
+const LEGACY_SYSTEM_PROMPTS = new Set([
+  DEFAULT_SYSTEM_PROMPT
+    .replace(SEND_MESSAGE_GUIDANCE, `${SEND_MESSAGE_LIMITS}超出 100 字时优先精简为 100 字以内的短句；确实内容较多时可拆成 2~3 条短句分次发送（避免刷屏），或改用 send_forward_bundle。${SEND_MESSAGE_QUOTE_GUIDANCE_V1}`)
+    .replace(FORWARD_BUNDLE_GUIDANCE, '3. send_forward_bundle（合并转发回复容器）：用于容纳超过 100 字的长说明、代码片段、多条对比或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。'),
+  DEFAULT_SYSTEM_PROMPT
+    .replace(SEND_MESSAGE_GUIDANCE, LEGACY_SEND_MESSAGE_GUIDANCE_V2)
+    .replace(FORWARD_BUNDLE_GUIDANCE, LEGACY_FORWARD_BUNDLE_GUIDANCE_V2),
+]);
 
 export function resolveBridgeSystemPrompt(persisted: string | undefined): string {
-  return persisted && persisted !== LEGACY_SYSTEM_PROMPT ? persisted : DEFAULT_SYSTEM_PROMPT;
+  return persisted && !LEGACY_SYSTEM_PROMPTS.has(persisted) ? persisted : DEFAULT_SYSTEM_PROMPT;
 }
 
 export const DEFAULT_ROLE_POLICIES: Readonly<Record<RoleName, RolePolicy>> = Object.freeze({

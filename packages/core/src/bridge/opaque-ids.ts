@@ -188,6 +188,8 @@ export class OpaqueIdMapper {
     // Preserve handles while matching whole digit runs, including signed OneBot message IDs.
     out = out.replace(/(?<!\d)-?\d+(?!\d)/gu, (id, offset: number, source: string) => {
       const digits = id.replace(/^-/u, '');
+      // Bare QQ / group / OneBot IDs are >= 5 digits; ignore short numbers like timestamps or "20～40".
+      if (digits.length < 5) return id;
       if (id === digits && /[uma]/u.test(source[offset - 1] ?? '') && (
         this.resolveMessageId(source.slice(offset - 1, offset + id.length)) !== undefined
         || this.resolveAssetKey(source.slice(offset - 1, offset + id.length)) !== undefined
