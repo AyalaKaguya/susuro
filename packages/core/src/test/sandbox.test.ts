@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import fs, { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -175,6 +176,72 @@ test('Sandbox defaults raise quota to 256 MiB / 500 files and weekly cleanup pru
     await assert.rejects(stat(freshInbox), { code: 'ENOENT' });
     await assert.rejects(stat(freshOutbox), { code: 'ENOENT' });
   } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('expired cleanup prunes empty ancestors and keeps a file written just before directory removal', async t => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-sbx-prune-'));
+  try {
+    const sandbox = new SandboxManager(() => makeSandboxConfig(tmpDir));
+    const scope = 'prune-test';
+    const { workspaceDir } = await sandbox.workspaces.ensureWorkspace(scope);
+    const parent = path.join(workspaceDir, 'parent');
+    const nested = path.join(parent, 'nested');
+    const racingDir = path.join(workspaceDir, 'racing');
+    const freshFile = path.join(racingDir, 'new.txt');
+    const expiredFile = path.join(nested, 'old.txt');
+    await mkdir(nested, { recursive: true });
+    await mkdir(racingDir);
+    await writeFile(expiredFile, 'old');
+    await utimes(expiredFile, new Date(0), new Date(0));
+
+    const rmdir = fs.rmdir;
+    t.mock.method(fs, 'rmdir', async (dir: Parameters<typeof rmdir>[0], options?: Parameters<typeof rmdir>[1]) => {
+      if (dir === racingDir) await writeFile(freshFile, 'new');
+      await rmdir(dir, options);
+    });
+    syncBuiltinESMExports();
+
+    assert.deepEqual(await sandbox.workspaces.cleanupExpiredFiles(scope), { removedFiles: 1, freedBytes: 3 });
+    await assert.rejects(stat(parent), { code: 'ENOENT' });
+    assert.equal(await readFile(freshFile, 'utf8'), 'new');
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('quota scanning tolerates a file or subdirectory disappearing mid-walk', async t => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-sbx-quota-'));
+  try {
+    const sandbox = new SandboxManager(() => makeSandboxConfig(tmpDir));
+    const scope = 'quota-test';
+    const { workspaceDir } = await sandbox.workspaces.ensureWorkspace(scope);
+    const vanishedDir = path.join(workspaceDir, 'vanished-dir');
+    const vanishedFile = path.join(workspaceDir, 'vanished.txt');
+    await mkdir(vanishedDir);
+    await writeFile(vanishedFile, 'old');
+    await writeFile(path.join(workspaceDir, 'kept.txt'), 'kept');
+
+    const lstat = fs.lstat;
+    t.mock.method(fs, 'lstat', (async entry => {
+      if (entry === vanishedFile) await rm(vanishedFile);
+      const result = await lstat(entry);
+      if (entry === vanishedDir) await fs.rmdir(vanishedDir);
+      return result;
+    }) as typeof lstat);
+    syncBuiltinESMExports();
+
+    const quota = await sandbox.workspaces.checkQuota(scope);
+    assert.equal(quota.fileCount, 1);
+    assert.equal(quota.totalBytes, 4);
+    await assert.rejects(stat(vanishedDir), { code: 'ENOENT' });
+    await assert.rejects(stat(vanishedFile), { code: 'ENOENT' });
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
     await rm(tmpDir, { recursive: true, force: true });
   }
 });

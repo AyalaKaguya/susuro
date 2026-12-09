@@ -1,3 +1,4 @@
+import { BlockList, isIP } from 'node:net';
 import type { MemberProfile } from '../infra/awareness/types.js';
 import { rasterImageMime } from '../infra/gateway/images.js';
 import { asRecord, numericId, positiveId, type QQSenderRole, type RecordData } from '../onebot/protocol.js';
@@ -6,6 +7,21 @@ export const MAX_QQ_AVATAR_BYTES = 2 * 1024 * 1024;
 const ALLOWED_QQ_MEDIA_HOST_RE = /(^|\.)(qq\.com|qq\.com\.cn|qpic\.cn|gtimg\.cn|qlogo\.cn)$/iu;
 const PLACEHOLDER_LOCATION_RE = /^(?:0+(?:-0+)*|未知|unknown|null|undefined|-)$/iu;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const NON_PUBLIC_MEDIA_HOST_RE = /(^|\.)(localhost|localdomain|local|internal|lan|home\.arpa)$/iu;
+const NON_PUBLIC_MEDIA_IPS = new BlockList();
+for (const [network, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+  ['203.0.113.0', 24], ['224.0.0.0', 3],
+] as const) {
+  NON_PUBLIC_MEDIA_IPS.addSubnet(network, prefix);
+}
+for (const [network, prefix] of [
+  ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20],
+] as const) {
+  NON_PUBLIC_MEDIA_IPS.addSubnet(network, prefix, 'ipv6');
+}
 
 export interface RawMemberLocation {
   readonly display: string;
@@ -113,6 +129,28 @@ function cleanText(value: unknown, maxLen: number): string | undefined {
   return trimmed ? trimmed.slice(0, maxLen) : undefined;
 }
 
+function firstCleanText(maxLen: number, ...values: unknown[]): string | undefined {
+  for (const value of values) {
+    const text = cleanText(value, maxLen);
+    if (text !== undefined) return text;
+  }
+  return undefined;
+}
+
+function firstValidAge(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    const age = positiveId(value);
+    if (age !== undefined && age < 200) return age;
+  }
+  return undefined;
+}
+
+function normalizeFlag(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  const num = numericId(value);
+  return num === undefined ? undefined : num !== 0;
+}
+
 function cleanScalarString(value: unknown, maxLen: number): string | undefined {
   if (typeof value === 'string') return cleanText(value, maxLen);
   if (typeof value === 'number' && Number.isFinite(value)) return String(value);
@@ -129,6 +167,14 @@ function toEpochMs(value: unknown): number | undefined {
   const num = numericId(value);
   if (num === undefined || num <= 0) return undefined;
   return num < 1_000_000_000_000 ? num * 1000 : num;
+}
+
+function firstEpochMs(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    const ms = toEpochMs(value);
+    if (ms !== undefined) return ms;
+  }
+  return undefined;
 }
 
 export function formatEpochClock(ms: number | undefined): string | undefined {
@@ -168,45 +214,49 @@ export function isAllowedQqMediaUrl(rawUrl: string | undefined): URL | undefined
   }
 }
 
+function isPublicMediaUrl(url: URL): boolean {
+  if (url.username || url.password) return false;
+  const hostname = url.hostname.replace(/\.$/u, '');
+  if (hostname.startsWith('[')) {
+    const ip = hostname.slice(1, -1);
+    // URL normalizes IPv6 literals. Allow global unicast and check mapped IPv4 against the same block list.
+    return /^(?:[23][0-9a-f]{3}:|::ffff:)/u.test(ip) && !NON_PUBLIC_MEDIA_IPS.check(ip, 'ipv6');
+  }
+  if (isIP(hostname) === 4) return !NON_PUBLIC_MEDIA_IPS.check(hostname);
+  return hostname.includes('.') && !NON_PUBLIC_MEDIA_HOST_RE.test(hostname);
+}
+
 /**
- * Downloads bounded binary content, validating QQ hosts and redirect targets when qqOnly is enabled.
+ * Downloads bounded binary content, validating the origin and each redirect target.
  */
 export async function downloadQqBoundedBytes(
   url: string,
   maxBytes: number,
   timeoutMs: number,
-  qqOnly = false,
+  qqOnly = true,
 ): Promise<{ buffer: Buffer; contentType?: string }> {
-  if (!isHttpUrl(url)) {
-    throw new Error('Only http/https media URLs are permitted');
-  }
-
-  let currentUrl = url;
-  if (qqOnly && !isAllowedQqMediaUrl(currentUrl)) {
-    throw new Error('Unsupported QQ media download host');
-  }
-
-  const deadline = Date.now() + timeoutMs;
+  let currentUrl = URL.parse(url);
+  const signal = AbortSignal.timeout(timeoutMs);
   let res: Response | undefined;
   for (let hop = 0; hop < 3; hop += 1) {
-    const remainingMs = Math.max(250, deadline - Date.now());
-    res = await fetch(currentUrl, {
-      redirect: qqOnly ? 'manual' : 'follow',
-      signal: AbortSignal.timeout(remainingMs),
+    if (!currentUrl || (currentUrl.protocol !== 'http:' && currentUrl.protocol !== 'https:')) {
+      throw new Error('Only http/https media URLs are permitted');
+    }
+    if (qqOnly ? !isAllowedQqMediaUrl(currentUrl.href) : !isPublicMediaUrl(currentUrl)) {
+      throw new Error(`Unsupported ${qqOnly ? 'QQ ' : ''}media ${hop === 0 ? 'download' : 'redirect'} host`);
+    }
+    res = await fetch(currentUrl.href, { redirect: 'manual', signal }).catch(() => {
+      throw new Error('Media download request failed');
     });
-    if (!qqOnly || !REDIRECT_STATUSES.has(res.status)) {
+    if (!REDIRECT_STATUSES.has(res.status)) {
       break;
     }
     const location = res.headers.get('location');
     await res.body?.cancel().catch(() => {});
     if (!location || hop === 2) {
-      throw new Error('QQ media redirect rejected');
+      throw new Error('Media redirect rejected');
     }
-    const resolved = new URL(location, currentUrl).toString();
-    if (!isAllowedQqMediaUrl(resolved)) {
-      throw new Error('Unsupported QQ media redirect host');
-    }
-    currentUrl = resolved;
+    currentUrl = URL.parse(location, currentUrl);
   }
 
   if (!res || !res.ok) {
@@ -385,33 +435,31 @@ export function normalizeRawMemberProfile(
   strangerRec?: RecordData,
   rosterMember?: MemberProfile,
 ): NormalizedMemberProfile {
-  const nickname = cleanText(memberRec?.nickname ?? memberRec?.nick, 64)
-    ?? cleanText(strangerRec?.nickname ?? strangerRec?.nick, 64)
-    ?? rosterMember?.nickname;
-  const card = cleanText(memberRec?.card, 64) ?? rosterMember?.card;
-  const roleRaw = memberRec?.role ?? rosterMember?.role;
+  const nickname = firstCleanText(64, memberRec?.nickname, memberRec?.nick, strangerRec?.nickname, strangerRec?.nick, rosterMember?.nickname);
+  const card = firstCleanText(64, memberRec?.card, rosterMember?.card);
+  const roleRaw = firstCleanText(16, memberRec?.role, rosterMember?.role);
   const role: QQSenderRole | undefined = roleRaw === 'owner' || roleRaw === 'admin' || roleRaw === 'member'
     ? roleRaw
     : undefined;
   const sex = normalizeSex(memberRec?.sex) ?? normalizeSex(strangerRec?.sex) ?? normalizeSex(rosterMember?.sex);
-  const rawAge = numericId(memberRec?.age) ?? numericId(strangerRec?.age) ?? rosterMember?.age;
-  const age = rawAge !== undefined && rawAge > 0 && rawAge < 200 ? rawAge : undefined;
+  const age = firstValidAge(memberRec?.age, strangerRec?.age, rosterMember?.age);
   const birthday = normalizeBirthday(strangerRec) ?? normalizeBirthday(memberRec);
-  const signature = cleanText(
-    strangerRec?.longNick ?? strangerRec?.long_nick ?? strangerRec?.sign ?? strangerRec?.signature
-      ?? memberRec?.longNick ?? memberRec?.long_nick ?? memberRec?.sign ?? memberRec?.signature,
+  const signature = firstCleanText(
     256,
+    strangerRec?.longNick, strangerRec?.long_nick, strangerRec?.sign, strangerRec?.signature,
+    memberRec?.longNick, memberRec?.long_nick, memberRec?.sign, memberRec?.signature,
   );
-  const rawQqLevel = numericId(strangerRec?.qqLevel ?? strangerRec?.qq_level ?? memberRec?.qqLevel ?? memberRec?.qq_level);
+  const rawQqLevel = numericId(strangerRec?.qqLevel) ?? numericId(strangerRec?.qq_level)
+    ?? numericId(memberRec?.qqLevel) ?? numericId(memberRec?.qq_level);
   const qqLevel = rawQqLevel !== undefined && rawQqLevel >= 0 ? rawQqLevel : undefined;
-  const groupLevel = cleanScalarString(memberRec?.level, 32) ?? rosterMember?.level;
-  const title = cleanText(memberRec?.title, 64) ?? rosterMember?.title;
+  const groupLevel = cleanScalarString(memberRec?.level, 32) ?? cleanScalarString(rosterMember?.level, 32);
+  const title = firstCleanText(64, memberRec?.title, rosterMember?.title);
   const titleExpireAtMs = toEpochMs(memberRec?.title_expire_time);
   const joinTimeMs = toEpochMs(memberRec?.join_time) ?? rosterMember?.joinTime;
   const lastSentTimeMs = toEpochMs(memberRec?.last_sent_time) ?? rosterMember?.lastSentTime;
   const shutUpUntilMs = toEpochMs(memberRec?.shut_up_timestamp);
   const location = extractMemberLocation(memberRec, strangerRec, rosterMember?.area);
-  const rawAvatar = cleanText(memberRec?.avatar ?? memberRec?.avatar_url ?? strangerRec?.avatar ?? strangerRec?.avatar_url, 2048);
+  const rawAvatar = firstCleanText(2048, memberRec?.avatar, memberRec?.avatar_url, strangerRec?.avatar, strangerRec?.avatar_url);
   const avatarUrl = isAllowedQqMediaUrl(rawAvatar)?.toString();
 
   return {
@@ -448,22 +496,14 @@ export function normalizeRawGroupInfo(
     readonly groupLevel?: number;
   },
 ): NormalizedGroupInfo {
-  const groupName = cleanText(detailRec?.group_name ?? infoRec?.group_name, 80) ?? rosterFallback?.groupName;
-  const memberCount = numericId(detailRec?.member_count ?? infoRec?.member_count) ?? rosterFallback?.memberCount;
-  const maxMemberCount = numericId(detailRec?.max_member_count ?? infoRec?.max_member_count) ?? rosterFallback?.maxMemberCount;
-  const groupMemo = cleanText(detailRec?.group_memo ?? infoRec?.group_memo, 1000) ?? rosterFallback?.groupMemo;
-  const groupCreateTimeMs = toEpochMs(detailRec?.group_create_time ?? infoRec?.group_create_time) ?? rosterFallback?.groupCreateTime;
-  const groupLevel = numericId(detailRec?.group_level ?? infoRec?.group_level) ?? rosterFallback?.groupLevel;
-  const rawShut = detailRec?.group_all_shut ?? infoRec?.group_all_shut;
-  const allShut = typeof rawShut === 'boolean'
-    ? rawShut
-    : numericId(rawShut) !== undefined
-      ? Number(rawShut) !== 0
-      : undefined;
-  const rawAvatar = cleanText(
-    detailRec?.avatar ?? detailRec?.group_avatar ?? infoRec?.avatar ?? infoRec?.group_avatar,
-    2048,
-  );
+  const groupName = firstCleanText(80, detailRec?.group_name, infoRec?.group_name, rosterFallback?.groupName);
+  const memberCount = numericId(detailRec?.member_count) ?? numericId(infoRec?.member_count) ?? rosterFallback?.memberCount;
+  const maxMemberCount = numericId(detailRec?.max_member_count) ?? numericId(infoRec?.max_member_count) ?? rosterFallback?.maxMemberCount;
+  const groupMemo = firstCleanText(1000, detailRec?.group_memo, infoRec?.group_memo, rosterFallback?.groupMemo);
+  const groupCreateTimeMs = firstEpochMs(detailRec?.group_create_time, infoRec?.group_create_time) ?? rosterFallback?.groupCreateTime;
+  const groupLevel = numericId(detailRec?.group_level) ?? numericId(infoRec?.group_level) ?? rosterFallback?.groupLevel;
+  const allShut = normalizeFlag(detailRec?.group_all_shut) ?? normalizeFlag(infoRec?.group_all_shut);
+  const rawAvatar = firstCleanText(2048, detailRec?.avatar, detailRec?.group_avatar, infoRec?.avatar, infoRec?.group_avatar);
   const avatarUrl = isAllowedQqMediaUrl(rawAvatar)?.toString();
 
   return {
@@ -493,18 +533,13 @@ export function normalizeRawGroupNotices(raw: unknown): NormalizedGroupNotice[] 
     const entry = asRecord(item);
     if (!entry) continue;
     const msg = asRecord(entry.message);
-    const text = cleanText(msg?.text ?? entry.text ?? entry.content, 500) ?? '';
+    const text = firstCleanText(500, msg?.text, entry.text, entry.content) ?? '';
     const images = Array.isArray(msg?.images) ? msg.images : Array.isArray(entry.images) ? entry.images : [];
     if (!text && images.length === 0) continue;
-    const noticeId = cleanScalarString(entry.notice_id ?? entry.id, 128);
-    const senderId = positiveId(entry.sender_id ?? entry.user_id ?? entry.uin);
-    const publishTimeMs = toEpochMs(entry.publish_time ?? entry.pub_time ?? entry.time);
-    const pinnedRaw = entry.pinned ?? entry.is_pinned;
-    const pinned = typeof pinnedRaw === 'boolean'
-      ? pinnedRaw
-      : numericId(pinnedRaw) !== undefined
-        ? Number(pinnedRaw) !== 0
-        : undefined;
+    const noticeId = cleanScalarString(entry.notice_id, 128) ?? cleanScalarString(entry.id, 128);
+    const senderId = positiveId(entry.sender_id) ?? positiveId(entry.user_id) ?? positiveId(entry.uin);
+    const publishTimeMs = firstEpochMs(entry.publish_time, entry.pub_time, entry.time);
+    const pinned = normalizeFlag(entry.pinned) ?? normalizeFlag(entry.is_pinned);
     out.push({
       ...(noticeId ? { noticeId } : {}),
       ...(senderId !== undefined ? { senderId } : {}),

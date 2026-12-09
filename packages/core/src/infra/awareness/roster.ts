@@ -166,11 +166,13 @@ export class GroupRosterCache {
       if (groupLevel !== undefined && groupLevel >= 0) entry.groupLevel = groupLevel;
     }
 
-    if (Array.isArray(rawMembers)) {
+    if (Array.isArray(rawMembers) && rawMembers.length > 0) {
+      const seenUids = new Set<number>();
       for (const item of rawMembers) {
         const rec = asRecord(item);
         const uid = positiveId(rec?.user_id);
         if (!uid) continue;
+        seenUids.add(uid);
         const prev = entry.members.get(uid);
         const role = rec?.role === 'owner' || rec?.role === 'admin' || rec?.role === 'member'
           ? rec.role
@@ -201,6 +203,9 @@ export class GroupRosterCache {
           lastSentTime,
           lastActiveAt: prev?.lastActiveAt,
         });
+      }
+      for (const uid of entry.members.keys()) {
+        if (!seenUids.has(uid)) entry.members.delete(uid);
       }
     }
 

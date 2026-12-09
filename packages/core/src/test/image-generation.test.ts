@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { execFile } from 'node:child_process';
+import childProcess, { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -34,7 +36,7 @@ import {
 } from '../infra/gateway/images.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
-import type { OneBotClient } from '../onebot/client.js';
+import { OneBotClient } from '../onebot/client.js';
 import { parseMessageContent, type QQAction, type QQInbound } from '../onebot/protocol.js';
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/hn8AAAAASUVORK5CYII=', 'base64');
@@ -541,6 +543,85 @@ test('multi-reference generate_image resolves user_avatar, chat_asset, and works
     await permission.audit.flush();
     globalThis.fetch = originalFetch;
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('merged reference labels pass through the image prompt firewall before any provider request', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'susuro-image-note-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const configPath = path.join(dir, 'susuro.toml');
+  await writeFile(configPath, [
+    '[gateway_models.providers.fixture]',
+    'name = "Image fixture"',
+    'base_url = "https://images.example.test"',
+    '[gateway_models.image_generation]',
+    'provider = "fixture"',
+    'model = "test-image"',
+    '[firewall]',
+    'enabled = true',
+    'inbound_enabled = true',
+    'prompt_injection_action = "block"',
+    'inbound_deny_patterns = ["blocked-label"]',
+  ].join('\n'));
+  const scopeId = String(1);
+  const config = new ConfigService({
+    baseDir: dir,
+    configPath,
+    env: { ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: String(2), QQ_GROUP_IDS: scopeId },
+  });
+  const onebot = new OneBotClient(config.get().qq);
+  const awareness = new AwarenessEngine(config, onebot);
+  const permission = new PermissionEngine(config);
+  const sandbox = new SandboxManager(() => config.get().sandbox);
+  const bridge = new AcpBridge(config, onebot, {
+    async createSession() { throw new Error('Unexpected ACP session'); },
+    async promptSession() { throw new Error('Unexpected ACP prompt'); },
+    async cancelSession() {},
+    async closeSession() {},
+    async stop() {},
+  }, awareness, permission, sandbox);
+  const actor = { scopeId, userId: 3, qqRole: 'member' as const };
+  const workspace = await sandbox.workspaces.ensureWorkspace(scopeId);
+  const images = await Promise.all(['a', 'b', 'c', 'd', 'e'].map(async name => {
+    const file = `ref-${name}.png`;
+    await writeFile(path.join(workspace.workspaceDir, file), png);
+    return { type: 'workspace_path' as const, path: file };
+  }));
+
+  t.mock.method(childProcess, 'spawn', () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true,
+    });
+    setImmediate(() => {
+      child.stdout.end(png);
+      child.emit('close', 0);
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  let providerPrompt = '';
+  const fetches = t.mock.method(globalThis, 'fetch', async (_url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (init?.body instanceof FormData) providerPrompt = String(init.body.get('prompt'));
+    return Response.json({ data: [{ b64_json: edited.toString('base64') }] });
+  });
+  const signal = AbortSignal.timeout(3000);
+  try {
+    await assert.rejects(bridge['generateImage'](actor, {
+      prompt: 'Draw a quiet forest',
+      referenceImages: [{ ...images[0]!, label: 'blocked-label' }, ...images.slice(1)],
+    }, signal), { message: '图片描述未通过会话防火墙' });
+    assert.equal(fetches.mock.callCount(), 0);
+
+    const saved = await bridge['generateImage'](actor, {
+      prompt: 'Draw a quiet forest', referenceImages: images,
+    }, signal);
+    assert.match(saved, /^outbox\//u);
+    assert.equal(fetches.mock.callCount(), 1);
+    assert.match(providerPrompt, /Draw a quiet forest[\s\S]+ref-a\.png/u);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await permission.audit.flush();
   }
 });
 

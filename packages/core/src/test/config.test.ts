@@ -6,6 +6,18 @@ import test from 'node:test';
 import { TomlConfigSchema } from '../infra/config/schema.js';
 import { ConfigService } from '../infra/config/service.js';
 
+test('workspace cleanup settings are global and rejected in group sandbox overrides', () => {
+  const cleanup = { cleanup_enabled: false, file_retention_days: 2, cleanup_interval_days: 3 };
+  const scope = String(1);
+  assert.ok(TomlConfigSchema.safeParse({
+    sandbox: cleanup,
+    groups: { [scope]: { sandbox: { max_workspace_files: 10 } } },
+  }).success);
+  for (const [key, value] of Object.entries(cleanup)) {
+    assert.equal(TomlConfigSchema.safeParse({ groups: { [scope]: { sandbox: { [key]: value } } } }).success, false, key);
+  }
+});
+
 test('ConfigService loads susuro.toml, applies env precedence, and merges per-group overrides', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-cfg-'));
   try {

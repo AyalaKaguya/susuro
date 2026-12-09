@@ -455,8 +455,11 @@ export class AcpBridge {
       signal.throwIfAborted();
       if (!this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
 
-      const sanitizedBasePrompt = this.contextStore.sanitizeText(scopeId, prompt);
-      const finalPrompt = packed.promptNote ? `${sanitizedBasePrompt}\n${packed.promptNote}` : sanitizedBasePrompt;
+      const filteredPrompt = packed.promptNote
+        ? this.firewall.filterDerivedText(scopeId, `${request.prompt}\n${packed.promptNote}`)
+        : prompt;
+      const finalPrompt = filteredPrompt && this.contextStore.sanitizeText(scopeId, filteredPrompt);
+      if (!finalPrompt?.trim()) throw new ImageGenerationError('图片描述未通过会话防火墙');
       const image = await requestGeneratedImage({ ...endpoint, model: selection.model }, {
         ...request,
         prompt: finalPrompt,

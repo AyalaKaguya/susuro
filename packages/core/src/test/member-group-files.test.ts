@@ -1,17 +1,24 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ChatContextStore } from '../bridge/chat-context-store.js';
 import { ChatMcpServer } from '../bridge/chat-mcp-server.js';
-import { fetchQqAvatarBytes } from '../bridge/qq-profile.js';
+import {
+  downloadQqBoundedBytes,
+  fetchQqAvatarBytes,
+  normalizeRawGroupInfo,
+  normalizeRawGroupNotices,
+  normalizeRawMemberProfile,
+} from '../bridge/qq-profile.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
+import { GroupRosterCache } from '../infra/awareness/roster.js';
 import { ConfigService } from '../infra/config/service.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
 import type { OneBotClient, OneBotQueryAction } from '../onebot/client.js';
-import type { RecordData } from '../onebot/protocol.js';
+import { parseMessageContent, type QQSegment, type RecordData } from '../onebot/protocol.js';
 
 const TINY_JPEG = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 217]);
 const TINY_PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
@@ -496,4 +503,252 @@ test('fetchQqAvatarBytes allows trusted qlogo redirects and blocks untrusted red
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+const testBot = 1;
+const testMember = 2;
+const testGroup = 3;
+const testScope = String(testGroup);
+
+function makeMediaSandbox(baseDir: string): SandboxManager {
+  const config = new ConfigService({
+    baseDir,
+    configPath: path.join(baseDir, 'missing.toml'),
+    env: { ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: String(testBot) },
+  });
+  return new SandboxManager(() => config.get().sandbox);
+}
+
+function recordMedia(store: ChatContextStore, segments: QQSegment[]) {
+  return store.recordInbound({
+    ...parseMessageContent(segments, testBot),
+    kind: 'message', groupId: testScope, userId: testMember, botId: testBot,
+    ts: Date.now(), trust: 'NORMAL',
+  });
+}
+
+test('media downloads validate the initial origin and at most two manual redirects', async t => {
+  const redirects = new Map<string, string>();
+  const requests: Array<{ url: string; redirect?: RequestRedirect }> = [];
+  t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0], options?: RequestInit) => {
+    const url = String(input);
+    requests.push({ url, redirect: options?.redirect });
+    const location = redirects.get(url);
+    return location ? new Response(null, { status: 302, headers: { location } }) : new Response(TINY_PNG);
+  });
+  const download = (url: string, qqOnly?: boolean) => downloadQqBoundedBytes(url, 1024, 1000, qqOnly);
+
+  for (const host of ['gchat.qpic.cn', 'dl.qq.com', 'q1.qlogo.cn', 'media.gtimg.cn', 'multimedia.nt.qq.com.cn', 'down.ftn.qq.com']) {
+    assert.deepEqual((await download(`https://${host}/image`)).buffer, TINY_PNG);
+  }
+  const start = 'https://dl.qq.com/start';
+  const via = 'https://dl.qq.com/via';
+  const end = 'https://multimedia.nt.qq.com.cn/end';
+  redirects.set(start, '/via');
+  redirects.set(via, end);
+  assert.deepEqual((await download(start)).buffer, TINY_PNG);
+  assert.deepEqual(requests.slice(-3).map(r => r.url), [start, via, end]);
+  redirects.set(end, '/third-hop');
+  await assert.rejects(download(start), /redirect rejected/u);
+  assert.deepEqual(requests.slice(-3).map(r => r.url), [start, via, end]);
+
+  const before = requests.length;
+  await assert.rejects(download('https://dl.qq.com.example.test/file'), /download host/u);
+  for (const host of [
+    'localhost', 'printer.local.', 'service.internal', '127.9.8.7', '0x7f000001', '0.1.2.3',
+    '10.1.2.3', '172.31.1.2', '192.168.1.2', '169.254.1.2', '100.64.1.2',
+    '[::1]', '[fd00::1]', '[fe80::1]', '[::ffff:192.168.1.2]', '[::ffff:7f00:1]',
+  ]) {
+    await assert.rejects(download(`http://${host}/image`, false), /download host/u);
+  }
+  assert.equal(requests.length, before);
+
+  redirects.set(via, 'https://dl.qq.com.example.test/redirect');
+  await assert.rejects(download(start), /redirect host/u);
+  assert.deepEqual(requests.slice(before).map(r => r.url), [start, via]);
+
+  const publicUrl = 'https://media.example.test/file';
+  assert.deepEqual((await download(publicUrl, false)).buffer, TINY_PNG);
+  redirects.set(publicUrl, 'http://[::ffff:169.254.1.2]/file');
+  await assert.rejects(download(publicUrl, false), /redirect host/u);
+  assert.deepEqual(requests.slice(-2).map(r => r.url), [publicUrl, publicUrl]);
+  assert.ok(requests.every(r => r.redirect === 'manual'));
+
+  const onebot = { async query() { return { url: 'https://cdn.example.test/file' }; } };
+  const store = new ChatContextStore({ botId: testBot, onebot: onebot as unknown as OneBotClient });
+  const inbound = recordMedia(store, [{ type: 'file', data: { file_id: 'test-file', name: 'notes.txt', url: publicUrl } }]);
+  const beforeAsset = requests.length;
+  await assert.rejects(store.readAsset(testScope, inbound.assetRefs[0]!), /download host/u);
+  assert.equal(requests.length, beforeAsset);
+});
+
+test('group file search leaves active chat assets and earlier matches in the archive', async () => {
+  const files = [
+    { file_id: 'match-first', file_name: 'target-report.txt' },
+    ...Array.from({ length: 305 }, (_, index) => ({ file_id: `skip-${index}`, file_name: `unrelated-${index}.txt` })),
+    { file_id: 'match-second', file_name: 'notes.txt', uploader_name: 'Target Author' },
+    { file_id: 'match-over-limit', file_name: 'target-summary.txt' },
+  ];
+  const onebot = { async query(action: OneBotQueryAction) { return action === 'get_group_root_files' ? { files } : undefined; } };
+  const store = new ChatContextStore({ botId: testBot, onebot: onebot as unknown as OneBotClient });
+  const inbound = recordMedia(store, [{ type: 'image', data: { file: 'active-image.png' } }]);
+  const result = await store.listGroupFiles(testScope, { query: 'target', limit: 2 });
+  assert.deepEqual(result.files.map(file => file.name), ['target-report.txt', 'notes.txt']);
+  const active = await store.listAssets(testScope, { kind: 'image' });
+  assert.deepEqual(active.map(asset => asset.asset_ref), inbound.assetRefs);
+
+  const byRef = await store.listGroupFiles(testScope, { query: result.files[0]!.asset_ref });
+  assert.deepEqual(byRef.files, result.files.slice(0, 1));
+});
+
+test('pruned file and image caches redownload, including vision reads through a missing cache path', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-media-cache-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sandbox = makeMediaSandbox(dir);
+  const store = new ChatContextStore({ botId: testBot, sandbox });
+  const imageUrl = 'https://gchat.qpic.cn/sample.png';
+  const fileUrl = 'https://down.ftn.qq.com/notes.txt';
+  const fetches = t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0]) => String(input) === imageUrl
+    ? new Response(TINY_PNG, { headers: { 'content-type': 'image/png' } })
+    : new Response('cached file contents'));
+  const { assetRefs: [imageRef, fileRef] } = recordMedia(store, [
+    { type: 'image', data: { url: imageUrl } },
+    { type: 'file', data: { name: 'notes.txt', url: fileUrl } },
+  ]);
+  const image = await store.readAsset(testScope, imageRef!);
+  const file = await store.readAsset(testScope, fileRef!);
+  assert.ok(image.kind === 'image' && file.kind === 'file');
+  const imagePath = await sandbox.resolveSafePath(testScope, image.workspace_path);
+  const filePath = await sandbox.resolveSafePath(testScope, file.workspace_path);
+  await Promise.all([rm(imagePath), rm(filePath)]);
+
+  assert.deepEqual(await store.readAsset(testScope, imageRef!), image);
+  assert.deepEqual(await store.readAsset(testScope, fileRef!), file);
+  assert.deepEqual(await readFile(imagePath), TINY_PNG);
+  assert.equal(await readFile(filePath, 'utf8'), 'cached file contents');
+  assert.equal(fetches.mock.callCount(), 4);
+
+  await rm(imagePath);
+  t.mock.method(sandbox, 'resolveSafePath', async () => {
+    throw Object.assign(new Error('Cache parent disappeared'), { code: 'ENOTDIR' });
+  });
+  assert.deepEqual(await store.readImageForVision(testScope, imageRef!), {
+    mimeType: 'image/png', data: TINY_PNG.toString('base64'),
+  });
+  assert.equal(fetches.mock.callCount(), 5);
+  assert.equal((await store.listAssets(testScope, { kind: 'image' }))[0]?.cached_workspace_path, undefined);
+  await assert.rejects(stat(imagePath), { code: 'ENOENT' });
+});
+
+test('member and group avatars stay inline in read-only sessions and a live refresh replaces the old format', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-avatar-cache-'));
+  const sandbox = makeMediaSandbox(dir);
+  const onebot = { async query() { return undefined; } };
+  const store = new ChatContextStore({ botId: testBot, sandbox, onebot: onebot as unknown as OneBotClient });
+  const server = new ChatMcpServer(store, {
+    sendSegments: async () => ({ sent: false }),
+    sendForwardBundle: async () => ({ sent: false }),
+    sendFile: async () => ({ sent: false, fileName: 'unused.txt' }),
+  });
+  t.after(async () => {
+    await server.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  let bytes = TINY_JPEG;
+  const fetches = t.mock.method(globalThis, 'fetch', async () => new Response(bytes));
+  await server.start();
+  const actor = { scopeId: testScope, userId: testMember };
+  const tool = async (token: string, name: string, args: Record<string, unknown>) =>
+    (await callMcp(server, token, 'tools/call', { name, arguments: args })).result as {
+      isError?: boolean;
+      content: Array<{ text?: string; mimeType?: string }>;
+    };
+
+  for (const mode of ['replay_readonly', 'virtual'] as const) {
+    const token = server.registerVirtualSession({ scopeId: testScope, actor, mode });
+    for (const name of ['get_chat_member_profile', 'get_chat_group_info']) {
+      const result = await tool(token, name, { include_avatar: true });
+      assert.equal(result.isError, false);
+      assert.equal(result.content[1]?.mimeType, 'image/jpeg');
+      assert.equal(JSON.parse(result.content[0]!.text!).avatar.workspace_path, undefined);
+    }
+  }
+  const inbox = await sandbox.resolveSafePath(testScope, 'inbox');
+  await assert.rejects(stat(inbox), { code: 'ENOENT' });
+
+  const token = server.registerSession(testScope, actor);
+  for (const malformed of [null, 4, '', '   ']) {
+    const member = await tool(token, 'get_chat_member_profile', { user_ref: malformed, include_avatar: false });
+    assert.equal(member.isError, true);
+    assert.match(member.content[0]!.text!, /user_ref/u);
+    const folder = await tool(token, 'list_group_files', { folder_ref: malformed });
+    assert.equal(folder.isError, true);
+    assert.match(folder.content[0]!.text!, /folder_ref/u);
+  }
+
+  const first = await store.getMemberProfile(testScope, { actorUserId: testMember });
+  const jpegCache = first.profile.avatar?.workspace_path;
+  assert.ok(jpegCache && jpegCache.endsWith('.jpg'));
+  const jpegPath = await sandbox.resolveSafePath(testScope, jpegCache);
+  bytes = TINY_PNG;
+  const refreshed = await store.getMemberProfile(testScope, { actorUserId: testMember, no_cache: true });
+  assert.ok(refreshed.profile.avatar?.workspace_path?.endsWith('.png'));
+  await assert.rejects(stat(jpegPath), { code: 'ENOENT' });
+  const fetchCount = fetches.mock.callCount();
+  const cached = await store.getMemberProfile(testScope, { actorUserId: testMember });
+  assert.deepEqual(cached.profile.avatar, refreshed.profile.avatar);
+  assert.equal(cached.avatarImage?.mimeType, 'image/png');
+  assert.equal(fetches.mock.callCount(), fetchCount);
+});
+
+test('profile and notice normalization skips OneBot placeholders before selecting fallbacks', () => {
+  const seconds = 1_700_000_000;
+  const avatar = 'https://q1.qlogo.cn/avatar.png';
+  const rosterMember = { userId: testMember, age: 35, joinTime: seconds * 1000 };
+  const member = normalizeRawMemberProfile(testMember,
+    { nickname: '', nick: 'Member', age: 0, join_time: 0, avatar: '', avatar_url: avatar },
+    { age: '24', longNick: ' ', signature: 'Member signature' }, rosterMember);
+  assert.equal(member.nickname, 'Member');
+  assert.equal(member.age, 24);
+  assert.equal(member.signature, 'Member signature');
+  assert.equal(member.avatarUrl, avatar);
+  assert.equal(member.joinTimeMs, seconds * 1000);
+  assert.equal(normalizeRawMemberProfile(testMember, { age: 0 }, { age: '0' }, rosterMember).age, 35);
+
+  const group = normalizeRawGroupInfo(testGroup,
+    { group_name: 'Group', group_memo: '', group_create_time: seconds, group_all_shut: true, avatar },
+    { group_name: '', group_memo: ' ', group_create_time: 0, group_all_shut: 0, avatar: '' },
+    { groupMemo: 'Cached memo' });
+  assert.equal(group.groupName, 'Group');
+  assert.equal(group.groupMemo, 'Cached memo');
+  assert.equal(group.groupCreateTimeMs, seconds * 1000);
+  assert.equal(group.allShut, false);
+  assert.equal(group.avatarUrl, avatar);
+
+  const notices = normalizeRawGroupNotices([{
+    notice_id: '', id: 'notice', message: { text: '' }, text: '', content: 'Notice',
+    publish_time: 0, pub_time: '', time: seconds, pinned: '', is_pinned: true,
+  }]);
+  assert.deepEqual(notices, [{ noticeId: 'notice', publishTimeMs: seconds * 1000, text: 'Notice', imageCount: 0, pinned: true }]);
+});
+
+test('roster refresh prunes departed members and retains observations when the gateway returns an empty list', async () => {
+  const departed = testMember + 2;
+  let members = [{ user_id: testMember, nickname: 'Present' }, { user_id: departed, nickname: 'Departed' }];
+  const roster = new GroupRosterCache({
+    async query<T>(action: OneBotQueryAction): Promise<T | undefined> {
+      return action === 'get_group_member_list' ? members as T : undefined;
+    },
+  });
+  await roster.ensureFresh(testScope, true);
+  assert.ok(roster.getMember(testScope, departed));
+  roster.observeSender(testScope, testMember, undefined, 1000);
+  members = members.slice(0, 1);
+  await roster.ensureFresh(testScope, true);
+  assert.equal(roster.getRoster(testScope)?.members.size, 1);
+  assert.equal(roster.getMember(testScope, testMember)?.lastActiveAt, 1000);
+
+  members = [];
+  await roster.ensureFresh(testScope, true);
+  assert.equal(roster.getRoster(testScope)?.members.size, 1);
 });

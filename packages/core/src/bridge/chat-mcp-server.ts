@@ -2385,12 +2385,16 @@ export class ChatMcpServer {
         if (args.no_cache !== undefined && typeof args.no_cache !== 'boolean') {
           throw new Error('no_cache 须为布尔值');
         }
+        const userRef = asStr(args.user_ref);
+        if ('user_ref' in args && args.user_ref !== undefined && !userRef) {
+          throw new Error('user_ref 须为非空字符串');
+        }
         const res = await this.contextStore.getMemberProfile(scopeId, {
-          user_ref: asStr(args.user_ref),
+          user_ref: userRef,
           actorUserId: session.actor?.userId,
           include_avatar: args.include_avatar !== false,
           no_cache: args.no_cache === true,
-          cache_in_workspace: this.canReadWorkspace(session),
+          cache_in_workspace: this.canReadWorkspace(session) && !this.isWorkspaceWriteBlocked(session),
         });
         const blocks: ToolContentBlock[] = [{ type: 'text', text: JSON.stringify(res.profile, null, 2) }];
         if (res.avatarImage) {
@@ -2419,7 +2423,7 @@ export class ChatMcpServer {
           include_notices: args.include_notices !== false,
           include_honors: args.include_honors === true,
           no_cache: args.no_cache === true,
-          cache_in_workspace: this.canReadWorkspace(session),
+          cache_in_workspace: this.canReadWorkspace(session) && !this.isWorkspaceWriteBlocked(session),
         });
         const blocks: ToolContentBlock[] = [{ type: 'text', text: JSON.stringify(res.group, null, 2) }];
         if (res.avatarImage) {
@@ -2442,8 +2446,12 @@ export class ChatMcpServer {
           throw new Error('include_system_info 须为布尔值');
         }
         const limit = integerOption(args.limit, 'limit', 1, 100);
+        const folderRef = asStr(args.folder_ref);
+        if ('folder_ref' in args && args.folder_ref !== undefined && !folderRef) {
+          throw new Error('folder_ref 须为非空字符串');
+        }
         const res = await this.contextStore.listGroupFiles(scopeId, {
-          folder_ref: asStr(args.folder_ref),
+          folder_ref: folderRef,
           query: asStr(args.query),
           include_system_info: args.include_system_info !== false,
           limit,

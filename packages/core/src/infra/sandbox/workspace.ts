@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmod, link, lstat, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { SandboxConfig } from '../config/schema.js';
 import type { QuotaStatus, SandboxWorkspace } from './types.js';
@@ -308,7 +308,8 @@ export class WorkspaceManager {
         const sub = await this.pruneExpiredInDir(fullPath, cutoffMs, preserveChild);
         removedFiles += sub.removedFiles;
         freedBytes += sub.freedBytes;
-        const leftover = await readdir(fullPath).catch(() => ['__keep__']);
+        const leftover = await readdir(fullPath).catch((error: NodeJS.ErrnoException) =>
+          error.code === 'ENOENT' ? [] : ['__keep__']);
         if (leftover.length > 0 || preserveChild) {
           remainingEntries += 1;
         }
@@ -324,17 +325,22 @@ export class WorkspaceManager {
     }
 
     if (!preserveRoot && remainingEntries === 0) {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      await rmdir(dir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTEMPTY' && error.code !== 'EEXIST') throw error;
+      });
     }
     return { removedFiles, freedBytes };
   }
 
   private async walkDir(dir: string, acc: { totalBytes: number; fileCount: number }): Promise<void> {
-    const entries = await readdir(dir, { withFileTypes: true });
+    const entries = await readdir(dir, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return [];
+    });
     for (const entry of entries) {
       const fullPath = path.join(dir, entry.name);
-      const stat = await lstat(fullPath);
-      if (stat.isSymbolicLink()) continue;
+      const stat = await existsStat(fullPath);
+      if (!stat || stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         await this.walkDir(fullPath, acc);
       } else if (stat.isFile()) {

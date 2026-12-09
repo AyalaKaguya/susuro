@@ -363,6 +363,63 @@ test('ConversationLoop detaches >3s tool call to async, stays responsive, and co
   await loop.stop();
 });
 
+for (const method of ['cancelActiveTurn', 'stop'] as const) {
+  test(`ConversationLoop ${method} aborts an isolated async continuation`, { timeout: 3000 }, async () => {
+    const botId = 1;
+    const scopeId = String(2);
+    const inbound = makeInbound({
+      groupId: scopeId, botId, userId: 3, mentionedUserIds: [botId], messageId: 'test-message',
+    });
+    const config = makeConfig({ QQ_BOT_ID: String(botId), QQ_GROUP_IDS: scopeId });
+    const sessionId = 'isolated-continuation';
+    let notifyStarted!: (signal: AbortSignal | undefined) => void;
+    const started = new Promise<AbortSignal | undefined>(resolve => { notifyStarted = resolve; });
+    let finishPrompt!: () => void;
+    const finish = new Promise<void>(resolve => { finishPrompt = resolve; });
+    const cancelled: string[] = [];
+    const closed: string[] = [];
+    const replies: string[] = [];
+    const mockDriver: AcpDriver = {
+      async createSession() { return { sessionId }; },
+      async promptSession(_id, _prompt, _callbacks, signal) {
+        notifyStarted(signal);
+        await finish;
+        return { outputText: 'Late reply', stopReason: 'end_turn', toolCalls: [] };
+      },
+      async cancelSession(id) { cancelled.push(id); },
+      async closeSession(id) { closed.push(id); },
+      async stop() {},
+    };
+    const loop = new ConversationLoop(scopeId, botId, mockDriver, config.bridge, async (_scope, text) => {
+      replies.push(text);
+      return 'sent';
+    });
+    const continuation = loop['handleAsyncCompleted']({
+      kind: 'async_completed', taskId: 'test-task', triggerInbound: inbound, ranOnPrimary: false,
+      detachTurnSeq: 0, sentViaMcp: 0, allowSilentSkip: false, toolCalls: [],
+      wakeWord: { word: 'test', persona: 'Test assistant' },
+    });
+    try {
+      const signal = await Promise.race([started, continuation.then(() => undefined)]);
+      assert.ok(signal);
+      if (method === 'cancelActiveTurn') {
+        assert.equal(await loop.cancelActiveTurn(), true);
+        assert.deepEqual(cancelled, [sessionId]);
+      } else {
+        await loop.stop();
+      }
+      assert.equal(signal.aborted, true);
+    } finally {
+      finishPrompt();
+      await continuation;
+      await loop.stop();
+    }
+    assert.deepEqual(replies, []);
+    assert.deepEqual(closed, [sessionId]);
+    assert.equal(await loop.cancelActiveTurn(), false);
+  });
+}
+
 test('ConversationLoops for different groups run independently without blocking each other', async () => {
   const cfg = makeConfig({ ACP_ASYNC_THRESHOLD_MS: '5000' });
   const finishedOrder: string[] = [];
