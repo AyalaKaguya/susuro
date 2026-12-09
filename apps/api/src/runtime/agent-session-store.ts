@@ -246,7 +246,8 @@ export class AgentSessionStore {
     readonly kind?: AgentSessionKind;
     readonly limit?: number;
   }): StoredAgentSession[] {
-    const limit = Math.max(1, Math.min(500, Math.trunc(options?.limit ?? 100)));
+    const requestedLimit = options?.limit ?? 60;
+    const limit = Math.max(1, Math.min(500, Math.trunc(Number.isFinite(requestedLimit) ? requestedLimit : 60)));
     const conditions: string[] = [];
     const params: Array<string | number> = [];
     if (options?.scopeId) {

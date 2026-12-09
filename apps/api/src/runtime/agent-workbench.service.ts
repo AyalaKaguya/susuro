@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import {
   BadRequestException,
@@ -28,13 +28,14 @@ import type {
   PromptAgentSessionResponse,
   UpdateAgentSessionConfigRequest,
 } from '@susuro/contracts';
-import type {
-  AcpMcpServerDeclaration,
-  AcpObservedEvent,
-  ActorIdentity,
-  LoopInspectionSnapshot,
-  McpToolCallObservedEvent,
-  VirtualDeliveryRecord,
+import {
+  toOpaqueSandboxKey,
+  type AcpMcpServerDeclaration,
+  type AcpObservedEvent,
+  type ActorIdentity,
+  type LoopInspectionSnapshot,
+  type McpToolCallObservedEvent,
+  type VirtualDeliveryRecord,
 } from '@susuro/core';
 import { AgentSessionStore, type StoredAgentSession } from './agent-session-store.js';
 import { ConsoleEventBusService } from './console-event-bus.service.js';
@@ -101,9 +102,15 @@ export function redactTraceValue(
   return String(value);
 }
 
-export function inferScopeFromCwd(cwd?: string): string | undefined {
+function normalizeCwd(cwd: string): string {
+  return cwd.replace(/\\/gu, '/').replace(/\/+$/u, '');
+}
+
+export function inferScopeFromCwd(cwd?: string, cwdScopeIndex?: ReadonlyMap<string, string>): string | undefined {
   if (!cwd) return undefined;
-  const normalized = cwd.replace(/\\/gu, '/');
+  const normalized = normalizeCwd(cwd);
+  const knownScope = cwdScopeIndex?.get(normalized);
+  if (knownScope) return knownScope;
   const groupMatch = normalized.match(/\/group_([1-9]\d*)(?:\/workspace)?$/u);
   if (groupMatch?.[1]) return groupMatch[1];
   const privateMatch = normalized.match(/\/private_([1-9]\d*)(?:\/workspace)?$/u);
@@ -248,6 +255,7 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
   private readonly traceSubject = new Subject<AgentTraceEvent>();
   private readonly sharedHeartbeat$: Observable<{ type: string; data: Record<string, unknown> }>;
   private readonly virtualTokens = new Map<string, string>();
+  private readonly promptingSessions = new Set<string>();
   private readonly detachHooks: Array<() => void> = [];
   private eventSeq = 0;
   private activeSseClients = 0;
@@ -660,13 +668,43 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  private async buildCwdScopeIndex(): Promise<ReadonlyMap<string, string>> {
+    const config = this.runtime.configService.get();
+    const sandboxRoot = path.resolve(config.sandbox.rootDir);
+    const storedRows = this.store?.list({ limit: 500 }) ?? [];
+    const index = new Map<string, string>();
+    const salt = await readFile(path.join(sandboxRoot, '.scope-salt')).catch(() => undefined);
+    if (salt?.length === 32) {
+      const realRoot = await realpath(sandboxRoot).catch(() => sandboxRoot);
+      const scopes = new Set([
+        ...config.qq.groupIds.map(String),
+        ...this.runtime.bridge.listLoopInspections(1).map(loop => loop.scopeId),
+        ...storedRows.map(row => row.scopeId),
+      ]);
+      for (const scopeId of scopes) {
+        if (scopeId === 'unknown') continue;
+        const key = toOpaqueSandboxKey(scopeId, salt);
+        index.set(normalizeCwd(path.join(sandboxRoot, key, 'workspace')), scopeId);
+        index.set(normalizeCwd(path.join(realRoot, key, 'workspace')), scopeId);
+      }
+    }
+    for (const row of storedRows) {
+      if (row.cwd && row.scopeId !== 'unknown') {
+        const cwd = normalizeCwd(row.cwd);
+        if (!index.has(cwd)) index.set(cwd, row.scopeId);
+      }
+    }
+    return index;
+  }
+
   async listSessions(options?: {
     readonly scopeId?: string;
     readonly kind?: AgentSessionRecord['kind'];
     readonly limit?: number;
     readonly includeAcp?: boolean;
   }): Promise<AgentSessionRecord[]> {
-    const limit = Math.max(1, Math.min(200, Math.trunc(options?.limit ?? 60)));
+    const requestedLimit = options?.limit ?? 60;
+    const limit = Math.max(1, Math.min(200, Math.trunc(Number.isFinite(requestedLimit) ? requestedLimit : 60)));
     const storedRows = this.store?.list({
       scopeId: options?.scopeId,
       kind: options?.kind,
@@ -681,21 +719,24 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
     if (shouldDiscover && (!options?.kind || options.kind === 'ephemeral')) {
       try {
         const acpList = await this.runtime.acp.listSessions!();
+        const cwdScopeIndex = await this.buildCwdScopeIndex();
         for (const info of acpList.sessions ?? []) {
-          const inferredScope = inferScopeFromCwd(info.cwd) ?? 'unknown';
-          if (options?.scopeId && inferredScope !== options.scopeId) continue;
-          const existing = merged.get(info.sessionId);
-          if (existing) {
-            if (!existing.title && info.title) {
-              this.store?.upsert({
-                ...existing,
-                title: info.title,
-                cwd: existing.cwd ?? info.cwd,
-              });
-              merged.set(info.sessionId, { ...existing, title: info.title });
+          const existingInStore = this.store?.get(info.sessionId);
+          if (existingInStore) {
+            const row = (!existingInStore.title && info.title) || (!existingInStore.cwd && info.cwd)
+              ? this.store!.upsert({
+                  ...existingInStore,
+                  title: existingInStore.title ?? info.title ?? undefined,
+                  cwd: existingInStore.cwd ?? info.cwd,
+                })
+              : existingInStore;
+            if ((!options?.scopeId || row.scopeId === options.scopeId) && (!options?.kind || row.kind === options.kind)) {
+              merged.set(row.sessionId, this.projectSessionRecord(row));
             }
             continue;
           }
+          const inferredScope = inferScopeFromCwd(info.cwd, cwdScopeIndex) ?? 'unknown';
+          if (options?.scopeId && inferredScope !== options.scopeId) continue;
           const updatedAtMs = info.updatedAt ? Date.parse(info.updatedAt) : Date.now();
           const saved = this.store?.upsert({
             sessionId: info.sessionId,
@@ -746,10 +787,11 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
         const listed = await this.runtime.acp.listSessions();
         const found = listed.sessions.find(item => item.sessionId === sessionId);
         if (found) {
+          const cwdScopeIndex = await this.buildCwdScopeIndex();
           const ts = found.updatedAt ? Date.parse(found.updatedAt) : Date.now();
-          stored = this.store?.upsert({
+          stored = this.store?.get(sessionId) ?? this.store?.upsert({
             sessionId: found.sessionId,
-            scopeId: inferScopeFromCwd(found.cwd) ?? 'unknown',
+            scopeId: inferScopeFromCwd(found.cwd, cwdScopeIndex) ?? 'unknown',
             kind: 'ephemeral',
             virtualMode: 'live',
             title: found.title ?? undefined,
@@ -780,17 +822,17 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
         }
       : undefined;
 
-    const canLoad = !isBusy && typeof this.runtime.acp.loadSession === 'function' && (this.getCapabilitiesSummary().loadSession || liveBuffer.length === 0);
-    if (canLoad) {
+    if (!isLive && !isBusy && typeof this.runtime.acp.loadSession === 'function') {
       const cwd = await this.resolveSessionCwd(stored, sessionId);
-      if (cwd) {
+      if (cwd && !this.runtime.acp.hasSession(sessionId) && !this.runtime.acp.isSessionBusy?.(sessionId)) {
         try {
           const loaded = await this.runtime.acp.loadSession!({
             sessionId,
             cwd,
             scopeId: stored.scopeId,
             sanitizeText: text => this.runtime.bridge.contextStore.sanitizeText(stored!.scopeId, text),
-            closeAfterReplay: !isLive,
+            closeAfterReplay: true,
+            readOnlySandbox: true,
           });
           if (loaded.configOptions.length > 0) {
             configOptions = projectConfigOptions(loaded.configOptions);
@@ -804,7 +846,7 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
           if (loaded.notifications.length > 0) {
             const secrets = this.getSecrets();
             const replayedEvents: AgentTraceEvent[] = loaded.notifications.map((notification, idx) => ({
-              seq: idx + 1,
+              seq: -(loaded.notifications.length - idx),
               ts: stored!.createdAt + idx,
               sessionId,
               scopeId: stored!.scopeId,
@@ -927,6 +969,7 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
       const created = await this.runtime.acp.createSession({
         scopeId: storedScopeId,
         cwd: wsHandle.cwd,
+        readOnlySandbox: isShadow,
         sanitizeText: text => this.runtime.bridge.contextStore.sanitizeText(storedScopeId, text),
         ...(req.initialMode ? { initialMode: req.initialMode } : {}),
         ...(req.model ? { model: req.model } : {}),
@@ -1028,6 +1071,7 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
         scopeId,
         sanitizeText: text => this.runtime.bridge.contextStore.sanitizeText(scopeId, text),
         mcpServers: [virtualMcp.declaration],
+        readOnlySandbox: true,
         ...(req.model ? { model: req.model } : {}),
         ...(effort ? { reasoningEffort: effort } : {}),
         ...(req.initialMode ? { initialMode: req.initialMode } : {}),
@@ -1089,113 +1133,120 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
     if (!text) {
       throw new BadRequestException('prompt text 不能为空');
     }
-    if (this.runtime.acp.isSessionBusy?.(sessionId)) {
+    if (this.promptingSessions.has(sessionId) || this.runtime.acp.isSessionBusy?.(sessionId)) {
       throw new ConflictException('该会话正在生成回复，请等待本轮结束或先中止当前生成');
     }
+    this.promptingSessions.add(sessionId);
 
-    const role = req.role ?? (stored.role === 'admin' || stored.role === 'stranger' ? stored.role : 'member');
-    const virtualMode = stored.virtualMode === 'replay_readonly' ? 'replay_readonly' : 'virtual';
+    let backgroundPrompt = false;
+    try {
+      const role = req.role ?? (stored.role === 'admin' || stored.role === 'stranger' ? stored.role : 'member');
+      const virtualMode = stored.virtualMode === 'replay_readonly' ? 'replay_readonly' : 'virtual';
 
-    if (!this.runtime.acp.hasSession(sessionId)) {
-      if (!this.runtime.acp.resumeSession) {
-        throw new ServiceUnavailableException('会话已关闭且当前 ACP 客户端不支持恢复');
-      }
-      const cwd = await this.resolveSessionCwd(stored, sessionId);
-      if (!cwd) {
-        throw new BadRequestException('无法恢复会话：缺少工作目录');
-      }
-      const oldToken = this.virtualTokens.get(sessionId);
-      if (oldToken) {
-        this.runtime.bridge.chatMcp.unregisterSession(oldToken);
-        this.virtualTokens.delete(sessionId);
-      }
-      const virtualMcp = await this.registerVirtualMcp({
-        scopeId: stored.scopeId,
-        role,
-        mode: virtualMode,
-        allowWorkspaceWrite: stored.kind === 'console_direct' && role !== 'stranger',
-      });
-      try {
-        await this.runtime.acp.resumeSession({
-          sessionId,
-          cwd,
+      if (!this.runtime.acp.hasSession(sessionId)) {
+        if (!this.runtime.acp.resumeSession) {
+          throw new ServiceUnavailableException('会话已关闭且当前 ACP 客户端不支持恢复');
+        }
+        const cwd = await this.resolveSessionCwd(stored, sessionId);
+        if (!cwd) {
+          throw new BadRequestException('无法恢复会话：缺少工作目录');
+        }
+        const oldToken = this.virtualTokens.get(sessionId);
+        if (oldToken) {
+          this.runtime.bridge.chatMcp.unregisterSession(oldToken);
+          this.virtualTokens.delete(sessionId);
+        }
+        const allowWorkspaceWrite = stored.kind === 'console_direct' && role !== 'stranger';
+        const virtualMcp = await this.registerVirtualMcp({
           scopeId: stored.scopeId,
-          sanitizeText: s => this.runtime.bridge.contextStore.sanitizeText(stored.scopeId, s),
-          mcpServers: [virtualMcp.declaration],
+          role,
+          mode: virtualMode,
+          allowWorkspaceWrite,
         });
-      } catch (error) {
-        this.runtime.bridge.chatMcp.unregisterSession(virtualMcp.token);
-        throw error;
+        try {
+          await this.runtime.acp.resumeSession({
+            sessionId,
+            cwd,
+            scopeId: stored.scopeId,
+            sanitizeText: s => this.runtime.bridge.contextStore.sanitizeText(stored.scopeId, s),
+            mcpServers: [virtualMcp.declaration],
+            readOnlySandbox: virtualMode === 'replay_readonly' || stored.kind === 'console_shadow' || !allowWorkspaceWrite,
+          });
+        } catch (error) {
+          this.runtime.bridge.chatMcp.unregisterSession(virtualMcp.token);
+          throw error;
+        }
+        this.virtualTokens.set(sessionId, virtualMcp.token);
+        this.runtime.bridge.chatMcp.bindAcpSessionId(virtualMcp.token, sessionId);
       }
-      this.virtualTokens.set(sessionId, virtualMcp.token);
-      this.runtime.bridge.chatMcp.bindAcpSessionId(virtualMcp.token, sessionId);
-    }
 
-    const actor: ActorIdentity = {
-      scopeId: stored.scopeId,
-      userId: 0,
-      syntheticRole: role,
-      displayName: 'Console',
-    };
-    this.runtime.acp.setSessionActor?.(sessionId, actor);
-    const mcpToken = this.virtualTokens.get(sessionId);
-    this.runtime.bridge.chatMcp.beginTurn(mcpToken, { actor });
-
-    const effectivePromptText =
-      stored.turnCount === 0 && (stored.kind === 'console_direct' || stored.kind === 'console_shadow')
-        ? `${buildConsoleSystemPrompt({
-            mode: stored.kind,
-            scopeLabel: this.resolveScopeLabel(stored.scopeId),
-            targetScopeId: stored.kind === 'console_shadow' ? stored.scopeId : undefined,
-            attachChatMcp: Boolean(mcpToken),
-            recentContextLines: stored.kind === 'console_shadow'
-              ? this.runtime.bridge.getLoopInspection(stored.scopeId, 12).contextMessages.map(
-                  msg => `[${msg.displayName ?? `u:${msg.userId}`}] ${msg.text.slice(0, 180)}`,
-                )
-              : undefined,
-          })}\n\n[管理员输入]\n${text}`
-        : text;
-
-    const turnId = `console-${Date.now().toString(36)}`;
-    const runPrompt = async () => {
-      try {
-        return await this.runtime.acp.promptSession(
-          sessionId,
-          effectivePromptText,
-          undefined,
-          undefined,
-          req.images,
-        );
-      } finally {
-        this.runtime.acp.setSessionActor?.(sessionId, undefined);
-      }
-    };
-
-    if (req.async === false) {
-      const result = await runPrompt();
-      return {
-        accepted: true,
-        sessionId,
-        turnId,
-        outputText: result.outputText,
-        stopReason: result.stopReason,
-      };
-    }
-
-    void runPrompt().catch(error => {
-      this.appendTraceEvent(sessionId, {
+      const actor: ActorIdentity = {
         scopeId: stored.scopeId,
-        turnId,
-        kind: 'error',
-        payload: { message: error instanceof Error ? error.message : String(error) },
-      });
-    });
+        userId: 0,
+        syntheticRole: role,
+        displayName: 'Console',
+      };
+      const mcpToken = this.virtualTokens.get(sessionId);
+      const effectivePromptText =
+        stored.turnCount === 0 && (stored.kind === 'console_direct' || stored.kind === 'console_shadow')
+          ? `${buildConsoleSystemPrompt({
+              mode: stored.kind,
+              scopeLabel: this.resolveScopeLabel(stored.scopeId),
+              targetScopeId: stored.kind === 'console_shadow' ? stored.scopeId : undefined,
+              attachChatMcp: Boolean(mcpToken),
+              recentContextLines: stored.kind === 'console_shadow'
+                ? this.runtime.bridge.getLoopInspection(stored.scopeId, 12).contextMessages.map(
+                    msg => `[${msg.displayName ?? `u:${msg.userId}`}] ${msg.text.slice(0, 180)}`,
+                  )
+                : undefined,
+            })}\n\n[管理员输入]\n${text}`
+          : text;
 
-    return {
-      accepted: true,
-      sessionId,
-      turnId,
-    };
+      const turnId = `console-${randomBytes(8).toString('hex')}`;
+      const runPrompt = async () => {
+        try {
+          this.runtime.acp.setSessionActor?.(sessionId, actor);
+          this.runtime.bridge.chatMcp.beginTurn(mcpToken, { actor });
+          return await this.runtime.acp.promptSession(
+            sessionId,
+            effectivePromptText,
+            undefined,
+            undefined,
+            req.images,
+            turnId,
+          );
+        } finally {
+          this.runtime.acp.setSessionActor?.(sessionId, undefined);
+        }
+      };
+
+      if (req.async === false) {
+        const result = await runPrompt();
+        return {
+          accepted: true,
+          sessionId,
+          turnId,
+          outputText: result.outputText,
+          stopReason: result.stopReason,
+        };
+      }
+
+      backgroundPrompt = true;
+      void runPrompt().catch(error => {
+        this.appendTraceEvent(sessionId, {
+          scopeId: stored.scopeId,
+          turnId,
+          kind: 'error',
+          payload: { message: error instanceof Error ? error.message : String(error) },
+        });
+      }).finally(() => {
+        this.promptingSessions.delete(sessionId);
+      });
+
+      return { accepted: true, sessionId, turnId };
+    } finally {
+      if (!backgroundPrompt) this.promptingSessions.delete(sessionId);
+    }
   }
 
   async updateSessionConfig(
@@ -1273,6 +1324,7 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
   streamEvents(filter: {
     readonly scopeId?: string;
     readonly sessionId?: string;
+    readonly afterSeq?: number;
   }): Observable<{ data: unknown; id?: string; type?: string }> {
     if (this.activeSseClients >= MAX_AGENT_SSE_CLIENTS) {
       throw new ServiceUnavailableException('Agent 工作台 SSE 连接数已达上限，请稍后重试');
@@ -1284,13 +1336,15 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
       return true;
     };
 
+    const matchReplayEvent = (ev: AgentTraceEvent): boolean =>
+      matchEvent(ev) && (filter.afterSeq === undefined || ev.seq > filter.afterSeq);
     const replayEvents: AgentTraceEvent[] = [];
     if (filter.sessionId) {
-      replayEvents.push(...(this.sessionBuffers.get(filter.sessionId) ?? []));
-    } else if (filter.scopeId) {
+      replayEvents.push(...(this.sessionBuffers.get(filter.sessionId) ?? []).filter(matchReplayEvent));
+    } else if (filter.scopeId || filter.afterSeq !== undefined) {
       for (const events of this.sessionBuffers.values()) {
         for (const ev of events) {
-          if (matchEvent(ev)) replayEvents.push(ev);
+          if (matchReplayEvent(ev)) replayEvents.push(ev);
         }
       }
       replayEvents.sort((a, b) => a.seq - b.seq);
