@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   Inject,
   Param,
@@ -42,10 +43,11 @@ export class AgentController {
     @Query('limit') limit?: string,
     @Query('includeAcp') includeAcp?: string,
   ) {
+    const parsedLimit = typeof limit === 'string' && limit.trim() ? Number(limit) : 60;
     return await this.workbench.listSessions({
       ...(scopeId ? { scopeId } : {}),
       ...(kind ? { kind } : {}),
-      ...(limit ? { limit: Number(limit) } : {}),
+      limit: Number.isFinite(parsedLimit) ? parsedLimit : 60,
       includeAcp: includeAcp !== '0' && includeAcp !== 'false',
     });
   }
@@ -118,10 +120,13 @@ export class AgentController {
   streamEvents(
     @Query('scopeId') scopeId?: string,
     @Query('sessionId') sessionId?: string,
+    @Headers('last-event-id') lastEventId?: string,
   ): Observable<{ data: unknown; id?: string; type?: string }> {
+    const afterSeq = typeof lastEventId === 'string' && lastEventId.trim() ? Number(lastEventId) : NaN;
     return this.workbench.streamEvents({
       ...(scopeId ? { scopeId } : {}),
       ...(sessionId ? { sessionId } : {}),
+      ...(Number.isInteger(afterSeq) ? { afterSeq } : {}),
     });
   }
 }

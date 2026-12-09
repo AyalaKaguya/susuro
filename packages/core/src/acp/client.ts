@@ -8,6 +8,7 @@ import {
   client as createAcpClientApp,
   ndJsonStream,
   PROTOCOL_VERSION,
+  RequestError,
   type ClientConnection,
   type ContentBlock,
   type McpServer,
@@ -50,6 +51,7 @@ export interface AcpLoadSessionOptions {
   readonly scopeId?: string;
   readonly sanitizeText?: (text: string) => string;
   readonly mcpServers?: readonly AcpMcpServerDeclaration[];
+  readonly readOnlySandbox?: boolean;
   readonly closeAfterReplay?: boolean;
 }
 
@@ -61,6 +63,7 @@ export interface AcpForkSessionOptions {
   readonly initialMode?: string;
   readonly sanitizeText?: (text: string) => string;
   readonly mcpServers?: readonly AcpMcpServerDeclaration[];
+  readonly readOnlySandbox?: boolean;
   readonly model?: string;
   readonly reasoningEffort?: Exclude<ReasoningEffort, 'inherit'>;
 }
@@ -167,6 +170,7 @@ export interface AcpSessionCreateOptions {
   readonly scopeId?: string;
   readonly sanitizeText?: (text: string) => string;
   readonly mcpServers?: readonly AcpMcpServerDeclaration[];
+  readonly readOnlySandbox?: boolean;
   readonly model?: string;
   readonly reasoningEffort?: Exclude<ReasoningEffort, 'inherit'>;
 }
@@ -203,6 +207,7 @@ export interface AcpDriver {
     callbacks?: AcpPromptCallbacks,
     signal?: AbortSignal,
     images?: readonly AcpPromptImage[],
+    explicitTurnId?: string,
   ): Promise<AcpPromptResult>;
   cancelSession(sessionId: string): Promise<void>;
   closeSession(sessionId: string): Promise<void>;
@@ -218,6 +223,10 @@ export interface CachedToolCallMeta {
 
 const MAX_CACHED_TOOL_CALLS = 512;
 const MAX_ACP_READ_FILE_BYTES = 2 * 1024 * 1024;
+const READ_ONLY_SANDBOX_TOOLS = ['read', 'search', 'think', 'mcp:susuro_chat'] as const;
+const WORKSPACE_WRITE_TOOLS = new Set([
+  'execute', 'terminal', 'shell', 'edit', 'delete', 'move', 'fs/write_text_file', 'terminal/create',
+]);
 
 function isPathWithinBase(baseReal: string, targetReal: string): boolean {
   const rel = path.relative(baseReal, targetReal);
@@ -257,6 +266,27 @@ export function mergePermissionToolCall(
   };
 }
 
+function evaluateSandboxPermission(request: RequestPermissionRequest): PermissionDecision {
+  const { toolCall } = request;
+  const { toolCallId, kind, name, title, rawInput } = toolCall;
+  const input = rawInput && typeof rawInput === 'object' ? rawInput as Record<string, unknown> : undefined;
+  const mcpLabels = [name, title].map(label => {
+    const match = label?.trim().match(/^mcp(?:\.([a-z0-9_-]+)\.|__([a-z0-9_-]+)__|:([a-z0-9_-]+)$)/iu);
+    return match?.[1] ?? match?.[2] ?? match?.[3];
+  });
+  const servers = [input?.server, input?.serverName, ...mcpLabels]
+    .filter(hasNonEmptyString)
+    .map(server => server.trim().toLowerCase());
+  const server = servers.find(server => server !== 'susuro_chat') ?? servers[0];
+  // Codex reports MCP calls as execute. Use the server identity before matching native tool kinds.
+  const nativeWrite = [kind, name, title].find(label => label && WORKSPACE_WRITE_TOOLS.has(label.trim().toLowerCase()));
+  const sandboxToolCall = server
+    ? { toolCallId, name: `mcp:${server}` }
+    : nativeWrite ? { toolCallId, name: nativeWrite } : toolCall;
+  const decision = evaluatePermission({ ...request, toolCall: sandboxToolCall }, READ_ONLY_SANDBOX_TOOLS);
+  return decision.allowed ? decision : { ...decision, reason: 'Read-only sandbox policy' };
+}
+
 interface ActiveTurnTracker {
   readonly turnId: string;
   readonly startedAt: number;
@@ -265,10 +295,11 @@ interface ActiveTurnTracker {
   callbacks?: AcpPromptCallbacks;
 }
 
-interface SessionMeta {
-  readonly scopeId: string;
+interface AcpSessionMeta {
+  readonly scopeId?: string;
   readonly cwd?: string;
   readonly sanitizeText?: (text: string) => string;
+  readonly readOnlySandbox?: boolean;
   actor?: ActorIdentity;
 }
 
@@ -363,11 +394,12 @@ export class StdioAcpClient implements AcpDriver {
   private startPromise: Promise<ClientConnection> | undefined;
   private readonly turns = new Map<string, ActiveTurnTracker>();
   private readonly liveSessions = new Set<string>();
-  private readonly sessionMeta = new Map<string, SessionMeta>();
+  private readonly sessionMeta = new Map<string, AcpSessionMeta>();
   private readonly sessionConfigs = new Map<string, readonly SessionConfigOption[]>();
   private readonly sessionModes = new Map<string, SessionModeState>();
   private readonly toolCallMeta = new Map<string, CachedToolCallMeta>();
   private readonly replayingSessions = new Map<string, SessionNotification[]>();
+  private readonly activeLoads = new Map<string, Promise<AcpLoadedSessionResult>>();
   private readonly observers = new Set<(event: AcpObservedEvent) => void>();
   private stopped = false;
   private supportsCloseSession = true;
@@ -403,10 +435,10 @@ export class StdioAcpClient implements AcpDriver {
   setSessionActor(sessionId: string, actor: ActorIdentity | undefined): void {
     if (!this.liveSessions.has(sessionId)) return;
     const meta = this.sessionMeta.get(sessionId);
-    if (meta) {
+    if (meta?.scopeId) {
       meta.actor = actor;
     } else if (actor) {
-      this.sessionMeta.set(sessionId, { scopeId: actor.scopeId, actor });
+      this.sessionMeta.set(sessionId, { ...meta, scopeId: actor.scopeId, actor });
     }
   }
 
@@ -578,7 +610,26 @@ export class StdioAcpClient implements AcpDriver {
     });
   }
 
-  private resolveSessionMeta(sessionId: string): SessionMeta | undefined {
+  private updateSessionMeta(
+    sessionId: string,
+    cwd: string,
+    options?: Pick<AcpSessionCreateOptions, 'scopeId' | 'sanitizeText' | 'readOnlySandbox'>,
+  ): void {
+    const existing = this.sessionMeta.get(sessionId);
+    const scopeId = options?.scopeId ?? existing?.scopeId;
+    const readOnlySandbox = options?.readOnlySandbox ?? existing?.readOnlySandbox;
+    if (scopeId || readOnlySandbox) {
+      this.sessionMeta.set(sessionId, {
+        ...existing,
+        scopeId,
+        cwd,
+        sanitizeText: options?.sanitizeText ?? existing?.sanitizeText,
+        readOnlySandbox,
+      });
+    }
+  }
+
+  private resolveSessionMeta(sessionId: string): AcpSessionMeta | undefined {
     const direct = this.sessionMeta.get(sessionId);
     if (direct) return direct;
     const markerIdx = sessionId.indexOf(':subagent:');
@@ -634,19 +685,30 @@ export class StdioAcpClient implements AcpDriver {
     this.setToolCallMetaEntry(toolCallId, patch);
   }
 
-  private async recycleConnection(): Promise<void> {
+  private clearConnectionSessions(): void {
+    const closingSessions = [...this.liveSessions].map(sessionId => ({
+      sessionId,
+      scopeId: this.resolveSessionMeta(sessionId)?.scopeId,
+    }));
     this.toolCallMeta.clear();
     this.sessionMeta.clear();
     this.sessionConfigs.clear();
     this.sessionModes.clear();
     this.replayingSessions.clear();
     this.liveSessions.clear();
+    for (const session of closingSessions) {
+      this.emitObserved({ kind: 'session_closed', ts: Date.now(), ...session });
+    }
+  }
+
+  private async recycleConnection(): Promise<void> {
     this.activeModelSettings = undefined;
     this.activeGlobalSkills = undefined;
     const connection = this.connection;
     this.connection = undefined;
     const child = this.child;
     this.child = undefined;
+    this.clearConnectionSessions();
     if (child && child.exitCode === null && child.signalCode === null) {
       // The ACP adapter closes its Codex child when it sees stdin EOF.
       await new Promise<void>(resolve => {
@@ -751,9 +813,11 @@ export class StdioAcpClient implements AcpDriver {
           this.toolCallMeta.get(`${params.sessionId}::${params.toolCall.toolCallId}`) ??
           this.toolCallMeta.get(params.toolCall.toolCallId);
         const enriched = mergePermissionToolCall(params, cached);
-        const decision = this.permissionEvaluator && meta
-          ? this.permissionEvaluator(meta, enriched)
+        const roleDecision = this.permissionEvaluator && meta?.scopeId
+          ? this.permissionEvaluator({ scopeId: meta.scopeId, actor: meta.actor }, enriched)
           : evaluatePermission(enriched, this.config.allowedTools);
+        const sandboxDecision = meta?.readOnlySandbox ? evaluateSandboxPermission(enriched) : undefined;
+        const decision = sandboxDecision?.allowed === false ? sandboxDecision : roleDecision;
         this.emitObserved({
           kind: 'permission_decision',
           ts: Date.now(),
@@ -768,15 +832,16 @@ export class StdioAcpClient implements AcpDriver {
           reason: decision.reason,
         });
         if (!decision.allowed) {
-          process.stderr.write(`[susuro:acp] denied tool permission: ${decision.reason}\n`);
+          process.stderr.write('[susuro:acp] denied tool permission\n');
         }
         return decision.response;
       })
       .onRequest('fs/read_text_file', async ({ params }) => {
         const meta = this.resolveSessionMeta(params.sessionId);
-        if (!meta?.cwd) {
+        if (!meta?.cwd || !meta.scopeId) {
           throw new Error('Workspace root unavailable for fs/read_text_file');
         }
+        const context = { scopeId: meta.scopeId, actor: meta.actor };
         const toolCallId = `fs-read:${Date.now()}`;
         const permReq: RequestPermissionRequest = {
           sessionId: params.sessionId,
@@ -791,7 +856,7 @@ export class StdioAcpClient implements AcpDriver {
             { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
           ],
         };
-        if (this.options?.canReadWorkspace && !this.options.canReadWorkspace(meta)) {
+        if (this.options?.canReadWorkspace && !this.options.canReadWorkspace(context)) {
           this.emitObserved({
             kind: 'permission_decision',
             ts: Date.now(),
@@ -808,7 +873,7 @@ export class StdioAcpClient implements AcpDriver {
           throw new Error('Read permission denied: sandbox_none');
         }
         const decision = this.permissionEvaluator
-          ? this.permissionEvaluator(meta, permReq)
+          ? this.permissionEvaluator(context, permReq)
           : evaluatePermission(permReq, this.config.allowedTools);
         this.emitObserved({
           kind: 'permission_decision',
@@ -824,7 +889,7 @@ export class StdioAcpClient implements AcpDriver {
           reason: decision.reason,
         });
         if (!decision.allowed) {
-          throw new Error(`Read permission denied: ${decision.reason}`);
+          throw new Error('Read permission denied');
         }
 
         const baseReal = await realpath(meta.cwd);
@@ -856,6 +921,18 @@ export class StdioAcpClient implements AcpDriver {
         }
         return { content: rawText };
       })
+      .onRequest('fs/write_text_file', ({ params }) => {
+        if (this.resolveSessionMeta(params.sessionId)?.readOnlySandbox) {
+          throw RequestError.invalidRequest(undefined, 'File writes are denied in a read-only sandbox');
+        }
+        throw RequestError.methodNotFound('fs/write_text_file');
+      })
+      .onRequest('terminal/create', ({ params }) => {
+        if (this.resolveSessionMeta(params.sessionId)?.readOnlySandbox) {
+          throw RequestError.invalidRequest(undefined, 'Terminal creation is denied in a read-only sandbox');
+        }
+        throw RequestError.methodNotFound('terminal/create');
+      })
       .onNotification('session/update', ({ params }) => {
         this.handleSessionUpdate(params);
       });
@@ -871,22 +948,8 @@ export class StdioAcpClient implements AcpDriver {
     child.once('close', (code, signal) => {
       if (this.child === child) this.child = undefined;
       if (this.connection === connection) {
-        const closingIds = [...this.liveSessions];
-        const closingMeta = new Map(this.sessionMeta);
         this.connection = undefined;
-        this.liveSessions.clear();
-        this.sessionMeta.clear();
-        this.sessionConfigs.clear();
-        this.sessionModes.clear();
-        this.replayingSessions.clear();
-        for (const sid of closingIds) {
-          this.emitObserved({
-            kind: 'session_closed',
-            ts: Date.now(),
-            sessionId: sid,
-            scopeId: closingMeta.get(sid)?.scopeId,
-          });
-        }
+        this.clearConnectionSessions();
         this.activeModelSettings = undefined;
         this.activeGlobalSkills = undefined;
         this.runtimeState = this.stopped ? 'idle' : 'error';
@@ -920,6 +983,12 @@ export class StdioAcpClient implements AcpDriver {
   }
 
   private handleSessionUpdate(notification: SessionNotification): void {
+    const replayBuffer = this.replayingSessions.get(notification.sessionId);
+    if (replayBuffer) {
+      replayBuffer.push(notification);
+      return;
+    }
+
     const update = notification.update;
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
       this.recordToolCallUpdateMeta(notification.sessionId, {
@@ -929,7 +998,7 @@ export class StdioAcpClient implements AcpDriver {
         kind: update.kind,
         rawInput: update.rawInput,
       });
-    } else if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
+    } else if (update.sessionUpdate === 'config_option_update' && this.liveSessions.has(notification.sessionId) && Array.isArray(update.configOptions)) {
       this.sessionConfigs.set(notification.sessionId, update.configOptions);
     } else if (update.sessionUpdate === 'current_mode_update' && typeof update.currentModeId === 'string') {
       const existingModes = this.sessionModes.get(notification.sessionId);
@@ -939,12 +1008,6 @@ export class StdioAcpClient implements AcpDriver {
           currentModeId: update.currentModeId,
         });
       }
-    }
-
-    const replayBuffer = this.replayingSessions.get(notification.sessionId);
-    if (replayBuffer) {
-      replayBuffer.push(notification);
-      return;
     }
 
     const meta = this.resolveSessionMeta(notification.sessionId);
@@ -1104,10 +1167,7 @@ export class StdioAcpClient implements AcpDriver {
       }
     }
     this.liveSessions.add(sessionId);
-
-    if (options?.scopeId) {
-      this.sessionMeta.set(sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
-    }
+    this.updateSessionMeta(sessionId, cwd, options);
 
     let configured;
     try {
@@ -1163,100 +1223,85 @@ export class StdioAcpClient implements AcpDriver {
     if (this.turns.has(options.sessionId)) {
       throw new Error('Cannot load an active busy session');
     }
+    return await this.queueSessionLoad(options, false);
+  }
+
+  async resumeSession(options: Omit<AcpLoadSessionOptions, 'closeAfterReplay'>): Promise<AcpForkedSessionResult> {
+    const { sessionId, configOptions, modes } = await this.queueSessionLoad(options, true);
+    return { sessionId, configOptions, ...(modes ? { modes } : {}) };
+  }
+
+  private async queueSessionLoad(options: AcpLoadSessionOptions, resume: boolean): Promise<AcpLoadedSessionResult> {
+    const { sessionId } = options;
+    // A history replay and a resume can carry different MCP declarations for the same session.
+    const previous = this.activeLoads.get(sessionId);
+    const load = () => this.restoreSession(options, resume);
+    const pending = previous ? previous.then(load, load) : Promise.resolve().then(load);
+    this.activeLoads.set(sessionId, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.activeLoads.get(sessionId) === pending) this.activeLoads.delete(sessionId);
+    }
+  }
+
+  private async restoreSession(options: AcpLoadSessionOptions, resume: boolean): Promise<AcpLoadedSessionResult> {
+    const { sessionId } = options;
     while (this.queuedReload) await this.waitForReload();
-    this.activeOperations += 1;
-    const wasAlreadyLive = this.liveSessions.has(options.sessionId);
+    if (resume && this.hasSession(sessionId)) {
+      this.updateSessionMeta(sessionId, this.sessionMeta.get(sessionId)?.cwd ?? path.resolve(options.cwd), options);
+      const modes = this.sessionModes.get(sessionId);
+      return {
+        sessionId,
+        notifications: [],
+        configOptions: this.sessionConfigs.get(sessionId) ?? [],
+        ...(modes ? { modes } : {}),
+      };
+    }
+    if (this.turns.has(sessionId)) throw new Error('Cannot load an active busy session');
+
     const cwd = path.resolve(options.cwd);
     const mcpServers = this.toSdkMcpServers(options.mcpServers);
-    this.replayingSessions.set(options.sessionId, []);
+    this.activeOperations += 1;
     try {
       const connection = await this.ensureConnected();
+      const wasAlreadyLive = this.liveSessions.has(sessionId);
+      if (options.closeAfterReplay && wasAlreadyLive) {
+        throw new Error('Cannot replay a live ACP session');
+      }
+      const method = resume && this.capabilities.resumeSession ? 'session/resume' : 'session/load';
+      const notifications: SessionNotification[] = [];
+      if (method === 'session/load') this.replayingSessions.set(sessionId, notifications);
+      if (!wasAlreadyLive) this.updateSessionMeta(sessionId, cwd, options);
       const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
-      const response = await connection.agent.request('session/load', {
-        sessionId: options.sessionId,
-        cwd,
-        mcpServers,
-      }, requestOptions);
-      const notifications = this.replayingSessions.get(options.sessionId) ?? [];
+      const response = await connection.agent.request(method, { sessionId, cwd, mcpServers }, requestOptions);
       const configOptions = response?.configOptions ?? [];
       const modes = response?.modes ?? undefined;
 
-      if (options.closeAfterReplay && !wasAlreadyLive) {
+      if (options.closeAfterReplay && !wasAlreadyLive && !this.turns.has(sessionId)) {
         if (this.supportsCloseSession) {
-          await connection.agent.request('session/close', { sessionId: options.sessionId }, requestOptions).catch(() => {});
+          await connection.agent.request('session/close', { sessionId }, requestOptions).catch(() => {});
         }
-      } else {
-        this.liveSessions.add(options.sessionId);
-        if (options.scopeId) {
-          this.sessionMeta.set(options.sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
-        }
-        this.sessionConfigs.set(options.sessionId, configOptions);
-        if (modes) this.sessionModes.set(options.sessionId, modes);
+      } else if (this.connection === connection && (!wasAlreadyLive || this.liveSessions.has(sessionId))) {
+        this.liveSessions.add(sessionId);
+        if (wasAlreadyLive) this.updateSessionMeta(sessionId, cwd, options);
+        this.sessionConfigs.set(sessionId, configOptions);
+        if (modes) this.sessionModes.set(sessionId, modes);
       }
 
       return {
-        sessionId: options.sessionId,
+        sessionId,
         notifications,
         configOptions,
         ...(modes ? { modes } : {}),
       };
     } finally {
-      this.replayingSessions.delete(options.sessionId);
-      this.finishOperation();
-    }
-  }
-
-  async resumeSession(options: Omit<AcpLoadSessionOptions, 'closeAfterReplay'>): Promise<AcpForkedSessionResult> {
-    if (this.hasSession(options.sessionId)) {
-      return {
-        sessionId: options.sessionId,
-        configOptions: this.sessionConfigs.get(options.sessionId) ?? [],
-        ...(this.sessionModes.get(options.sessionId) ? { modes: this.sessionModes.get(options.sessionId) } : {}),
-      };
-    }
-    while (this.queuedReload) await this.waitForReload();
-    this.activeOperations += 1;
-    const cwd = path.resolve(options.cwd);
-    const mcpServers = this.toSdkMcpServers(options.mcpServers);
-    try {
-      const connection = await this.ensureConnected();
-      const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
-      if (!this.capabilities.resumeSession) {
-        this.replayingSessions.set(options.sessionId, []);
-        try {
-          const loaded = await connection.agent.request('session/load', {
-            sessionId: options.sessionId,
-            cwd,
-            mcpServers,
-          }, requestOptions);
-          const configOptions = loaded?.configOptions ?? [];
-          const modes = loaded?.modes ?? undefined;
-          this.liveSessions.add(options.sessionId);
-          if (options.scopeId) {
-            this.sessionMeta.set(options.sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
-          }
-          this.sessionConfigs.set(options.sessionId, configOptions);
-          if (modes) this.sessionModes.set(options.sessionId, modes);
-          return { sessionId: options.sessionId, configOptions, ...(modes ? { modes } : {}) };
-        } finally {
-          this.replayingSessions.delete(options.sessionId);
-        }
+      this.replayingSessions.delete(sessionId);
+      if (!this.liveSessions.has(sessionId)) {
+        this.sessionMeta.delete(sessionId);
+        this.sessionConfigs.delete(sessionId);
+        this.sessionModes.delete(sessionId);
       }
-      const resumed = await connection.agent.request('session/resume', {
-        sessionId: options.sessionId,
-        cwd,
-        mcpServers,
-      }, requestOptions);
-      const configOptions = resumed.configOptions ?? [];
-      const modes = resumed.modes ?? undefined;
-      this.liveSessions.add(options.sessionId);
-      if (options.scopeId) {
-        this.sessionMeta.set(options.sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
-      }
-      this.sessionConfigs.set(options.sessionId, configOptions);
-      if (modes) this.sessionModes.set(options.sessionId, modes);
-      return { sessionId: options.sessionId, configOptions, ...(modes ? { modes } : {}) };
-    } finally {
       this.finishOperation();
     }
   }
@@ -1278,9 +1323,7 @@ export class StdioAcpClient implements AcpDriver {
 
       const { sessionId } = response;
       this.liveSessions.add(sessionId);
-      if (options.scopeId) {
-        this.sessionMeta.set(sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
-      }
+      this.updateSessionMeta(sessionId, cwd, options);
 
       let configured;
       try {
@@ -1331,30 +1374,44 @@ export class StdioAcpClient implements AcpDriver {
     configId: 'model' | 'reasoning_effort' | string,
     value: string,
   ): Promise<readonly SessionConfigOption[]> {
-    const connection = this.connection;
-    if (!connection || !this.hasSession(sessionId)) {
-      throw new Error('ACP session is no longer active.');
+    while (this.queuedReload) await this.waitForReload();
+    this.activeOperations += 1;
+    try {
+      const connection = this.connection;
+      if (!connection || !this.hasSession(sessionId)) {
+        throw new Error('ACP session is no longer active.');
+      }
+      const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
+      const result = await connection.agent.request('session/set_config_option', {
+        sessionId,
+        configId,
+        value,
+      }, requestOptions);
+      if (this.liveSessions.has(sessionId) && this.connection === connection) {
+        this.sessionConfigs.set(sessionId, result.configOptions);
+      }
+      return result.configOptions;
+    } finally {
+      this.finishOperation();
     }
-    const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
-    const result = await connection.agent.request('session/set_config_option', {
-      sessionId,
-      configId,
-      value,
-    }, requestOptions);
-    this.sessionConfigs.set(sessionId, result.configOptions);
-    return result.configOptions;
   }
 
   async setSessionMode(sessionId: string, modeId: string): Promise<void> {
-    const connection = this.connection;
-    if (!connection || !this.hasSession(sessionId)) {
-      throw new Error('ACP session is no longer active.');
-    }
-    const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
-    await connection.agent.request('session/set_mode', { sessionId, modeId }, requestOptions);
-    const existing = this.sessionModes.get(sessionId);
-    if (existing) {
-      this.sessionModes.set(sessionId, { ...existing, currentModeId: modeId });
+    while (this.queuedReload) await this.waitForReload();
+    this.activeOperations += 1;
+    try {
+      const connection = this.connection;
+      if (!connection || !this.hasSession(sessionId)) {
+        throw new Error('ACP session is no longer active.');
+      }
+      const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
+      await connection.agent.request('session/set_mode', { sessionId, modeId }, requestOptions);
+      const existing = this.sessionModes.get(sessionId);
+      if (existing && this.liveSessions.has(sessionId) && this.connection === connection) {
+        this.sessionModes.set(sessionId, { ...existing, currentModeId: modeId });
+      }
+    } finally {
+      this.finishOperation();
     }
   }
 
@@ -1385,13 +1442,18 @@ export class StdioAcpClient implements AcpDriver {
     callbacks?: AcpPromptCallbacks,
     signal?: AbortSignal,
     images?: readonly AcpPromptImage[],
+    explicitTurnId?: string,
   ): Promise<AcpPromptResult> {
     const promptSignal = signal ?? AbortSignal.timeout(this.config.requestTimeoutMs);
     promptSignal.throwIfAborted();
+    if (this.turns.has(sessionId)) throw new Error('ACP session already has an active turn.');
+    if (this.replayingSessions.has(sessionId) || this.activeLoads.has(sessionId)) {
+      throw new Error('ACP session is being loaded.');
+    }
     const connection = this.connection;
     if (!connection || !this.hasSession(sessionId)) throw new Error('ACP session is no longer active.');
     if (this.queuedReload) throw new Error('ACP configuration is being reloaded.');
-    const turnId = `turn-${++this.turnSeq}-${Date.now().toString(36)}`;
+    const turnId = explicitTurnId ?? `turn-${++this.turnSeq}-${Date.now().toString(36)}`;
     const startedAt = Date.now();
     const tracker: ActiveTurnTracker = {
       turnId,
@@ -1415,14 +1477,13 @@ export class StdioAcpClient implements AcpDriver {
       imageCount: images?.length ?? 0,
     });
 
-    const prompt: ContentBlock[] = [{ type: 'text', text }];
-    if (images && images.length > 0) {
-      for (const img of images) {
-        prompt.push({ type: 'image', data: img.data, mimeType: img.mimeType });
-      }
-    }
-
     try {
+      const prompt: ContentBlock[] = [{ type: 'text', text }];
+      if (images && images.length > 0) {
+        for (const img of images) {
+          prompt.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+        }
+      }
       const response = await connection.agent.request(
         'session/prompt',
         {
