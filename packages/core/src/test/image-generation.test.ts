@@ -586,13 +586,21 @@ test('resolveBridgeSystemPrompt upgrades legacy V5 prompt and includes avatar-pe
     '- 适度带点情绪与 QQ 表情（如 微笑、doge、吃瓜、捂脸、666，不确定先查 list_qq_faces），但不每句都堆表情；不知道就直说不清楚，不装懂也不过度道歉。',
   ].join('\n');
 
+  const v6ContextGuidance =
+    '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员资料与画像、群信息/群文件、长期记忆与图片/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive" 或 source="onebot") 按日期、关键词或游标补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 需要看某位群友或当前发言者的头像、位置/地区、签名、等级、头衔或群名称/群简介/群公告/群荣誉/群头像时，可用 get_chat_member_profile 或 get_chat_group_info。若群成员的头像是清晰的人物、动漫/游戏角色或虚拟形象，即视为该成员的默认角色人设与外观参考（包含外貌、发型与服饰特征，但不包含头像中当下的情绪或表情）；当受邀绘制某位成员或群友同框/互动画面且 generate_image 可用时，先用 get_chat_member_profile 查看相关成员头像，将确认属于形象类的头像通过 generate_image.reference_images（type="user_avatar"）作为参考传入，并在 prompt 中简述关键外貌特征，同时明确按新场景重新绘制合适的神态与表情，避免生搬头像原有情绪（风景、文字、食物等非形象头像不强行当作角色外观）；3) 浏览群文件容量、目录与子文件夹用 list_group_files（可用 folder_ref 向下翻目录），配合 read_chat_asset 读取文件内容；4) 常规检索与读图可用 search_chat_messages（local 近期会自动同步 OneBot，若本地归档缺失或 Bot 曾离线请直接传 source="onebot" 通过 OneBot 协议实时分页拉取 QQ 端真实群聊/私聊历史） / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；5) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。';
+  const v6Prompt = v5Prompt.replace(v5ContextGuidance, v6ContextGuidance);
+
   const upgradedV1 = resolveBridgeSystemPrompt(v1Prompt);
   assert.equal(upgradedV1, DEFAULT_SYSTEM_PROMPT);
 
   const upgraded = resolveBridgeSystemPrompt(v5Prompt);
   assert.equal(upgraded, DEFAULT_SYSTEM_PROMPT);
-  assert.match(upgraded, /默认角色人设与外观参考（包含外貌、发型与服饰特征，但不包含头像中当下的情绪或表情）/u);
-  assert.match(upgraded, /generate_image\.reference_images（type="user_avatar"）/u);
+
+  const upgradedV6 = resolveBridgeSystemPrompt(v6Prompt);
+  assert.equal(upgradedV6, DEFAULT_SYSTEM_PROMPT);
+  assert.match(upgradedV6, /默认角色人设与外观参考（包含外貌、发型与服饰特征，但不包含头像中当下的情绪或表情）/u);
+  assert.match(upgradedV6, /generate_image\.reference_images（type="user_avatar"/u);
+  assert.match(upgradedV6, /严禁跳过查头像、严禁编造“原创角色 \/ 不使用真实头像”去替代群友/u);
   assert.equal(resolveBridgeSystemPrompt('自定义群人设'), '自定义群人设');
 });
 

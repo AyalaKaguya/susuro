@@ -281,20 +281,20 @@ const VIDEO_TOOL: ToolDefinition = {
 
 const GENERATE_IMAGE_TOOL: ToolDefinition = {
   name: 'generate_image',
-  description: `应用户明确请求生成图片、编辑工作区图片，或基于成员头像/群图片进行多图参考创作。若成员头像为清晰人物/动漫/游戏角色/虚拟形象，将其外观与服饰特征视作该成员默认人设（不含情绪/表情特征），并在 prompt 中明确描述外观且要求按新场景绘制合适表情（不要生搬头像原情绪）。支持 reference_images 传入最多 ${MAX_REFERENCE_IMAGES} 张参考图（超过 ${MAX_DIRECT_EDIT_IMAGES} 张时自动拼合映射）；立即返回后台任务，完成后续接对话并提供工作区预览，看过预览后决定发送或微调。提交成功只表示已经排队。`,
+  description: `应用户明确请求生成图片、编辑工作区图片，或基于群聊对话创作漫画/梗图/插画。凡画面涉及群友或群聊事件（如「画个四格漫画」、群友日常/互动/合影），即使未明说使用头像，也必须先调用 get_chat_member_profile 查看参与或提及的群成员头像：若头像为清晰人物/动漫/游戏角色/虚拟或拟人形象，将其外观与服饰视作该成员默认人设（不含情绪/表情），必须通过 reference_images（type="user_avatar"，附 label）传入，并在 prompt 中说明各人外貌特征及新场景下的表情动作（不要生搬头像原情绪，严禁用“原创角色/不使用头像”跳过群友人设）。支持 reference_images 传入最多 ${MAX_REFERENCE_IMAGES} 张参考图（超过 ${MAX_DIRECT_EDIT_IMAGES} 张时自动拼合映射）；立即返回后台任务，完成后续接对话并提供工作区预览，看过预览后决定发送或微调。提交成功只表示已经排队。`,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   inputSchema: {
     type: 'object',
     required: ['prompt'],
     properties: {
-      prompt: { type: 'string', minLength: 1, maxLength: 4000, description: '画面要求。含参考图或编辑时说明要保留的外观/服饰、要修改的内容及目标神态表情。' },
+      prompt: { type: 'string', minLength: 1, maxLength: 4000, description: '画面要求。含参考图或编辑时说明各参考角色要保留的外观/服饰、要修改的内容及目标神态表情；勿写“不使用头像”。' },
       size: { type: 'string', enum: IMAGE_SIZES, description: '可选尺寸。编辑或参考图生图时省略可沿用构图比例。' },
       source_path: { type: 'string', maxLength: 512, description: '单图微调时指定本会话已有 PNG、JPEG 或 WebP 文件的工作区相对路径。' },
       reference_images: {
         type: 'array',
         minItems: 1,
         maxItems: MAX_REFERENCE_IMAGES,
-        description: `可选多参考图列表（最多 ${MAX_REFERENCE_IMAGES} 项，超过 ${MAX_DIRECT_EDIT_IMAGES} 张自动拼图并附映射说明）。支持成员头像（user_avatar）、群聊图片（chat_asset）和工作区图片（workspace_path）。`,
+        description: `多参考图列表（最多 ${MAX_REFERENCE_IMAGES} 项，超过 ${MAX_DIRECT_EDIT_IMAGES} 张自动拼图并附映射说明）。绘制涉及群友的漫画/群像/场景时，应传入已确认属于人物/角色形象的成员头像（user_avatar）；也支持群聊图片（chat_asset）和工作区图片（workspace_path）。`,
         items: {
           type: 'object',
           required: ['type'],

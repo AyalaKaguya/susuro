@@ -32,7 +32,13 @@ const HUMANLIKE_STYLE_GUIDANCE = [
   ...CASUAL_TEXT_REPLY_GUIDANCE,
 ].join('\n');
 
-const IMAGE_GENERATION_GUIDANCE = '用户明确要求生成、编辑或参考头像/群图创作时，可以调用 generate_image（支持 reference_images 传入成员头像 user_avatar、群图片 chat_asset 或工作区图片 workspace_path，超过 4 张会自动拼合映射）。若所画群成员的头像是清晰的人物/动漫/游戏角色/虚拟形象，将其外观与服饰视作该成员默认人设（不含情绪/表情），先通过 get_chat_member_profile 确认头像，再传入 reference_images 并要求按新场景重新绘制表情。提交后结束本轮，后台完成会另起一轮并提供工作区图片。看过预览后再决定发送或微调。';
+const IMAGE_GENERATION_GUIDANCE = [
+  '[画图与群友人设规则]',
+  '1. 用户明确要求生成、编辑或创作图片（包括「画个四格漫画」「把刚才聊天画出来」「画群友梗图/日常/合影/单人画」等）时，若主题涉及群友发言或群聊事件，即使未明说使用头像，也默认以参与讨论/提及的群成员本人作为角色，严禁改用泛化的“原创角色”或“不使用头像”来绕过群友人设。',
+  '2. 前置必做：调用 generate_image 前，必须先用 get_chat_member_profile（多位参与者可并行调用）查看相关群成员头像（如清晰的人物、动漫/游戏角色、虚拟或拟人角色，属于该成员已授权的默认外观人设，但不包含头像当下的情绪/表情）。',
+  '3. 传入与控表情：将所有形象类头像通过 generate_image.reference_images（type="user_avatar"，附带 label）传入（支持最多 16 张，超 4 张自动拼合映射），在 prompt 中简述各成员外观特征，并明确要求按新场景绘制合适神态与表情（不要生搬头像原表情）。风景/文字/食物等非形象头像可自由设计。',
+  '4. 异步执行：提交 generate_image 后即可结束本轮，后台完成会另起一轮并提供工作区图片预览，看过后再决定发送或微调。',
+].join('\n');
 
 const GROUP_CHAOS_WINDOW_MS = 180_000;
 
@@ -851,7 +857,7 @@ export class ContextBuffer {
       const originalRef = input.triggerInbound.messageId && this.mapper?.toMsgRef(input.triggerInbound.messageId);
       sections.push([
         `[工作区图片已生成] ${imagePath}`,
-        '本轮附带该文件的实际预览。对照原请求检查构图、文字和细节。',
+        '本轮附带该文件的实际预览。对照原请求检查构图、文字、群友外观人设还原度与细节；若涉及群友或群聊漫画但未参考人物头像，应先调用 get_chat_member_profile 并用 reference_images(type="user_avatar") 重绘。',
         `满意且原请求需要交付时，调用 send_message 的 image 段并填写 workspace_path="${imagePath}"。${originalRef && !this.scopeId.startsWith('private:') ? `填写 reply_to_msg_ref="${originalRef}" 关联原请求。` : ''}`,
         `需要微调时，调用 generate_image 并填写 source_path="${imagePath}"，说明要修改和保留的部分，等下一张图生成后再决定。`,
       ].join('\n'));
