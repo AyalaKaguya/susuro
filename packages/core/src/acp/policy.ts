@@ -3,7 +3,7 @@ import type {
   PermissionOption,
   RequestPermissionRequest,
   RequestPermissionResponse,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 
 export interface PermissionDecision {
   readonly allowed: boolean;
@@ -263,5 +263,11 @@ export function buildClientCapabilities(allowedTools: readonly string[]): Client
       writeTextFile: allowWrite,
     },
     terminal: allowTerminal,
+    plan: {},
+    session: {
+      compaction: {},
+      notices: {},
+      cursors: {},
+    },
   };
 }

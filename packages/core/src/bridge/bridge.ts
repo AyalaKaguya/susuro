@@ -9,7 +9,8 @@ import type { ConfigService } from '../infra/config/service.js';
 import { TomlConfigSchema, toPlainObject, type HumanlikeConfig } from '../infra/config/schema.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import { findWakeWord } from '../infra/awareness/wake-words.js';
-import { ImageGenerationError, requestGeneratedImage, type ImageGenerationRequest } from '../infra/gateway/images.js';
+import { ImageGenerationError, requestGeneratedImage, type ImageGenerationRequest, type ImageReferenceInput } from '../infra/gateway/images.js';
+import { MAX_REFERENCE_IMAGES, packReferenceImages } from '../infra/gateway/image-compose.js';
 import { resolveGatewayProviderEndpoint } from '../infra/gateway/models.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
 import type { HumanlikeEngine } from '../infra/humanlike/engine.js';
@@ -30,7 +31,9 @@ import { countVisibleChars } from './reply-format.js';
 import {
   ConversationLoop,
   type InboundTurnMeta,
+  type LoopInspectionSnapshot,
   type LoopStatus,
+  type LoopTrackedSessionInfo,
   type MemoryRecallProvider,
 } from './conversation-loop.js';
 
@@ -103,6 +106,7 @@ export class AcpBridge {
   private imageHooks?: ChatImageHooks;
   private videoHooks?: ChatVideoHooks;
   private groupModeUpdater?: (scopeId: string, patch: GroupModePatchInput) => Promise<Record<string, unknown>>;
+  private sessionLifecycleListener?: (info: LoopTrackedSessionInfo) => void;
   private readonly pendingAudioWakes = new Map<string, {
     readonly inbound: QQInbound;
     readonly meta: InboundTurnMeta;
@@ -371,20 +375,55 @@ export class AcpBridge {
         ? resolveGatewayProviderEndpoint(config.gatewayModels, selection.provider)
         : resolveAcpProviderEndpoint(config.acp)).catch(() => undefined);
       if (!endpoint) throw new ImageGenerationError('生图供应商配置不可用');
-      const source = request.sourcePath ? await this.contextStore.readWorkspaceRasterImage(scopeId, request.sourcePath)
-        .catch(() => { throw new ImageGenerationError('无法读取工作区原图，请使用本会话的 PNG、JPEG 或 WebP 文件'); }) : undefined;
+      const refInputs: ImageReferenceInput[] = [];
+      const seenKeys = new Set<string>();
+      const pushRef = (ref: ImageReferenceInput) => {
+        const key = ref.type === 'workspace_path' ? `workspace_path:${ref.path}`
+          : ref.type === 'user_avatar' ? `user_avatar:${ref.userRef}`
+          : `chat_asset:${ref.assetRef}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          refInputs.push(ref);
+        }
+      };
+      if (request.sourcePath) {
+        pushRef({ type: 'workspace_path', path: request.sourcePath });
+      }
+      if (request.referenceImages) {
+        for (const ref of request.referenceImages) pushRef(ref);
+      }
+      if (refInputs.length > MAX_REFERENCE_IMAGES) {
+        throw new ImageGenerationError(`参考图最多支持 ${MAX_REFERENCE_IMAGES} 张`);
+      }
+
+      const resolvedRefs = await Promise.all(
+        refInputs.map(ref => this.contextStore.resolveReferenceImage(scopeId, ref, { signal, actorUserId: actor.userId })),
+      );
+      signal.throwIfAborted();
+      const packed = await packReferenceImages(resolvedRefs, { signal });
       signal.throwIfAborted();
       if (!this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
+
+      const sanitizedBasePrompt = this.contextStore.sanitizeText(scopeId, prompt);
+      const finalPrompt = packed.promptNote ? `${sanitizedBasePrompt}\n${packed.promptNote}` : sanitizedBasePrompt;
       const image = await requestGeneratedImage({ ...endpoint, model: selection.model }, {
-        ...request, prompt: this.contextStore.sanitizeText(scopeId, prompt),
-      }, source, signal);
+        ...request,
+        prompt: finalPrompt,
+      }, packed.images, signal);
       signal.throwIfAborted();
       if (!this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
       const saved = await this.contextStore.stageGeneratedImage(scopeId, image, signal)
         .catch(() => { throw new ImageGenerationError('无法保存生成的图片，请检查会话工作区配额'); });
       this.permission.audit.record({
         kind: 'workspace_write', scopeId, userId: actor.userId, role: this.permission.resolveRole(actor),
-        action: 'generate_image', allowed: true, reason: 'ok', meta: { bytes: image.bytes.byteLength, edited: Boolean(source) },
+        action: 'generate_image', allowed: true, reason: 'ok',
+        meta: {
+          bytes: image.bytes.byteLength,
+          edited: resolvedRefs.length > 0,
+          referenceCount: resolvedRefs.length,
+          apiImageCount: packed.images.length,
+          merged: packed.merged,
+        },
       });
       return saved;
     } finally {
@@ -524,6 +563,10 @@ export class AcpBridge {
     return this.getOrCreateLoop(scopeId).enqueueScheduledTask(event, { scopeId, userId }, canRun);
   }
 
+  setSessionLifecycleListener(listener?: (info: LoopTrackedSessionInfo) => void): void {
+    this.sessionLifecycleListener = listener;
+  }
+
   getLoopStatus(scopeId: string): LoopStatus {
     const loop = this.loops.get(scopeId);
     if (!loop) {
@@ -538,6 +581,50 @@ export class AcpBridge {
       };
     }
     return loop.getStatus();
+  }
+
+  getLoopInspection(scopeId: string, contextLimit = 60): LoopInspectionSnapshot {
+    const loop = this.loops.get(scopeId);
+    if (!loop) {
+      return {
+        scopeId,
+        status: this.getLoopStatus(scopeId),
+        activeTasks: [],
+        primaryDeliveredSeq: 0,
+        contextMessages: [],
+      };
+    }
+    return loop.getInspectionSnapshot(contextLimit);
+  }
+
+  listLoopInspections(contextLimit = 40): LoopInspectionSnapshot[] {
+    return [...this.loops.values()].map(loop => loop.getInspectionSnapshot(contextLimit));
+  }
+
+  async cancelScopeTurn(scopeId: string): Promise<boolean> {
+    const loop = this.loops.get(scopeId);
+    if (!loop) return false;
+    return await loop.cancelActiveTurn();
+  }
+
+  async resetScopeSession(scopeId: string): Promise<boolean> {
+    const loop = this.loops.get(scopeId);
+    if (!loop) return false;
+    return await loop.resetPrimarySession();
+  }
+
+  getScopeUserRefLabels(scopeId: string): Record<string, string> {
+    const labels: Record<string, string> = {};
+    const mapper = this.contextStore.getMapper(scopeId);
+    for (const [ref, uid] of mapper.listUserRefs()) {
+      const label = this.awareness.roster.getDisplayLabel(scopeId, uid, ref);
+      if (label) {
+        labels[ref] = label;
+      }
+    }
+    const cfg = this.configService.getEffectiveGroupConfig(scopeId);
+    labels.bot = cfg.humanlike.enabled ? cfg.humanlike.botName : 'Susuro(Bot)';
+    return labels;
   }
 
   private getOrCreateLoop(scopeId: string): ConversationLoop {
@@ -568,6 +655,7 @@ export class AcpBridge {
           getEffectiveConfig: scope => this.configService.getEffectiveGroupConfig(scope),
           getSessionModelOverrides: scope => this.configService.get().groups[scope]?.acp,
           setPendingReaction: (scope, msgId, active) => this.setPendingReaction(scope, msgId, active),
+          onSessionTracked: info => this.sessionLifecycleListener?.(info),
         },
       );
       this.loops.set(scopeId, loop);

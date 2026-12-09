@@ -32,7 +32,7 @@ const HUMANLIKE_STYLE_GUIDANCE = [
   ...CASUAL_TEXT_REPLY_GUIDANCE,
 ].join('\n');
 
-const IMAGE_GENERATION_GUIDANCE = '用户明确要求生成或编辑图片时，可以调用 generate_image。提交后结束本轮，后台完成会另起一轮并提供工作区图片。看过预览后再决定发送或微调。';
+const IMAGE_GENERATION_GUIDANCE = '用户明确要求生成、编辑或参考头像/群图创作时，可以调用 generate_image（支持 reference_images 传入成员头像 user_avatar、群图片 chat_asset 或工作区图片 workspace_path，超过 4 张会自动拼合映射）。若所画群成员的头像是清晰的人物/动漫/游戏角色/虚拟形象，将其外观与服饰视作该成员默认人设（不含情绪/表情），先通过 get_chat_member_profile 确认头像，再传入 reference_images 并要求按新场景重新绘制表情。提交后结束本轮，后台完成会另起一轮并提供工作区图片。看过预览后再决定发送或微调。';
 
 const GROUP_CHAOS_WINDOW_MS = 180_000;
 
@@ -111,6 +111,12 @@ export interface AsyncContinuationInput {
   readonly missedSinceDetach: readonly ContextMessage[];
   readonly nameMention?: boolean;
   readonly wakeWord?: WakeWordMatch;
+}
+
+export interface ContextBufferSnapshot {
+  readonly primaryDeliveredSeq: number;
+  readonly currentSeq: number;
+  readonly messages: readonly ContextMessage[];
 }
 
 export interface ContextTimelineSeed {
@@ -241,6 +247,15 @@ export class ContextBuffer {
     return this.messages.filter(
       msg => msg.seq > afterSeq && (!excludeMessageId || msg.messageId !== excludeMessageId),
     );
+  }
+
+  getSnapshot(limit = 60): ContextBufferSnapshot {
+    const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit)));
+    return {
+      primaryDeliveredSeq: this.primaryDeliveredSeq,
+      currentSeq: this.currentSeq,
+      messages: this.messages.slice(-safeLimit).map(msg => ({ ...msg })),
+    };
   }
 
   recentMessageIds(): readonly string[] {

@@ -107,6 +107,9 @@ export class PermissionEngine {
   }
 
   resolveRole(actor: ActorIdentity): RoleName {
+    if (actor.syntheticRole && actor.userId <= 0) {
+      return actor.syntheticRole;
+    }
     const rootCfg = this.configProvider.get();
     const effective = this.configProvider.getEffectiveGroupConfig(actor.scopeId);
     const userKey = String(actor.userId);

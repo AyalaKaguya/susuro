@@ -1,4 +1,4 @@
-export type ConsoleStreamEventType = 'connection' | 'inbound' | 'outbound' | 'config' | 'runtime' | 'memory' | 'scheduled_task';
+export type ConsoleStreamEventType = 'connection' | 'inbound' | 'outbound' | 'config' | 'runtime' | 'memory' | 'scheduled_task' | 'agent';
 
 export interface ConsoleStreamEvent {
   readonly id: string;
@@ -924,4 +924,193 @@ export interface HumanlikeDecisionsResponse {
   readonly selectedDate: string | null;
   readonly summary: HumanlikeBypassCounts;
   readonly items: readonly HumanlikeDecisionRow[];
+}
+
+export interface AcpCapabilitiesSummary {
+  readonly loadSession: boolean;
+  readonly listSessions: boolean;
+  readonly forkSession: boolean;
+  readonly resumeSession: boolean;
+  readonly closeSession: boolean;
+}
+
+export type AgentSessionKind =
+  | 'primary'
+  | 'admin_isolated'
+  | 'ephemeral'
+  | 'scheduled'
+  | 'console_direct'
+  | 'console_shadow'
+  | 'replay_fork';
+
+export type AgentSessionVirtualMode = 'live' | 'virtual' | 'replay_readonly';
+
+export interface AgentSessionRecord {
+  readonly sessionId: string;
+  readonly scopeId: string;
+  readonly scopeLabel?: string;
+  readonly kind: AgentSessionKind;
+  readonly virtualMode: AgentSessionVirtualMode;
+  readonly title?: string;
+  readonly cwd?: string;
+  readonly role?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly mode?: string;
+  readonly parentSessionId?: string;
+  readonly forkCursorId?: string;
+  readonly createdAt: number;
+  readonly lastActiveAt: number;
+  readonly turnCount: number;
+  readonly live: boolean;
+  readonly busy: boolean;
+  readonly fromAcpDiscovery?: boolean;
+}
+
+export type AgentTraceEventKind =
+  | 'acp_update'
+  | 'prompt_started'
+  | 'prompt_finished'
+  | 'permission_decision'
+  | 'mcp_tool_call'
+  | 'virtual_delivery'
+  | 'session_lifecycle'
+  | 'error';
+
+export interface AgentTraceEvent {
+  readonly seq: number;
+  readonly ts: number;
+  readonly sessionId: string;
+  readonly scopeId?: string;
+  readonly turnId?: string;
+  readonly kind: AgentTraceEventKind;
+  readonly payload: Record<string, unknown>;
+}
+
+export interface AgentContextMessageItem {
+  readonly seq: number;
+  readonly messageId?: string;
+  readonly userId: number;
+  readonly displayName?: string;
+  readonly role: 'user' | 'assistant';
+  readonly text: string;
+  readonly ts: number;
+  readonly replyToMsgId?: string;
+  readonly directedAtBot?: boolean;
+  readonly deliveredToPrimary: boolean;
+}
+
+export interface AgentActiveTaskItem {
+  readonly taskId: string;
+  readonly startedAt: number;
+  readonly messageId?: string;
+  readonly userId: number;
+  readonly textPreview: string;
+}
+
+export interface AgentScopeRuntimeSnapshot {
+  readonly scopeId: string;
+  readonly scopeLabel: string;
+  readonly scopeType: 'group' | 'private' | 'console';
+  readonly hasPrimarySession: boolean;
+  readonly primarySessionId?: string;
+  readonly primaryModel?: string;
+  readonly primaryReasoningEffort?: string;
+  readonly primaryBoundRole?: string;
+  readonly busy: boolean;
+  readonly turnCount: number;
+  readonly lastUsedAt: number | null;
+  readonly activeTaskCount: number;
+  readonly queueLength: number;
+  readonly contextMessageCount: number;
+  readonly primaryDeliveredSeq: number;
+  readonly activeTasks: readonly AgentActiveTaskItem[];
+  readonly contextMessages: readonly AgentContextMessageItem[];
+  readonly userRefLabels: Readonly<Record<string, string>>;
+}
+
+export interface AgentSessionConfigOptionDto {
+  readonly id: string;
+  readonly name?: string;
+  readonly currentValue?: string;
+  readonly options?: ReadonlyArray<{ readonly value: string; readonly name?: string }>;
+}
+
+export interface AgentWorkbenchOverviewResponse {
+  readonly acp: {
+    readonly state: string;
+    readonly pendingRestart: boolean;
+    readonly activeTurns: number;
+    readonly activeModel?: string;
+    readonly activeReasoningEffort?: string;
+    readonly globalSkills?: readonly string[];
+    readonly capabilities: AcpCapabilitiesSummary;
+  };
+  readonly scopes: readonly AgentScopeRuntimeSnapshot[];
+  readonly recentSessions: readonly AgentSessionRecord[];
+}
+
+export interface AgentSessionHistoryResponse {
+  readonly session: AgentSessionRecord;
+  readonly source: 'live_buffer' | 'acp_load' | 'merged';
+  readonly events: readonly AgentTraceEvent[];
+  readonly configOptions: readonly AgentSessionConfigOptionDto[];
+  readonly modes?: {
+    readonly currentModeId?: string;
+    readonly availableModes?: ReadonlyArray<{ readonly id: string; readonly name?: string }>;
+  };
+  readonly cursors: ReadonlyArray<{
+    readonly cursorId: string;
+    readonly eventSeq: number;
+    readonly label?: string;
+  }>;
+  readonly userRefLabels: Readonly<Record<string, string>>;
+}
+
+export interface CreateAgentSessionRequest {
+  readonly mode: 'console_direct' | 'console_shadow';
+  readonly targetScopeId?: string;
+  readonly title?: string;
+  readonly role?: 'admin' | 'member' | 'stranger';
+  readonly attachChatMcp?: boolean;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly initialMode?: string;
+}
+
+export interface ForkAgentSessionRequest {
+  readonly cursorId?: string;
+  readonly replayMode?: 'virtual' | 'replay_readonly';
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly initialMode?: string;
+  readonly title?: string;
+  readonly prompt?: string;
+}
+
+export interface PromptAgentSessionRequest {
+  readonly text: string;
+  readonly role?: 'admin' | 'member' | 'stranger';
+  readonly images?: ReadonlyArray<{ readonly data: string; readonly mimeType: string }>;
+  readonly async?: boolean;
+}
+
+export interface UpdateAgentSessionConfigRequest {
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly mode?: string;
+}
+
+export interface AgentSessionActionResponse {
+  readonly session: AgentSessionRecord;
+  readonly configOptions?: readonly AgentSessionConfigOptionDto[];
+  readonly modes?: AgentSessionHistoryResponse['modes'];
+}
+
+export interface PromptAgentSessionResponse {
+  readonly accepted: boolean;
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly outputText?: string;
+  readonly stopReason?: string;
 }

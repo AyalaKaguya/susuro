@@ -253,10 +253,14 @@ test('evaluatePermission and buildClientCapabilities enforce default zero-tool p
   assert.deepEqual(buildClientCapabilities([]), {
     fs: { readTextFile: false, writeTextFile: false },
     terminal: false,
+    plan: {},
+    session: { compaction: {}, notices: {}, cursors: {} },
   });
   assert.deepEqual(buildClientCapabilities(['read', 'search', 'fetch', 'view_image', 'web_search', 'subagent']), {
     fs: { readTextFile: true, writeTextFile: false },
     terminal: false,
+    plan: {},
+    session: { compaction: {}, notices: {}, cursors: {} },
   });
 });
 

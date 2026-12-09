@@ -8,6 +8,7 @@ export interface ActorIdentity {
   readonly displayName?: string;
   readonly privateSubType?: 'friend' | 'group' | 'other';
   readonly sourceGroupId?: number;
+  readonly syntheticRole?: RoleName;
 }
 
 export interface EffectivePermissions {

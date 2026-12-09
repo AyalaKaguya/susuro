@@ -2,7 +2,18 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
-import { MAX_GENERATED_IMAGE_BYTES, rasterImageMime, type WorkspaceRasterImage } from '../infra/gateway/images.js';
+import {
+  ImageGenerationError,
+  MAX_GENERATED_IMAGE_BYTES,
+  rasterImageMime,
+  type ImageReferenceInput,
+  type WorkspaceRasterImage,
+} from '../infra/gateway/images.js';
+import {
+  convertGifFirstFrameToPng,
+  isGifBuffer,
+  type NamedRasterReference,
+} from '../infra/gateway/image-compose.js';
 import { isIdentityAlias, normalizePersonName } from '../infra/memory/identities.js';
 import type { PersonIdentityHint } from '../infra/memory/people.js';
 import { sanitizeFilenameSegment } from '../infra/sandbox/filename.js';
@@ -2457,10 +2468,11 @@ export class ChatContextStore {
 
   async readWorkspaceRasterImage(scopeId: string, relativePath: string): Promise<WorkspaceRasterImage> {
     if (!this.deps.sandbox) throw new Error('工作区不可用');
+    const maxMb = Math.round(MAX_GENERATED_IMAGE_BYTES / (1024 * 1024));
     const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relativePath);
     const info = await stat(absPath);
     if (!info.isFile() || info.size <= 0 || info.size > MAX_GENERATED_IMAGE_BYTES) {
-      throw new Error('工作区图片为空或超过 4 MiB');
+      throw new Error(`工作区图片为空或超过 ${maxMb} MiB`);
     }
     const bytes = await readFile(absPath);
     const mimeType = rasterImageMime(bytes);
@@ -2468,10 +2480,83 @@ export class ChatContextStore {
     return { bytes, mimeType };
   }
 
+  async resolveReferenceImage(
+    scopeId: string,
+    ref: ImageReferenceInput,
+    opts?: { readonly signal?: AbortSignal; readonly actorUserId?: number },
+  ): Promise<NamedRasterReference> {
+    const toRaster = async (bytes: Buffer, fallbackError: string): Promise<WorkspaceRasterImage> => {
+      if (!bytes.byteLength || bytes.byteLength > MAX_GENERATED_IMAGE_BYTES) {
+        throw new ImageGenerationError(fallbackError);
+      }
+      if (isGifBuffer(bytes)) {
+        return convertGifFirstFrameToPng(bytes, opts?.signal);
+      }
+      const mimeType = rasterImageMime(bytes);
+      if (!mimeType) throw new ImageGenerationError(fallbackError);
+      return { bytes, mimeType };
+    };
+
+    switch (ref.type) {
+      case 'workspace_path': {
+        if (!this.deps.sandbox) throw new ImageGenerationError('工作区不可用');
+        const absPath = await this.deps.sandbox.resolveSafePath(scopeId, ref.path)
+          .catch(() => { throw new ImageGenerationError('无法读取工作区参考图，请使用本会话的图片路径'); });
+        const info = await stat(absPath)
+          .catch(() => { throw new ImageGenerationError('工作区参考图不存在或无法读取'); });
+        if (!info.isFile() || info.size <= 0 || info.size > MAX_GENERATED_IMAGE_BYTES) {
+          throw new ImageGenerationError('工作区参考图为空或超过大小限制');
+        }
+        const bytes = await readFile(absPath);
+        const image = await toRaster(bytes, '工作区参考图需为 PNG、JPEG、WebP 或 GIF 文件');
+        const label = ref.label ?? this.sanitizeText(scopeId, path.basename(ref.path));
+        return { image, ...(label ? { label } : {}) };
+      }
+
+      case 'user_avatar': {
+        const res = await this.getMemberProfile(scopeId, {
+          user_ref: ref.userRef,
+          actorUserId: opts?.actorUserId,
+          include_avatar: true,
+          cache_in_workspace: Boolean(this.deps.sandbox),
+        }).catch(() => { throw new ImageGenerationError(`无法获取成员 ${ref.userRef} 的头像`); });
+        if (!res.avatarImage?.data) {
+          throw new ImageGenerationError(`无法获取成员 ${ref.userRef} 的头像`);
+        }
+        const bytes = Buffer.from(res.avatarImage.data, 'base64');
+        const image = await toRaster(bytes, `成员 ${ref.userRef} 头像格式不受支持或超过大小限制`);
+        const defaultLabel = `${res.profile.display_name}(${res.profile.user_ref})头像`;
+        const label = ref.label ?? this.sanitizeText(scopeId, defaultLabel);
+        return { image, ...(label ? { label } : {}) };
+      }
+
+      case 'chat_asset': {
+        const archive = this.getArchive(scopeId);
+        const asset = archive.assetByRef.get(ref.assetRef.trim());
+        if (!asset || asset.kind !== 'image') {
+          throw new ImageGenerationError(`图片资源 ${ref.assetRef} 不存在或不是图片`);
+        }
+        if (asset.msgRef) {
+          const msg = archive.messageByRef.get(asset.msgRef);
+          if (msg?.rawMessageId && this.isMessageRecalled(scopeId, msg.rawMessageId)) {
+            throw new ImageGenerationError(`图片资源 ${ref.assetRef} 所在消息已撤回`);
+          }
+        }
+        const read = await this.readImageForVision(scopeId, asset.assetRef)
+          .catch(() => { throw new ImageGenerationError(`无法读取群图片 ${ref.assetRef}`); });
+        const bytes = Buffer.from(read.data, 'base64');
+        const image = await toRaster(bytes, `群图片 ${ref.assetRef} 格式不受支持或超过大小限制`);
+        const label = ref.label ?? `群图片(${asset.assetRef})`;
+        return { image, ...(label ? { label } : {}) };
+      }
+    }
+  }
+
   async stageGeneratedImage(scopeId: string, image: WorkspaceRasterImage, signal: AbortSignal): Promise<string> {
     const { bytes, mimeType } = image;
+    const maxMb = Math.round(MAX_GENERATED_IMAGE_BYTES / (1024 * 1024));
     if (!bytes.length || bytes.byteLength > MAX_GENERATED_IMAGE_BYTES || rasterImageMime(bytes) !== mimeType) {
-      throw new Error('生成图片格式无效或超过 4 MiB');
+      throw new Error(`生成图片格式无效或超过 ${maxMb} MiB`);
     }
     const extension = mimeType === 'image/jpeg' ? 'jpg' : mimeType.split('/')[1];
     const { absPath, relPath } = await this.ensureWritablePath(scopeId, `outbox/generated-${randomUUID()}.${extension}`);

@@ -17,6 +17,7 @@ import {
   ScrollText,
   ShieldAlert,
   Sparkles,
+  Terminal,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -33,6 +34,7 @@ import {
 export const CONSOLE_NAV_ITEMS = [
   { href: '/', label: '总览', icon: Activity },
   { href: '/groups', label: '消息源', icon: Radio },
+  { href: '/agent', label: 'Agent', icon: Terminal },
   { href: '/entities', label: '实体', icon: Contact },
   { href: '/permissions', label: '权限', icon: KeyRound },
   { href: '/firewall', label: '防火墙', icon: ShieldAlert },

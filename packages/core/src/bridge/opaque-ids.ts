@@ -15,6 +15,10 @@ class BoundedBiMap<K, V> {
     return this.reverse.get(value);
   }
 
+  entries(): IterableIterator<[K, V]> {
+    return this.forward.entries();
+  }
+
   set(key: K, value: V, protectedKey?: K): void {
     const existing = this.forward.get(key);
     if (existing !== undefined) return;
@@ -129,6 +133,17 @@ export class OpaqueIdMapper {
   resolveUserId(ref: string): number | undefined {
     const id = Number(this.resolveUserKey(ref));
     return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+  }
+
+  listUserRefs(): ReadonlyArray<readonly [string, number]> {
+    const out: Array<readonly [string, number]> = [];
+    for (const [userKey, ref] of this.users.entries()) {
+      const uid = Number(userKey);
+      if (Number.isSafeInteger(uid) && uid > 0) {
+        out.push([ref, uid] as const);
+      }
+    }
+    return out;
   }
 
   toMsgRef(messageId: string): string {

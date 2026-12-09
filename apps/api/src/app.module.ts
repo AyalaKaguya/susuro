@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConsoleTokenGuard } from './auth/console-token.guard.js';
 import { ModelConfigGuard } from './auth/model-config.guard.js';
+import { AgentController } from './controllers/agent.controller.js';
 import { AuditController } from './controllers/audit.controller.js';
 import { ConfigController } from './controllers/config.controller.js';
 import { DirectoryController } from './controllers/directory.controller.js';
@@ -24,10 +25,12 @@ import { SandboxAuditService } from './runtime/sandbox-audit.service.js';
 import { ScheduledTaskService } from './runtime/scheduled-task.service.js';
 import { SusuroRuntimeService } from './runtime/susuro-runtime.service.js';
 import { TokenUsageService } from './runtime/token-usage.service.js';
+import { AgentWorkbenchService } from './runtime/agent-workbench.service.js';
 
 @Module({
   controllers: [
     OverviewController,
+    AgentController,
     ConfigController,
     ModelsController,
     MemoryController,
@@ -52,6 +55,7 @@ import { TokenUsageService } from './runtime/token-usage.service.js';
     ScheduledTaskService,
     MemoryLabService,
     TokenUsageService,
+    AgentWorkbenchService,
     ConsoleTokenGuard,
     ModelConfigGuard,
   ],

@@ -2,7 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AcpMcpServerDeclaration } from '../acp/client.js';
 import type { RoleName } from '../infra/config/schema.js';
-import { IMAGE_SIZES, type ImageGenerationRequest } from '../infra/gateway/images.js';
+import { IMAGE_SIZES, type ImageGenerationRequest, type ImageReferenceInput } from '../infra/gateway/images.js';
+import { MAX_DIRECT_EDIT_IMAGES, MAX_REFERENCE_IMAGES } from '../infra/gateway/image-compose.js';
 import type { ActorIdentity, EffectivePermissions } from '../infra/permission/types.js';
 import type { SandboxExecResult } from '../infra/sandbox/types.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
@@ -22,6 +23,34 @@ import {
 } from './reply-format.js';
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_OBSERVED_TOOL_PREVIEW_CHARS = 2000;
+
+export type McpSessionMode = 'live' | 'virtual' | 'replay_readonly';
+
+export interface VirtualDeliveryRecord {
+  readonly ts: number;
+  readonly scopeId: string;
+  readonly acpSessionId?: string;
+  readonly kind: 'message' | 'voice' | 'forward_bundle' | 'file' | 'blocked_side_effect';
+  readonly text?: string;
+  readonly fileName?: string;
+  readonly bytes?: number;
+  readonly nodeCount?: number;
+  readonly toolName?: string;
+  readonly reason?: string;
+}
+
+export interface McpToolCallObservedEvent {
+  readonly ts: number;
+  readonly scopeId: string;
+  readonly acpSessionId?: string;
+  readonly mode: McpSessionMode;
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly resultPreview: string;
+  readonly isError: boolean;
+  readonly durationMs: number;
+}
 
 export interface WorkspaceWritePermissionCheck {
   readonly allowed: boolean;
@@ -137,6 +166,10 @@ interface TurnDelivery {
 interface SessionState {
   readonly token: string;
   readonly scopeId: string;
+  readonly mode: McpSessionMode;
+  readonly allowWorkspaceWrite: boolean;
+  readonly onVirtualDelivery?: (delivery: VirtualDeliveryRecord) => void;
+  acpSessionId?: string;
   actor?: ActorIdentity;
   triggerInbound?: QQInbound;
   turnDelivery: TurnDelivery;
@@ -248,15 +281,33 @@ const VIDEO_TOOL: ToolDefinition = {
 
 const GENERATE_IMAGE_TOOL: ToolDefinition = {
   name: 'generate_image',
-  description: '应用户明确请求生成图片或调整工作区中的一张图片。立即返回后台任务，完成后续接对话并提供工作区预览。看过图片后决定发送或用 source_path 微调。提交成功只表示已经排队。',
+  description: `应用户明确请求生成图片、编辑工作区图片，或基于成员头像/群图片进行多图参考创作。若成员头像为清晰人物/动漫/游戏角色/虚拟形象，将其外观与服饰特征视作该成员默认人设（不含情绪/表情特征），并在 prompt 中明确描述外观且要求按新场景绘制合适表情（不要生搬头像原情绪）。支持 reference_images 传入最多 ${MAX_REFERENCE_IMAGES} 张参考图（超过 ${MAX_DIRECT_EDIT_IMAGES} 张时自动拼合映射）；立即返回后台任务，完成后续接对话并提供工作区预览，看过预览后决定发送或微调。提交成功只表示已经排队。`,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   inputSchema: {
     type: 'object',
     required: ['prompt'],
     properties: {
-      prompt: { type: 'string', minLength: 1, maxLength: 4000, description: '画面要求。编辑时说明要修改和保留的部分。' },
-      size: { type: 'string', enum: IMAGE_SIZES, description: '可选尺寸。编辑时省略可沿用构图比例。' },
-      source_path: { type: 'string', maxLength: 512, description: '微调时指定本会话已有 PNG、JPEG 或 WebP 文件的工作区相对路径。' },
+      prompt: { type: 'string', minLength: 1, maxLength: 4000, description: '画面要求。含参考图或编辑时说明要保留的外观/服饰、要修改的内容及目标神态表情。' },
+      size: { type: 'string', enum: IMAGE_SIZES, description: '可选尺寸。编辑或参考图生图时省略可沿用构图比例。' },
+      source_path: { type: 'string', maxLength: 512, description: '单图微调时指定本会话已有 PNG、JPEG 或 WebP 文件的工作区相对路径。' },
+      reference_images: {
+        type: 'array',
+        minItems: 1,
+        maxItems: MAX_REFERENCE_IMAGES,
+        description: `可选多参考图列表（最多 ${MAX_REFERENCE_IMAGES} 项，超过 ${MAX_DIRECT_EDIT_IMAGES} 张自动拼图并附映射说明）。支持成员头像（user_avatar）、群聊图片（chat_asset）和工作区图片（workspace_path）。`,
+        items: {
+          type: 'object',
+          required: ['type'],
+          properties: {
+            type: { type: 'string', enum: ['user_avatar', 'chat_asset', 'workspace_path'] },
+            user_ref: { type: 'string', maxLength: 64, description: 'type=user_avatar 时必填，成员句柄（如 u1/bot）。' },
+            asset_ref: { type: 'string', maxLength: 64, description: 'type=chat_asset 时必填，图片句柄（如 a1）。' },
+            path: { type: 'string', maxLength: 512, description: 'type=workspace_path 时必填，本会话工作区相对图片路径。' },
+            label: { type: 'string', maxLength: 60, description: '可选标签，如人物称呼或参考用途，便于多图映射对齐。' },
+          },
+          additionalProperties: false,
+        },
+      },
     },
     additionalProperties: false,
   },
@@ -880,6 +931,7 @@ export class ChatMcpServer {
   private server: Server | undefined;
   private listenUrl: string | undefined;
   private startPromise: Promise<void> | undefined;
+  private toolCallObserver?: (event: McpToolCallObservedEvent) => void;
 
   constructor(
     private readonly contextStore: ChatContextStore,
@@ -945,12 +997,44 @@ export class ChatMcpServer {
     return this.listenUrl;
   }
 
+  setToolCallObserver(observer?: (event: McpToolCallObservedEvent) => void): void {
+    this.toolCallObserver = observer;
+  }
+
+  bindAcpSessionId(sessionToken: string | undefined, acpSessionId: string): void {
+    if (!sessionToken) return;
+    const session = this.sessions.get(sessionToken);
+    if (session) session.acpSessionId = acpSessionId;
+  }
+
   registerSession(scopeId: string, initialActor?: ActorIdentity): string {
     const token = randomBytes(20).toString('hex');
     this.sessions.set(token, {
       token,
       scopeId,
+      mode: 'live',
+      allowWorkspaceWrite: true,
       ...(initialActor ? { actor: initialActor } : {}),
+      turnDelivery: { sentCount: 0 },
+    });
+    return token;
+  }
+
+  registerVirtualSession(options: {
+    readonly scopeId: string;
+    readonly actor?: ActorIdentity;
+    readonly mode: 'virtual' | 'replay_readonly';
+    readonly allowWorkspaceWrite?: boolean;
+    readonly onVirtualDelivery?: (delivery: VirtualDeliveryRecord) => void;
+  }): string {
+    const token = randomBytes(20).toString('hex');
+    this.sessions.set(token, {
+      token,
+      scopeId: options.scopeId,
+      mode: options.mode,
+      allowWorkspaceWrite: options.mode === 'virtual' && Boolean(options.allowWorkspaceWrite),
+      onVirtualDelivery: options.onVirtualDelivery,
+      ...(options.actor ? { actor: options.actor } : {}),
       turnDelivery: { sentCount: 0 },
     });
     return token;
@@ -961,6 +1045,8 @@ export class ChatMcpServer {
     this.sessions.set(token, {
       token,
       scopeId: actor.scopeId,
+      mode: 'live',
+      allowWorkspaceWrite: false,
       actor,
       turnDelivery: { sentCount: 0 },
       scheduled: { actor, event, canRun },
@@ -1170,12 +1256,20 @@ export class ChatMcpServer {
         const name = asStr(params.name);
         if (!name) throw new Error('Tool name is required');
         const args = asPlainObj(params.arguments);
+        const startedAt = Date.now();
         try {
           const content = await this.callTool(session, name, args);
+          this.emitObservedToolCall(session, name, args, content, false, Date.now() - startedAt);
           return { content, isError: false };
         } catch (error) {
+          const errText = this.contextStore.sanitizeText(
+            session.scopeId,
+            error instanceof Error ? error.message : String(error),
+          );
+          const content: ToolContentBlock[] = [{ type: 'text', text: errText }];
+          this.emitObservedToolCall(session, name, args, content, true, Date.now() - startedAt);
           return {
-            content: [{ type: 'text', text: this.contextStore.sanitizeText(session.scopeId, error instanceof Error ? error.message : String(error)) }],
+            content,
             isError: true,
           };
         }
@@ -1280,7 +1374,57 @@ export class ChatMcpServer {
     return !perms.isBlocked && perms.sandboxLevel !== 'none';
   }
 
+  private isWorkspaceWriteBlocked(session: SessionState): boolean {
+    return session.mode === 'replay_readonly' || (session.mode === 'virtual' && !session.allowWorkspaceWrite);
+  }
+
+  private emitVirtualBlocked(session: SessionState, toolName: string, reason: string): ToolContentBlock[] {
+    session.onVirtualDelivery?.({
+      ts: Date.now(),
+      scopeId: session.scopeId,
+      acpSessionId: session.acpSessionId,
+      kind: 'blocked_side_effect',
+      toolName,
+      reason,
+    });
+    return [{ type: 'text', text: JSON.stringify({ simulated: true, blocked: true, reason, tool: toolName }) }];
+  }
+
+  private emitObservedToolCall(
+    session: SessionState,
+    toolName: string,
+    args: Record<string, unknown>,
+    content: readonly ToolContentBlock[],
+    isError: boolean,
+    durationMs: number,
+  ): void {
+    const observer = this.toolCallObserver;
+    if (!observer) return;
+    try {
+      const mapper = this.contextStore.getMapper(session.scopeId);
+      const sanitizedArgs = sanitizeToolValue(args, text => mapper.sanitizeText(text)) as Record<string, unknown>;
+      const rawPreview = content
+        .map(block => (block.type === 'text' ? block.text : `[image:${block.mimeType}]`))
+        .join('\n');
+      const resultPreview = mapper.sanitizeText(rawPreview).slice(0, MAX_OBSERVED_TOOL_PREVIEW_CHARS);
+      observer({
+        ts: Date.now(),
+        scopeId: session.scopeId,
+        acpSessionId: session.acpSessionId,
+        mode: session.mode,
+        toolName,
+        args: sanitizedArgs,
+        resultPreview,
+        isError,
+        durationMs,
+      });
+    } catch {
+      // Telemetry observer must never break MCP tool calls.
+    }
+  }
+
   private canWriteWorkspace(session: SessionState): boolean {
+    if (this.isWorkspaceWriteBlocked(session)) return false;
     const perms = this.resolveSessionPermissions(session);
     if (perms) {
       return !perms.isBlocked && (perms.sandboxLevel === 'workspace-rw' || perms.sandboxLevel === 'exec-sandboxed');
@@ -1346,6 +1490,13 @@ export class ChatMcpServer {
         },
       });
       throw new Error(`Workspace read denied: ${reason}`);
+    }
+
+    if (kind === 'workspace_write' && this.isWorkspaceWriteBlocked(session)) {
+      const reason = session.mode === 'replay_readonly'
+        ? 'replay_readonly_workspace_write_disabled'
+        : 'virtual_workspace_write_disabled';
+      return this.emitVirtualBlocked(session, action, reason) as unknown as T;
     }
 
     if (kind === 'workspace_write' && this.callbacks.canWriteWorkspace) {
@@ -1436,7 +1587,7 @@ export class ChatMcpServer {
     const isGroupScope = /^[1-9]\d*$/u.test(session.scopeId);
     return [
       ...baseTools,
-      ...(allowRichOutbound && this.callbacks.sendVoice && this.callbacks.canSendVoice?.(session.scopeId) ? [VOICE_REPLY_TOOL] : []),
+      ...(allowRichOutbound && (session.mode !== 'live' || (this.callbacks.sendVoice && this.callbacks.canSendVoice?.(session.scopeId))) ? [VOICE_REPLY_TOOL] : []),
       ...(allowMemory && this.callbacks.getAudioHooks?.() ? AUDIO_TOOLS : []),
       ...(allowMemory && this.callbacks.getImageHooks?.() ? [IMAGE_TOOL] : []),
       ...(allowMemory && this.callbacks.getVideoHooks?.()?.enabled() ? [VIDEO_TOOL] : []),
@@ -1482,6 +1633,8 @@ export class ChatMcpServer {
     if (name === 'list_scheduled_tasks') {
       if (Object.keys(args).length) throw new Error('查看定时任务不接受参数');
       result = { tasks: (await hooks.list(scopeId, actor.userId)).map(task => this.projectScheduledTask(scopeId, task)) };
+    } else if (session.mode !== 'live') {
+      return this.emitVirtualBlocked(session, name, 'virtual_session_side_effect_disabled');
     } else if (name === 'cancel_scheduled_task') {
       if (!id || Object.keys(args).some(key => key !== 'id')) throw new Error('取消定时任务须指定任务 ID');
       result = this.projectScheduledTask(scopeId, await hooks.cancel(scopeId, actor.userId, id));
@@ -1591,6 +1744,9 @@ export class ChatMcpServer {
 
     switch (name) {
       case 'exec_sandbox_command': {
+        if (this.isWorkspaceWriteBlocked(session)) {
+          return this.emitVirtualBlocked(session, name, 'virtual_session_side_effect_disabled');
+        }
         if (!this.callbacks.execSandboxCommand) {
           throw new Error('当前运行时未接入沙箱执行器');
         }
@@ -1677,6 +1833,9 @@ export class ChatMcpServer {
       }
 
       case 'manage_group_mode': {
+        if (session.mode !== 'live') {
+          return this.emitVirtualBlocked(session, name, 'virtual_session_side_effect_disabled');
+        }
         if (!/^[1-9]\d*$/u.test(scopeId)) {
           throw new Error('manage_group_mode 仅支持在受管群聊中使用');
         }
@@ -1721,6 +1880,9 @@ export class ChatMcpServer {
       }
 
       case 'recall_bot_message': {
+        if (session.mode !== 'live') {
+          return this.emitVirtualBlocked(session, name, 'virtual_session_side_effect_disabled');
+        }
         if (!this.callbacks.recallBotMessage) {
           throw new Error('当前运行时未接入消息撤回能力');
         }
@@ -1768,6 +1930,9 @@ export class ChatMcpServer {
           }];
         }
         if (action === 'cancel') {
+          if (session.mode !== 'live') {
+            return this.emitVirtualBlocked(session, name, 'virtual_session_side_effect_disabled');
+          }
           if (!id || Object.keys(args).some(k => k !== 'action' && k !== 'id') || !hooks.cancelAnyInScope) {
             throw new Error('取消定时任务须指定有效 id');
           }
@@ -1833,6 +1998,9 @@ export class ChatMcpServer {
 
     switch (name) {
       case 'generate_image': {
+        if (session.mode !== 'live') {
+          return this.emitVirtualBlocked(session, name, 'virtual_session_side_effect_disabled');
+        }
         if (!session.queueImage || session.turnSignal?.aborted || !this.canGenerateImage(session)) {
           throw new Error('当前会话无法提交生图任务');
         }
@@ -1841,12 +2009,88 @@ export class ChatMcpServer {
         const size = IMAGE_SIZES.find(value => value === args.size);
         if (!prompt || prompt.length > 4000 || (args.size !== undefined && !size)
           || (args.source_path !== undefined && (!rawPath || rawPath.length > 512))
-          || Object.keys(args).some(key => !['prompt', 'size', 'source_path'].includes(key))) {
-          throw new Error('生图参数无效，请提供画面要求和可选的工作区图片路径');
+          || Object.keys(args).some(key => !['prompt', 'size', 'source_path', 'reference_images'].includes(key))) {
+          throw new Error('生图参数无效，请提供画面要求和可选的图片参考参数');
         }
         const sourcePath = rawPath ? this.contextStore.sanitizeText(scopeId, rawPath) : undefined;
         if (sourcePath !== rawPath) throw new Error('请使用工作区提供的相对图片路径');
-        const taskId = session.queueImage({ prompt: this.contextStore.sanitizeText(scopeId, prompt), size, sourcePath });
+
+        let referenceImages: ImageReferenceInput[] | undefined;
+        if (args.reference_images !== undefined) {
+          if (!Array.isArray(args.reference_images) || args.reference_images.length < 1 || args.reference_images.length > MAX_REFERENCE_IMAGES) {
+            throw new Error(`reference_images 必须是 1～${MAX_REFERENCE_IMAGES} 项的数组`);
+          }
+          const parsedRefs: ImageReferenceInput[] = [];
+          const seen = new Set<string>(sourcePath ? [`workspace_path:${sourcePath}`] : []);
+          for (const rawItem of args.reference_images) {
+            if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+              throw new Error('reference_images 每一项必须是对象');
+            }
+            const item = rawItem as Record<string, unknown>;
+            if (Object.keys(item).some(k => !['type', 'user_ref', 'asset_ref', 'path', 'label'].includes(k))) {
+              throw new Error('reference_images 包含未支持字段');
+            }
+            const type = asStr(item.type);
+            const rawLabel = item.label === undefined ? undefined : asStr(item.label);
+            if (item.label !== undefined && (!rawLabel || rawLabel.length > 60)) {
+              throw new Error('reference_images.label 必须是非空且不超过 60 字的字符串');
+            }
+            const label = rawLabel ? this.contextStore.sanitizeText(scopeId, rawLabel).trim() : undefined;
+            if (type === 'user_avatar') {
+              if (!this.canUseMemberInfoTools(session)) {
+                throw new Error('当前权限等级未开放群成员头像参考');
+              }
+              const userRef = asStr(item.user_ref);
+              if (!userRef || userRef.length > 64 || item.asset_ref !== undefined || item.path !== undefined
+                || this.contextStore.sanitizeText(scopeId, userRef) !== userRef) {
+                throw new Error('user_avatar 参考项需提供有效的 user_ref');
+              }
+              const key = `user_avatar:${userRef}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                parsedRefs.push({ type: 'user_avatar', userRef, ...(label ? { label } : {}) });
+              }
+            } else if (type === 'chat_asset') {
+              if (!this.canUseMemoryTools(session)) {
+                throw new Error('当前权限等级未开放群聊图片参考');
+              }
+              const assetRef = asStr(item.asset_ref);
+              if (!assetRef || assetRef.length > 64 || item.user_ref !== undefined || item.path !== undefined
+                || this.contextStore.sanitizeText(scopeId, assetRef) !== assetRef) {
+                throw new Error('chat_asset 参考项需提供有效的 asset_ref');
+              }
+              const key = `chat_asset:${assetRef}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                parsedRefs.push({ type: 'chat_asset', assetRef, ...(label ? { label } : {}) });
+              }
+            } else if (type === 'workspace_path') {
+              const refPath = asStr(item.path);
+              if (!refPath || refPath.length > 512 || item.user_ref !== undefined || item.asset_ref !== undefined
+                || this.contextStore.sanitizeText(scopeId, refPath) !== refPath) {
+                throw new Error('workspace_path 参考项需提供有效的工作区相对路径');
+              }
+              const key = `workspace_path:${refPath}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                parsedRefs.push({ type: 'workspace_path', path: refPath, ...(label ? { label } : {}) });
+              }
+            } else {
+              throw new Error('reference_images.type 必须是 user_avatar、chat_asset 或 workspace_path');
+            }
+          }
+          if ((sourcePath ? 1 : 0) + parsedRefs.length > MAX_REFERENCE_IMAGES) {
+            throw new Error(`参考图总数不能超过 ${MAX_REFERENCE_IMAGES} 张`);
+          }
+          if (parsedRefs.length > 0) referenceImages = parsedRefs;
+        }
+
+        const taskId = session.queueImage({
+          prompt: this.contextStore.sanitizeText(scopeId, prompt),
+          size,
+          sourcePath,
+          ...(referenceImages ? { referenceImages } : {}),
+        });
         return [{ type: 'text', text: JSON.stringify({ status: 'queued', task_id: taskId }) }];
       }
       case 'inspect_video': {
@@ -1898,14 +2142,26 @@ export class ChatMcpServer {
         if (!this.canUseRichOutbound(session)) {
           throw new Error('当前权限等级未开放语音回复');
         }
-        if (!this.callbacks.sendVoice || !this.callbacks.canSendVoice?.(scopeId)) {
-          throw new Error('当前会话未启用语音合成');
-        }
         if (Object.keys(args).some(key => key !== 'text') || typeof args.text !== 'string') {
           throw new Error('语音回复仅接受文字');
         }
         const text = stripMarkdownFormatting(args.text).text.trim();
         if (!text) throw new Error('语音回复文字不能为空');
+        if (session.mode !== 'live') {
+          this.recordTurnDelivery(turnDelivery);
+          const msgRef = `v${turnDelivery.sentCount}`;
+          session.onVirtualDelivery?.({
+            ts: Date.now(),
+            scopeId,
+            acpSessionId: session.acpSessionId,
+            kind: 'voice',
+            text,
+          });
+          return [{ type: 'text', text: JSON.stringify({ sent: true, virtual: true, msg_ref: msgRef }) }];
+        }
+        if (!this.callbacks.sendVoice || !this.callbacks.canSendVoice?.(scopeId)) {
+          throw new Error('当前会话未启用语音合成');
+        }
         const result = await this.callbacks.sendVoice({
           scopeId,
           text,
@@ -2428,6 +2684,29 @@ export class ChatMcpServer {
             `单条 send_message 回复正文共 ${resolved.plainTextChars} 字，超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字上限，本次消息未发送。${rewriteAdvice}${mdSuffix}`,
           );
         }
+        const markdownNotice = resolved.markdownStripped
+          ? `检测到回复包含 Markdown 符号（${formatMarkdownKindsZh(resolved.detectedMarkdownKinds)}），已自动清理为纯文本后发出。QQ 聊天严禁使用 Markdown 符号，请后续直接输出纯文本。`
+          : undefined;
+        if (session.mode !== 'live') {
+          this.recordTurnDelivery(turnDelivery);
+          const msgRef = `v${turnDelivery.sentCount}`;
+          session.onVirtualDelivery?.({
+            ts: Date.now(),
+            scopeId,
+            acpSessionId: session.acpSessionId,
+            kind: 'message',
+            text: resolved.summaryText,
+          });
+          return [{
+            type: 'text',
+            text: JSON.stringify({
+              sent: true,
+              virtual: true,
+              msg_ref: msgRef,
+              ...(resolved.markdownStripped ? { markdown_stripped: true, notice: markdownNotice } : {}),
+            }),
+          }];
+        }
         const sendRes = await this.callbacks.sendSegments({
           scopeId,
           segments: resolved.segments,
@@ -2441,9 +2720,6 @@ export class ChatMcpServer {
         }
         this.recordTurnDelivery(turnDelivery);
         const msgRef = sendRes.messageId ? mapper.toMsgRef(sendRes.messageId) : undefined;
-        const markdownNotice = resolved.markdownStripped
-          ? `检测到回复包含 Markdown 符号（${formatMarkdownKindsZh(resolved.detectedMarkdownKinds)}），已自动清理为纯文本后发出。QQ 聊天严禁使用 Markdown 符号，请后续直接输出纯文本。`
-          : undefined;
         return [{
           type: 'text',
           text: JSON.stringify({
@@ -2500,6 +2776,31 @@ export class ChatMcpServer {
         }
 
         const targetUserId = session.triggerInbound?.userId ?? session.actor?.userId;
+        const markdownNotice = anyMarkdownStripped
+          ? `检测到合并转发节点包含 Markdown 符号（${formatMarkdownKindsZh([...detectedMarkdownKinds])}），已自动清理为纯文本后发出。QQ 聊天严禁使用 Markdown 符号，请后续直接输出纯文本。`
+          : undefined;
+        if (session.mode !== 'live') {
+          this.recordTurnDelivery(turnDelivery);
+          const msgRef = `v${turnDelivery.sentCount}`;
+          session.onVirtualDelivery?.({
+            ts: Date.now(),
+            scopeId,
+            acpSessionId: session.acpSessionId,
+            kind: 'forward_bundle',
+            text: summaryLines.join('\n'),
+            nodeCount: nodes.length,
+          });
+          return [{
+            type: 'text',
+            text: JSON.stringify({
+              sent: true,
+              virtual: true,
+              node_count: nodes.length,
+              msg_ref: msgRef,
+              ...(anyMarkdownStripped ? { markdown_stripped: true, notice: markdownNotice } : {}),
+            }),
+          }];
+        }
         const sendRes = await this.callbacks.sendForwardBundle({
           scopeId,
           nodes,
@@ -2512,9 +2813,6 @@ export class ChatMcpServer {
         }
         this.recordTurnDelivery(turnDelivery);
         const msgRef = sendRes.messageId ? mapper.toMsgRef(sendRes.messageId) : undefined;
-        const markdownNotice = anyMarkdownStripped
-          ? `检测到合并转发节点包含 Markdown 符号（${formatMarkdownKindsZh([...detectedMarkdownKinds])}），已自动清理为纯文本后发出。QQ 聊天严禁使用 Markdown 符号，请后续直接输出纯文本。`
-          : undefined;
         return [{
           type: 'text',
           text: JSON.stringify({
@@ -2533,6 +2831,21 @@ export class ChatMcpServer {
           workspacePath: asStr(args.workspace_path),
           name: asStr(args.name),
         });
+        if (session.mode !== 'live') {
+          this.recordTurnDelivery(turnDelivery);
+          session.onVirtualDelivery?.({
+            ts: Date.now(),
+            scopeId,
+            acpSessionId: session.acpSessionId,
+            kind: 'file',
+            fileName: resolved.fileName,
+            bytes: resolved.bytes,
+          });
+          return [{
+            type: 'text',
+            text: JSON.stringify({ sent: true, virtual: true, file_name: resolved.fileName, bytes: resolved.bytes }),
+          }];
+        }
         const sendRes = await this.callbacks.sendFile({
           scopeId,
           fileDataUri: resolved.base64DataUri,

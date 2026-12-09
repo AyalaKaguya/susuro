@@ -13,11 +13,13 @@ import {
   type McpServer,
   type RequestPermissionRequest,
   type SessionConfigOption,
+  type SessionModeState,
   type SessionNotification,
+  type ListSessionsResponse,
   type StopReason,
   type ToolCallStatus,
   type ToolKind,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import type { AcpConfig, ReasoningEffort } from '../config.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
 import { prepareCodexRuntime, type ResolvedAcpModelSettings } from './codex-home.js';
@@ -26,9 +28,116 @@ import { buildClientCapabilities, evaluatePermission, type PermissionDecision } 
 export interface AcpToolCallInfo {
   readonly toolCallId: string;
   readonly title: string;
+  readonly name?: string;
   readonly kind?: ToolKind;
   readonly status: ToolCallStatus;
+  readonly rawInput?: unknown;
+  readonly rawOutput?: unknown;
+  readonly content?: unknown;
 }
+
+export interface AcpCapabilitiesInfo {
+  readonly loadSession: boolean;
+  readonly listSessions: boolean;
+  readonly forkSession: boolean;
+  readonly resumeSession: boolean;
+  readonly closeSession: boolean;
+}
+
+export interface AcpLoadSessionOptions {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly scopeId?: string;
+  readonly sanitizeText?: (text: string) => string;
+  readonly mcpServers?: readonly AcpMcpServerDeclaration[];
+  readonly closeAfterReplay?: boolean;
+}
+
+export interface AcpForkSessionOptions {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly cursorId?: string;
+  readonly scopeId?: string;
+  readonly initialMode?: string;
+  readonly sanitizeText?: (text: string) => string;
+  readonly mcpServers?: readonly AcpMcpServerDeclaration[];
+  readonly model?: string;
+  readonly reasoningEffort?: Exclude<ReasoningEffort, 'inherit'>;
+}
+
+export interface AcpLoadedSessionResult {
+  readonly sessionId: string;
+  readonly notifications: readonly SessionNotification[];
+  readonly configOptions: readonly SessionConfigOption[];
+  readonly modes?: SessionModeState;
+}
+
+export interface AcpForkedSessionResult {
+  readonly sessionId: string;
+  readonly configOptions: readonly SessionConfigOption[];
+  readonly modes?: SessionModeState;
+}
+
+export type AcpObservedEvent =
+  | {
+      readonly kind: 'session_created';
+      readonly ts: number;
+      readonly sessionId: string;
+      readonly scopeId?: string;
+      readonly cwd?: string;
+      readonly parentSessionId?: string;
+      readonly forkCursorId?: string;
+      readonly model?: string;
+      readonly reasoningEffort?: string;
+      readonly mode?: string;
+    }
+  | {
+      readonly kind: 'session_closed';
+      readonly ts: number;
+      readonly sessionId: string;
+      readonly scopeId?: string;
+    }
+  | {
+      readonly kind: 'prompt_started';
+      readonly ts: number;
+      readonly sessionId: string;
+      readonly scopeId?: string;
+      readonly turnId: string;
+      readonly text: string;
+      readonly imageCount: number;
+    }
+  | {
+      readonly kind: 'prompt_finished';
+      readonly ts: number;
+      readonly sessionId: string;
+      readonly scopeId?: string;
+      readonly turnId: string;
+      readonly stopReason?: StopReason;
+      readonly outputText?: string;
+      readonly error?: string;
+      readonly durationMs: number;
+    }
+  | {
+      readonly kind: 'session_update';
+      readonly ts: number;
+      readonly sessionId: string;
+      readonly scopeId?: string;
+      readonly turnId?: string;
+      readonly notification: SessionNotification;
+    }
+  | {
+      readonly kind: 'permission_decision';
+      readonly ts: number;
+      readonly sessionId: string;
+      readonly scopeId?: string;
+      readonly turnId?: string;
+      readonly toolCallId: string;
+      readonly toolName?: string;
+      readonly title?: string;
+      readonly rawInput?: unknown;
+      readonly allowed: boolean;
+      readonly reason: string;
+    };
 
 export interface AcpPromptCallbacks {
   onTextChunk?: (chunk: string) => void;
@@ -75,8 +184,19 @@ export interface AcpPromptImage {
 export interface AcpDriver {
   createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle>;
   hasSession?(sessionId: string): boolean;
+  isSessionBusy?(sessionId: string): boolean;
   waitForReload?(): Promise<void>;
   setSessionActor?(sessionId: string, actor: ActorIdentity | undefined): void;
+  addObserver?(listener: (event: AcpObservedEvent) => void): () => void;
+  getCapabilities?(): AcpCapabilitiesInfo;
+  listSessions?(options?: { readonly cwd?: string; readonly cursor?: string }): Promise<ListSessionsResponse>;
+  loadSession?(options: AcpLoadSessionOptions): Promise<AcpLoadedSessionResult>;
+  resumeSession?(options: Omit<AcpLoadSessionOptions, 'closeAfterReplay'>): Promise<AcpForkedSessionResult>;
+  forkSession?(options: AcpForkSessionOptions): Promise<AcpForkedSessionResult>;
+  setSessionConfig?(sessionId: string, configId: 'model' | 'reasoning_effort' | string, value: string): Promise<readonly SessionConfigOption[]>;
+  setSessionMode?(sessionId: string, modeId: string): Promise<void>;
+  getSessionConfigOptions?(sessionId: string): readonly SessionConfigOption[] | undefined;
+  getSessionModes?(sessionId: string): SessionModeState | undefined;
   promptSession(
     sessionId: string,
     text: string,
@@ -138,6 +258,8 @@ export function mergePermissionToolCall(
 }
 
 interface ActiveTurnTracker {
+  readonly turnId: string;
+  readonly startedAt: number;
   chunks: string[];
   toolCalls: Map<string, AcpToolCallInfo>;
   callbacks?: AcpPromptCallbacks;
@@ -242,14 +364,26 @@ export class StdioAcpClient implements AcpDriver {
   private readonly turns = new Map<string, ActiveTurnTracker>();
   private readonly liveSessions = new Set<string>();
   private readonly sessionMeta = new Map<string, SessionMeta>();
+  private readonly sessionConfigs = new Map<string, readonly SessionConfigOption[]>();
+  private readonly sessionModes = new Map<string, SessionModeState>();
   private readonly toolCallMeta = new Map<string, CachedToolCallMeta>();
+  private readonly replayingSessions = new Map<string, SessionNotification[]>();
+  private readonly observers = new Set<(event: AcpObservedEvent) => void>();
   private stopped = false;
   private supportsCloseSession = true;
+  private capabilities: AcpCapabilitiesInfo = {
+    loadSession: false,
+    listSessions: false,
+    forkSession: false,
+    resumeSession: false,
+    closeSession: true,
+  };
   private desiredFeatureSignature: string;
   private reloadRevision = 0;
   private queuedReload: PendingReload | undefined;
   private reloading = false;
   private activeOperations = 0;
+  private turnSeq = 0;
   private runtimeState: AcpRuntimeStatus['state'] = 'idle';
   private activeModelSettings: ResolvedAcpModelSettings | undefined;
   private activeGlobalSkills: readonly string[] | undefined;
@@ -310,6 +444,40 @@ export class StdioAcpClient implements AcpDriver {
 
   async waitForReload(): Promise<void> {
     while (this.queuedReload) await this.queuedReload.promise;
+  }
+
+  addObserver(listener: (event: AcpObservedEvent) => void): () => void {
+    this.observers.add(listener);
+    return () => {
+      this.observers.delete(listener);
+    };
+  }
+
+  private emitObserved(event: AcpObservedEvent): void {
+    if (this.observers.size === 0) return;
+    for (const listener of this.observers) {
+      try {
+        listener(event);
+      } catch {
+        // Never allow telemetry observers to interfere with ACP execution.
+      }
+    }
+  }
+
+  getCapabilities(): AcpCapabilitiesInfo {
+    return this.capabilities;
+  }
+
+  getSessionConfigOptions(sessionId: string): readonly SessionConfigOption[] | undefined {
+    return this.sessionConfigs.get(sessionId);
+  }
+
+  getSessionModes(sessionId: string): SessionModeState | undefined {
+    return this.sessionModes.get(sessionId);
+  }
+
+  isSessionBusy(sessionId: string): boolean {
+    return this.turns.has(sessionId);
   }
 
   hasSession(sessionId: string): boolean {
@@ -469,6 +637,9 @@ export class StdioAcpClient implements AcpDriver {
   private async recycleConnection(): Promise<void> {
     this.toolCallMeta.clear();
     this.sessionMeta.clear();
+    this.sessionConfigs.clear();
+    this.sessionModes.clear();
+    this.replayingSessions.clear();
     this.liveSessions.clear();
     this.activeModelSettings = undefined;
     this.activeGlobalSkills = undefined;
@@ -583,6 +754,19 @@ export class StdioAcpClient implements AcpDriver {
         const decision = this.permissionEvaluator && meta
           ? this.permissionEvaluator(meta, enriched)
           : evaluatePermission(enriched, this.config.allowedTools);
+        this.emitObserved({
+          kind: 'permission_decision',
+          ts: Date.now(),
+          sessionId: params.sessionId,
+          scopeId: meta?.scopeId,
+          turnId: this.turns.get(params.sessionId)?.turnId,
+          toolCallId: params.toolCall.toolCallId,
+          toolName: enriched.toolCall.name ?? undefined,
+          title: enriched.toolCall.title ?? undefined,
+          rawInput: enriched.toolCall.rawInput,
+          allowed: decision.allowed,
+          reason: decision.reason,
+        });
         if (!decision.allowed) {
           process.stderr.write(`[susuro:acp] denied tool permission: ${decision.reason}\n`);
         }
@@ -593,10 +777,11 @@ export class StdioAcpClient implements AcpDriver {
         if (!meta?.cwd) {
           throw new Error('Workspace root unavailable for fs/read_text_file');
         }
+        const toolCallId = `fs-read:${Date.now()}`;
         const permReq: RequestPermissionRequest = {
           sessionId: params.sessionId,
           toolCall: {
-            toolCallId: `fs-read:${Date.now()}`,
+            toolCallId,
             kind: 'read',
             title: 'Read file',
             rawInput: { path: params.path },
@@ -607,11 +792,37 @@ export class StdioAcpClient implements AcpDriver {
           ],
         };
         if (this.options?.canReadWorkspace && !this.options.canReadWorkspace(meta)) {
+          this.emitObserved({
+            kind: 'permission_decision',
+            ts: Date.now(),
+            sessionId: params.sessionId,
+            scopeId: meta.scopeId,
+            turnId: this.turns.get(params.sessionId)?.turnId,
+            toolCallId,
+            toolName: 'fs/read_text_file',
+            title: 'Read file',
+            rawInput: { path: params.path },
+            allowed: false,
+            reason: 'sandbox_none',
+          });
           throw new Error('Read permission denied: sandbox_none');
         }
         const decision = this.permissionEvaluator
           ? this.permissionEvaluator(meta, permReq)
           : evaluatePermission(permReq, this.config.allowedTools);
+        this.emitObserved({
+          kind: 'permission_decision',
+          ts: Date.now(),
+          sessionId: params.sessionId,
+          scopeId: meta.scopeId,
+          turnId: this.turns.get(params.sessionId)?.turnId,
+          toolCallId,
+          toolName: 'fs/read_text_file',
+          title: 'Read file',
+          rawInput: { path: params.path },
+          allowed: decision.allowed,
+          reason: decision.reason,
+        });
         if (!decision.allowed) {
           throw new Error(`Read permission denied: ${decision.reason}`);
         }
@@ -660,9 +871,22 @@ export class StdioAcpClient implements AcpDriver {
     child.once('close', (code, signal) => {
       if (this.child === child) this.child = undefined;
       if (this.connection === connection) {
+        const closingIds = [...this.liveSessions];
+        const closingMeta = new Map(this.sessionMeta);
         this.connection = undefined;
         this.liveSessions.clear();
         this.sessionMeta.clear();
+        this.sessionConfigs.clear();
+        this.sessionModes.clear();
+        this.replayingSessions.clear();
+        for (const sid of closingIds) {
+          this.emitObserved({
+            kind: 'session_closed',
+            ts: Date.now(),
+            sessionId: sid,
+            scopeId: closingMeta.get(sid)?.scopeId,
+          });
+        }
         this.activeModelSettings = undefined;
         this.activeGlobalSkills = undefined;
         this.runtimeState = this.stopped ? 'idle' : 'error';
@@ -678,7 +902,15 @@ export class StdioAcpClient implements AcpDriver {
       clientCapabilities: buildClientCapabilities([...config.allowedTools, ...extraTools]),
       clientInfo: { name: 'susuro', version: '0.4.0' },
     }, { cancellationSignal: AbortSignal.timeout(config.requestTimeoutMs), stopWaitingOnCancel: true });
-    this.supportsCloseSession = Boolean(initResult.agentCapabilities?.sessionCapabilities?.close);
+    const sessionCaps = initResult.agentCapabilities?.sessionCapabilities;
+    this.supportsCloseSession = Boolean(sessionCaps?.close);
+    this.capabilities = {
+      loadSession: Boolean(initResult.agentCapabilities?.loadSession),
+      listSessions: Boolean(sessionCaps?.list),
+      forkSession: Boolean(sessionCaps?.fork),
+      resumeSession: Boolean(sessionCaps?.resume),
+      closeSession: this.supportsCloseSession,
+    };
     this.activeModelSettings = modelSettings;
     this.activeGlobalSkills = globalSkills;
     this.runtimeState = 'ready';
@@ -697,9 +929,34 @@ export class StdioAcpClient implements AcpDriver {
         kind: update.kind,
         rawInput: update.rawInput,
       });
+    } else if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
+      this.sessionConfigs.set(notification.sessionId, update.configOptions);
+    } else if (update.sessionUpdate === 'current_mode_update' && typeof update.currentModeId === 'string') {
+      const existingModes = this.sessionModes.get(notification.sessionId);
+      if (existingModes) {
+        this.sessionModes.set(notification.sessionId, {
+          ...existingModes,
+          currentModeId: update.currentModeId,
+        });
+      }
     }
 
+    const replayBuffer = this.replayingSessions.get(notification.sessionId);
+    if (replayBuffer) {
+      replayBuffer.push(notification);
+      return;
+    }
+
+    const meta = this.resolveSessionMeta(notification.sessionId);
     const tracker = this.turns.get(notification.sessionId);
+    this.emitObserved({
+      kind: 'session_update',
+      ts: Date.now(),
+      sessionId: notification.sessionId,
+      scopeId: meta?.scopeId,
+      turnId: tracker?.turnId,
+      notification,
+    });
     if (!tracker) return;
 
     if (update.sessionUpdate === 'agent_message_chunk') {
@@ -714,8 +971,12 @@ export class StdioAcpClient implements AcpDriver {
       const record: AcpToolCallInfo = {
         toolCallId: update.toolCallId,
         title: update.title,
+        ...(update.name ? { name: update.name } : {}),
         kind: update.kind,
         status: update.status ?? 'pending',
+        ...(update.rawInput !== undefined ? { rawInput: update.rawInput } : {}),
+        ...(update.rawOutput !== undefined ? { rawOutput: update.rawOutput } : {}),
+        ...(update.content !== undefined ? { content: update.content } : {}),
       };
       tracker.toolCalls.set(update.toolCallId, record);
       tracker.callbacks?.onToolCall?.(record);
@@ -724,15 +985,74 @@ export class StdioAcpClient implements AcpDriver {
 
     if (update.sessionUpdate === 'tool_call_update') {
       const existing = tracker.toolCalls.get(update.toolCallId);
+      const nextName = update.name ?? existing?.name;
+      const nextRawInput = update.rawInput !== undefined ? update.rawInput : existing?.rawInput;
+      const nextRawOutput = update.rawOutput !== undefined ? update.rawOutput : existing?.rawOutput;
+      const nextContent = update.content !== undefined ? update.content : existing?.content;
       const record: AcpToolCallInfo = {
         toolCallId: update.toolCallId,
         title: update.title ?? existing?.title ?? update.name ?? 'tool',
+        ...(nextName ? { name: nextName } : {}),
         kind: update.kind ?? existing?.kind,
         status: update.status ?? existing?.status ?? 'in_progress',
+        ...(nextRawInput !== undefined ? { rawInput: nextRawInput } : {}),
+        ...(nextRawOutput !== undefined ? { rawOutput: nextRawOutput } : {}),
+        ...(nextContent !== undefined ? { content: nextContent } : {}),
       };
       tracker.toolCalls.set(update.toolCallId, record);
       tracker.callbacks?.onToolCall?.(record);
     }
+  }
+
+  private toSdkMcpServers(servers?: readonly AcpMcpServerDeclaration[]): McpServer[] {
+    return (servers ?? []).map(srv => ({
+      type: 'http',
+      name: srv.name,
+      url: srv.url,
+      headers: srv.headers.map(h => ({ name: h.name, value: h.value })),
+    }));
+  }
+
+  private async configureOpenedSession(
+    connection: ClientConnection,
+    sessionId: string,
+    initialModes: SessionModeState | null | undefined,
+    initialConfigOptions: readonly SessionConfigOption[] | null | undefined,
+    options: {
+      readonly initialMode?: string;
+      readonly model?: string;
+      readonly reasoningEffort?: Exclude<ReasoningEffort, 'inherit'>;
+    },
+    requestOptions: { cancellationSignal: AbortSignal; stopWaitingOnCancel: boolean },
+  ): Promise<{ readonly configOptions: readonly SessionConfigOption[]; readonly modes?: SessionModeState }> {
+    let modes = initialModes ?? undefined;
+    if (modes) {
+      this.sessionModes.set(sessionId, modes);
+    }
+    const targetMode = options.initialMode;
+    if (
+      targetMode &&
+      modes?.availableModes.some(mode => mode.id === targetMode) &&
+      modes.currentModeId !== targetMode
+    ) {
+      await connection.agent.request('session/set_mode', { sessionId, modeId: targetMode }, requestOptions).catch(() => {
+        throw new Error('ACP session mode could not be set.');
+      });
+      modes = { ...modes, currentModeId: targetMode };
+      this.sessionModes.set(sessionId, modes);
+    }
+
+    let sessionOptions: readonly SessionConfigOption[] = initialConfigOptions ?? [];
+    this.sessionConfigs.set(sessionId, sessionOptions);
+    if (options.model) {
+      sessionOptions = await this.setSessionOption(connection, sessionId, sessionOptions, 'model', options.model, requestOptions);
+      this.sessionConfigs.set(sessionId, sessionOptions);
+    }
+    if (options.reasoningEffort) {
+      sessionOptions = await this.setSessionOption(connection, sessionId, sessionOptions, 'reasoning_effort', options.reasoningEffort, requestOptions);
+      this.sessionConfigs.set(sessionId, sessionOptions);
+    }
+    return { configOptions: sessionOptions, modes };
   }
 
   async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
@@ -760,12 +1080,7 @@ export class StdioAcpClient implements AcpDriver {
     const config = this.config;
     const connection = await this.ensureConnected();
     const cwd = path.resolve(options?.cwd ?? config.cwd);
-    const mcpServers: McpServer[] = (options?.mcpServers ?? []).map(srv => ({
-      type: 'http',
-      name: srv.name,
-      url: srv.url,
-      headers: srv.headers.map(h => ({ name: h.name, value: h.value })),
-    }));
+    const mcpServers = this.toSdkMcpServers(options?.mcpServers);
     const requestOptions = { cancellationSignal: AbortSignal.timeout(config.requestTimeoutMs), stopWaitingOnCancel: true };
     const response = await connection.agent.request('session/new', { cwd, mcpServers }, requestOptions).catch(error => {
       const reason = error instanceof Error ? error.message : String(error);
@@ -794,31 +1109,253 @@ export class StdioAcpClient implements AcpDriver {
       this.sessionMeta.set(sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
     }
 
+    let configured;
     try {
-      const targetMode = options?.initialMode ?? config.initialMode;
-      if (
-        targetMode &&
-        response.modes?.availableModes.some(mode => mode.id === targetMode) &&
-        response.modes.currentModeId !== targetMode
-      ) {
-        await connection.agent.request('session/set_mode', { sessionId, modeId: targetMode }, requestOptions).catch(() => {
-          throw new Error('ACP session mode could not be set.');
-        });
-      }
-
-      let sessionOptions = initialConfigOptions;
-      if (options?.model) {
-        sessionOptions = await this.setSessionOption(connection, sessionId, sessionOptions, 'model', options.model, requestOptions);
-      }
-      if (options?.reasoningEffort) {
-        await this.setSessionOption(connection, sessionId, sessionOptions, 'reasoning_effort', options.reasoningEffort, requestOptions);
-      }
+      configured = await this.configureOpenedSession(
+        connection,
+        sessionId,
+        response.modes,
+        initialConfigOptions,
+        {
+          initialMode: options?.initialMode ?? config.initialMode,
+          model: options?.model,
+          reasoningEffort: options?.reasoningEffort,
+        },
+        requestOptions,
+      );
     } catch (error) {
       await this.closeSession(sessionId);
       throw error;
     }
 
+    const activeModel = configured.configOptions.find(opt => opt.id === 'model')?.currentValue;
+    const activeEffort = configured.configOptions.find(opt => opt.id === 'reasoning_effort')?.currentValue;
+    this.emitObserved({
+      kind: 'session_created',
+      ts: Date.now(),
+      sessionId,
+      scopeId: options?.scopeId,
+      cwd,
+      ...(typeof activeModel === 'string' ? { model: activeModel } : {}),
+      ...(typeof activeEffort === 'string' ? { reasoningEffort: activeEffort } : {}),
+      ...(configured.modes?.currentModeId ? { mode: configured.modes.currentModeId } : {}),
+    });
+
     return { sessionId };
+  }
+
+  async listSessions(options?: { readonly cwd?: string; readonly cursor?: string }): Promise<ListSessionsResponse> {
+    while (this.queuedReload) await this.waitForReload();
+    this.activeOperations += 1;
+    try {
+      const connection = await this.ensureConnected();
+      const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
+      return await connection.agent.request('session/list', {
+        ...(options?.cwd ? { cwd: path.resolve(options.cwd) } : {}),
+        ...(options?.cursor ? { cursor: options.cursor } : {}),
+      }, requestOptions);
+    } finally {
+      this.finishOperation();
+    }
+  }
+
+  async loadSession(options: AcpLoadSessionOptions): Promise<AcpLoadedSessionResult> {
+    if (this.turns.has(options.sessionId)) {
+      throw new Error('Cannot load an active busy session');
+    }
+    while (this.queuedReload) await this.waitForReload();
+    this.activeOperations += 1;
+    const wasAlreadyLive = this.liveSessions.has(options.sessionId);
+    const cwd = path.resolve(options.cwd);
+    const mcpServers = this.toSdkMcpServers(options.mcpServers);
+    this.replayingSessions.set(options.sessionId, []);
+    try {
+      const connection = await this.ensureConnected();
+      const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
+      const response = await connection.agent.request('session/load', {
+        sessionId: options.sessionId,
+        cwd,
+        mcpServers,
+      }, requestOptions);
+      const notifications = this.replayingSessions.get(options.sessionId) ?? [];
+      const configOptions = response?.configOptions ?? [];
+      const modes = response?.modes ?? undefined;
+
+      if (options.closeAfterReplay && !wasAlreadyLive) {
+        if (this.supportsCloseSession) {
+          await connection.agent.request('session/close', { sessionId: options.sessionId }, requestOptions).catch(() => {});
+        }
+      } else {
+        this.liveSessions.add(options.sessionId);
+        if (options.scopeId) {
+          this.sessionMeta.set(options.sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
+        }
+        this.sessionConfigs.set(options.sessionId, configOptions);
+        if (modes) this.sessionModes.set(options.sessionId, modes);
+      }
+
+      return {
+        sessionId: options.sessionId,
+        notifications,
+        configOptions,
+        ...(modes ? { modes } : {}),
+      };
+    } finally {
+      this.replayingSessions.delete(options.sessionId);
+      this.finishOperation();
+    }
+  }
+
+  async resumeSession(options: Omit<AcpLoadSessionOptions, 'closeAfterReplay'>): Promise<AcpForkedSessionResult> {
+    if (this.hasSession(options.sessionId)) {
+      return {
+        sessionId: options.sessionId,
+        configOptions: this.sessionConfigs.get(options.sessionId) ?? [],
+        ...(this.sessionModes.get(options.sessionId) ? { modes: this.sessionModes.get(options.sessionId) } : {}),
+      };
+    }
+    while (this.queuedReload) await this.waitForReload();
+    this.activeOperations += 1;
+    const cwd = path.resolve(options.cwd);
+    const mcpServers = this.toSdkMcpServers(options.mcpServers);
+    try {
+      const connection = await this.ensureConnected();
+      const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
+      if (!this.capabilities.resumeSession) {
+        this.replayingSessions.set(options.sessionId, []);
+        try {
+          const loaded = await connection.agent.request('session/load', {
+            sessionId: options.sessionId,
+            cwd,
+            mcpServers,
+          }, requestOptions);
+          const configOptions = loaded?.configOptions ?? [];
+          const modes = loaded?.modes ?? undefined;
+          this.liveSessions.add(options.sessionId);
+          if (options.scopeId) {
+            this.sessionMeta.set(options.sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
+          }
+          this.sessionConfigs.set(options.sessionId, configOptions);
+          if (modes) this.sessionModes.set(options.sessionId, modes);
+          return { sessionId: options.sessionId, configOptions, ...(modes ? { modes } : {}) };
+        } finally {
+          this.replayingSessions.delete(options.sessionId);
+        }
+      }
+      const resumed = await connection.agent.request('session/resume', {
+        sessionId: options.sessionId,
+        cwd,
+        mcpServers,
+      }, requestOptions);
+      const configOptions = resumed.configOptions ?? [];
+      const modes = resumed.modes ?? undefined;
+      this.liveSessions.add(options.sessionId);
+      if (options.scopeId) {
+        this.sessionMeta.set(options.sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
+      }
+      this.sessionConfigs.set(options.sessionId, configOptions);
+      if (modes) this.sessionModes.set(options.sessionId, modes);
+      return { sessionId: options.sessionId, configOptions, ...(modes ? { modes } : {}) };
+    } finally {
+      this.finishOperation();
+    }
+  }
+
+  async forkSession(options: AcpForkSessionOptions): Promise<AcpForkedSessionResult> {
+    while (this.queuedReload) await this.waitForReload();
+    this.activeOperations += 1;
+    const cwd = path.resolve(options.cwd);
+    const mcpServers = this.toSdkMcpServers(options.mcpServers);
+    try {
+      const connection = await this.ensureConnected();
+      const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
+      const response = await connection.agent.request('session/fork', {
+        sessionId: options.sessionId,
+        cwd,
+        ...(options.cursorId ? { cursorId: options.cursorId } : {}),
+        ...(options.mcpServers ? { mcpServers } : {}),
+      }, requestOptions);
+
+      const { sessionId } = response;
+      this.liveSessions.add(sessionId);
+      if (options.scopeId) {
+        this.sessionMeta.set(sessionId, { scopeId: options.scopeId, cwd, sanitizeText: options.sanitizeText });
+      }
+
+      let configured;
+      try {
+        configured = await this.configureOpenedSession(
+          connection,
+          sessionId,
+          response.modes,
+          response.configOptions,
+          {
+            initialMode: options.initialMode,
+            model: options.model,
+            reasoningEffort: options.reasoningEffort,
+          },
+          requestOptions,
+        );
+      } catch (error) {
+        await this.closeSession(sessionId);
+        throw error;
+      }
+
+      const activeModel = configured.configOptions.find(opt => opt.id === 'model')?.currentValue;
+      const activeEffort = configured.configOptions.find(opt => opt.id === 'reasoning_effort')?.currentValue;
+      this.emitObserved({
+        kind: 'session_created',
+        ts: Date.now(),
+        sessionId,
+        scopeId: options.scopeId,
+        cwd,
+        parentSessionId: options.sessionId,
+        forkCursorId: options.cursorId,
+        ...(typeof activeModel === 'string' ? { model: activeModel } : {}),
+        ...(typeof activeEffort === 'string' ? { reasoningEffort: activeEffort } : {}),
+        ...(configured.modes?.currentModeId ? { mode: configured.modes.currentModeId } : {}),
+      });
+
+      return {
+        sessionId,
+        configOptions: configured.configOptions,
+        ...(configured.modes ? { modes: configured.modes } : {}),
+      };
+    } finally {
+      this.finishOperation();
+    }
+  }
+
+  async setSessionConfig(
+    sessionId: string,
+    configId: 'model' | 'reasoning_effort' | string,
+    value: string,
+  ): Promise<readonly SessionConfigOption[]> {
+    const connection = this.connection;
+    if (!connection || !this.hasSession(sessionId)) {
+      throw new Error('ACP session is no longer active.');
+    }
+    const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
+    const result = await connection.agent.request('session/set_config_option', {
+      sessionId,
+      configId,
+      value,
+    }, requestOptions);
+    this.sessionConfigs.set(sessionId, result.configOptions);
+    return result.configOptions;
+  }
+
+  async setSessionMode(sessionId: string, modeId: string): Promise<void> {
+    const connection = this.connection;
+    if (!connection || !this.hasSession(sessionId)) {
+      throw new Error('ACP session is no longer active.');
+    }
+    const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
+    await connection.agent.request('session/set_mode', { sessionId, modeId }, requestOptions);
+    const existing = this.sessionModes.get(sessionId);
+    if (existing) {
+      this.sessionModes.set(sessionId, { ...existing, currentModeId: modeId });
+    }
   }
 
   private async setSessionOption(
@@ -854,7 +1391,11 @@ export class StdioAcpClient implements AcpDriver {
     const connection = this.connection;
     if (!connection || !this.hasSession(sessionId)) throw new Error('ACP session is no longer active.');
     if (this.queuedReload) throw new Error('ACP configuration is being reloaded.');
+    const turnId = `turn-${++this.turnSeq}-${Date.now().toString(36)}`;
+    const startedAt = Date.now();
     const tracker: ActiveTurnTracker = {
+      turnId,
+      startedAt,
       chunks: [],
       toolCalls: new Map(),
       callbacks,
@@ -862,6 +1403,17 @@ export class StdioAcpClient implements AcpDriver {
     this.activeOperations += 1;
     this.turns.set(sessionId, tracker);
     this.emitRuntimeState();
+
+    const meta = this.resolveSessionMeta(sessionId);
+    this.emitObserved({
+      kind: 'prompt_started',
+      ts: startedAt,
+      sessionId,
+      scopeId: meta?.scopeId,
+      turnId,
+      text,
+      imageCount: images?.length ?? 0,
+    });
 
     const prompt: ContentBlock[] = [{ type: 'text', text }];
     if (images && images.length > 0) {
@@ -879,12 +1431,33 @@ export class StdioAcpClient implements AcpDriver {
         },
         { cancellationSignal: promptSignal, stopWaitingOnCancel: true },
       );
+      const outputText = tracker.chunks.join('').trim();
+      this.emitObserved({
+        kind: 'prompt_finished',
+        ts: Date.now(),
+        sessionId,
+        scopeId: meta?.scopeId,
+        turnId,
+        stopReason: response.stopReason,
+        outputText,
+        durationMs: Date.now() - startedAt,
+      });
       return {
-        outputText: tracker.chunks.join('').trim(),
+        outputText,
         stopReason: response.stopReason,
         toolCalls: [...tracker.toolCalls.values()],
       };
-    } catch {
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      this.emitObserved({
+        kind: 'prompt_finished',
+        ts: Date.now(),
+        sessionId,
+        scopeId: meta?.scopeId,
+        turnId,
+        error: promptSignal.aborted ? 'aborted' : errorMessage,
+        durationMs: Date.now() - startedAt,
+      });
       promptSignal.throwIfAborted();
       throw new Error('ACP prompt failed. Check the active model and Provider connectivity.');
     } finally {
@@ -905,9 +1478,18 @@ export class StdioAcpClient implements AcpDriver {
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    const meta = this.sessionMeta.get(sessionId);
     this.sessionMeta.delete(sessionId);
+    this.sessionConfigs.delete(sessionId);
+    this.sessionModes.delete(sessionId);
     const wasLive = this.liveSessions.delete(sessionId);
     if (!wasLive) return;
+    this.emitObserved({
+      kind: 'session_closed',
+      ts: Date.now(),
+      sessionId,
+      scopeId: meta?.scopeId,
+    });
     if (!this.supportsCloseSession) return;
     const connection = this.connection;
     if (!connection || connection.signal.aborted) return;

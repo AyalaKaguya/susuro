@@ -1,16 +1,37 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import type { AcpDriver, AcpMcpServerDeclaration } from '../acp/client.js';
 import { AcpBridge } from '../bridge/bridge.js';
+import { QQ_SINGLE_MESSAGE_MAX_CHARS } from '../bridge/reply-format.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
-import { GatewayModelTomlSchema } from '../infra/config/schema.js';
+import {
+  DEFAULT_SYSTEM_PROMPT,
+  GatewayModelTomlSchema,
+  resolveBridgeSystemPrompt,
+} from '../infra/config/schema.js';
 import { ConfigService } from '../infra/config/service.js';
-import { requestGeneratedImage } from '../infra/gateway/images.js';
+import {
+  MAX_REFERENCE_IMAGES,
+  buildMergedReferencePromptNote,
+  composeCollageWithFfmpeg,
+  convertGifFirstFrameToPng,
+  isGifBuffer,
+  packReferenceImages,
+  planReferenceImageSlots,
+} from '../infra/gateway/image-compose.js';
+import {
+  MAX_GENERATED_IMAGE_BYTES,
+  rasterImageMime,
+  requestGeneratedImage,
+  type WorkspaceRasterImage,
+} from '../infra/gateway/images.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
 import type { OneBotClient } from '../onebot/client.js';
@@ -216,4 +237,374 @@ test('image generation reports provider permission errors and declines foreign r
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+const jpg = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 217]);
+const webp = Buffer.concat([Buffer.from('RIFF\x1a\x00\x00\x00WEBP'), Buffer.from('VP8 \x0e\x00\x00\x000\x01\x00\x9d\x01\x2a\x01\x00\x01\x00\x02\x00\x34\x25')]);
+
+test('planReferenceImageSlots and packReferenceImages balance overflow refs into <= 4 API slots', async () => {
+  assert.deepEqual(planReferenceImageSlots(0), []);
+  assert.deepEqual(planReferenceImageSlots(1), [[1]]);
+  assert.deepEqual(planReferenceImageSlots(4), [[1], [2], [3], [4]]);
+  assert.deepEqual(planReferenceImageSlots(5), [[1], [2], [3], [4, 5]]);
+  assert.deepEqual(planReferenceImageSlots(6), [[1], [2], [3, 4], [5, 6]]);
+  assert.deepEqual(planReferenceImageSlots(7), [[1], [2, 3], [4, 5], [6, 7]]);
+  assert.deepEqual(planReferenceImageSlots(8), [[1, 2], [3, 4], [5, 6], [7, 8]]);
+  assert.deepEqual(planReferenceImageSlots(9), [[1, 2], [3, 4], [5, 6], [7, 8, 9]]);
+  assert.deepEqual(planReferenceImageSlots(16), [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]]);
+
+  assert.equal(buildMergedReferencePromptNote([[1], [2], [3], [4]]), undefined);
+
+  const fourRefs = Array.from({ length: 4 }, (_, idx) => ({
+    image: { bytes: png, mimeType: 'image/png' as const },
+    label: `角色${idx + 1}`,
+  }));
+  let composeCalls = 0;
+  const untouched = await packReferenceImages(fourRefs, {
+    compose: async () => {
+      composeCalls += 1;
+      return { bytes: edited, mimeType: 'image/png' };
+    },
+  });
+  assert.equal(composeCalls, 0);
+  assert.equal(untouched.merged, false);
+  assert.equal(untouched.images.length, 4);
+  assert.equal(untouched.promptNote, undefined);
+
+  const fiveRefs = Array.from({ length: 5 }, (_, idx) => ({
+    image: { bytes: idx % 2 === 0 ? png : edited, mimeType: 'image/png' as const },
+    label: `群友${idx + 1}`,
+  }));
+  const batchedSizes: number[] = [];
+  const packed5 = await packReferenceImages(fiveRefs, {
+    compose: async (batch) => {
+      batchedSizes.push(batch.length);
+      return { bytes: edited, mimeType: 'image/png' };
+    },
+  });
+  assert.deepEqual(batchedSizes, [2]);
+  assert.equal(packed5.merged, true);
+  assert.equal(packed5.images.length, 4);
+  assert.deepEqual(packed5.slots, [[1], [2], [3], [4, 5]]);
+  assert.match(packed5.promptNote ?? '', /共提供 5 份参考，已合并为 4 张输入图/u);
+  assert.match(packed5.promptNote ?? '', /左右拼图.*参考4\(群友4\)、参考5\(群友5\)/u);
+
+  const nineRefs = Array.from({ length: 9 }, (_, idx) => ({
+    image: { bytes: png, mimeType: 'image/png' as const },
+    label: `U${idx + 1}`,
+  }));
+  const sizes9: number[] = [];
+  const packed9 = await packReferenceImages(nineRefs, {
+    compose: async (batch) => {
+      sizes9.push(batch.length);
+      return { bytes: edited, mimeType: 'image/png' };
+    },
+  });
+  assert.deepEqual(sizes9, [2, 2, 2, 3]);
+  assert.equal(packed9.images.length, 4);
+  assert.match(packed9.promptNote ?? '', /2×2拼图.*参考7\(U7\)、参考8\(U8\)、参考9\(U9\)/u);
+
+  await assert.rejects(
+    () => packReferenceImages(Array.from({ length: MAX_REFERENCE_IMAGES + 1 }, () => ({ image: { bytes: png, mimeType: 'image/png' } }))),
+    /参考图最多支持 16 张/u,
+  );
+});
+
+test('requestGeneratedImage sends image[] for multiple sources and accepts up to 8 MiB results', async () => {
+  const originalFetch = globalThis.fetch;
+  const endpoint = { baseUrl: 'https://images.example.test/v1', model: 'gpt-image-2', apiKey: 'test-key' };
+  const bigPng = Buffer.concat([png.subarray(0, 8), Buffer.alloc(5 * 1024 * 1024, 1)]);
+  let mode: 'multi' | 'large' = 'multi';
+
+  globalThis.fetch = async (url, options) => {
+    assert.equal(String(url), 'https://images.example.test/v1/images/edits');
+    assert.ok(options?.body instanceof FormData);
+    const entries = options.body.getAll('image[]');
+    assert.equal(entries.length, 3);
+    assert.equal(options.body.get('image'), null);
+    assert.equal(options.body.get('size'), 'auto');
+    if (mode === 'multi') {
+      assert.deepEqual(Buffer.from(await (entries[0] as Blob).arrayBuffer()), png);
+      assert.deepEqual(Buffer.from(await (entries[1] as Blob).arrayBuffer()), jpg);
+      assert.deepEqual(Buffer.from(await (entries[2] as Blob).arrayBuffer()), webp);
+      return Response.json({ data: [{ b64_json: edited.toString('base64') }] });
+    }
+    return Response.json({ data: [{ b64_json: bigPng.toString('base64') }] });
+  };
+
+  try {
+    assert.equal(MAX_GENERATED_IMAGE_BYTES, 8 * 1024 * 1024);
+    const sources: WorkspaceRasterImage[] = [
+      { bytes: png, mimeType: 'image/png' },
+      { bytes: jpg, mimeType: 'image/jpeg' },
+      { bytes: webp, mimeType: 'image/webp' },
+    ];
+    const multiOut = await requestGeneratedImage(endpoint, { prompt: '三人合影' }, sources, AbortSignal.timeout(3000));
+    assert.deepEqual(multiOut.bytes, edited);
+    assert.equal(multiOut.mimeType, 'image/png');
+
+    mode = 'large';
+    const largeOut = await requestGeneratedImage(endpoint, { prompt: '大图输出' }, sources, AbortSignal.timeout(3000));
+    assert.equal(largeOut.bytes.byteLength, bigPng.byteLength);
+    assert.equal(largeOut.mimeType, 'image/png');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('multi-reference generate_image resolves user_avatar, chat_asset, and workspace_path and enforces permissions', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'susuro-multi-ref-image-'));
+  const sourceHome = path.join(dir, 'source-home');
+  const configPath = path.join(dir, 'susuro.toml');
+  const scopeId = '100000001';
+  const gateway = 'https://images.example.test';
+  await mkdir(sourceHome);
+  await writeFile(path.join(sourceHome, 'config.toml'), `openai_base_url = "${gateway}/backend-api/codex"\n`);
+  await writeFile(path.join(sourceHome, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'multi-ref-key' }), { mode: 0o600 });
+  await writeFile(configPath, '[bridge]\nasync_threshold_ms = 3000\n[gateway_models.image_generation]\nmodel = "gpt-image-2"\n');
+  const config = new ConfigService({
+    baseDir: dir,
+    configPath,
+    env: {
+      ONEBOT_URL: 'ws://127.0.0.1:3001/',
+      QQ_BOT_ID: '100000005',
+      QQ_GROUP_IDS: scopeId,
+      ACP_CODEX_SOURCE_HOME: sourceHome,
+    },
+  });
+  const permission = new PermissionEngine(config);
+  const sandbox = new SandboxManager(() => config.get().sandbox);
+  const workspace = await sandbox.workspaces.ensureWorkspace(scopeId);
+  await mkdir(path.join(workspace.workspaceDir, 'outbox'), { recursive: true });
+  await writeFile(path.join(workspace.workspaceDir, 'outbox', 'pose-ref.png'), edited);
+
+  const onebot = Object.assign(new EventEmitter(), {
+    isOwnMessage: () => false,
+    query: async (action: string, params: Record<string, unknown> = {}) => {
+      if (action === 'get_group_member_info' && params.user_id === 20001) {
+        return { group_id: 100000001, user_id: 20001, nickname: '小王' };
+      }
+      if (action === 'get_stranger_info' && params.user_id === 20001) {
+        return { user_id: 20001, nickname: '小王' };
+      }
+      return undefined;
+    },
+    send: async (groupId: string, action: QQAction) => ({
+      groupId,
+      action: action.action,
+      outcome: 'confirmed' as const,
+      echo: 'ok',
+      messageId: '500000010',
+    }),
+  });
+  const awareness = new AwarenessEngine(config, onebot as unknown as OneBotClient);
+  const mcp = new Map<string, AcpMcpServerDeclaration>();
+  const previewDone = deferred();
+  const capturedEditBlobs: Buffer[] = [];
+  let capturedPrompt = '';
+  const originalFetch = globalThis.fetch;
+  let bridge: AcpBridge;
+
+  globalThis.fetch = async (url, options) => {
+    const reqUrl = String(url);
+    if (reqUrl.includes('qlogo.cn')) {
+      return new Response(jpg, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+    }
+    if (reqUrl.includes('multimedia.nt.qq.com.cn')) {
+      return new Response(webp, { status: 200, headers: { 'content-type': 'image/webp' } });
+    }
+    if (reqUrl === `${gateway}/v1/images/edits`) {
+      assert.ok(options?.body instanceof FormData);
+      capturedPrompt = String(options.body.get('prompt') ?? '');
+      for (const blob of options.body.getAll('image[]')) {
+        assert.ok(blob instanceof Blob);
+        capturedEditBlobs.push(Buffer.from(await blob.arrayBuffer()));
+      }
+      return Response.json({ data: [{ b64_json: edited.toString('base64') }] });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  let seq = 0;
+  const agent: AcpDriver = {
+    async createSession(options) {
+      const id = `multi-${++seq}`;
+      mcp.set(id, options!.mcpServers![0]!);
+      return { sessionId: id };
+    },
+    async promptSession(id, prompt) {
+      const declaration = mcp.get(id)!;
+      const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
+      const call = async (name: string, args: object) => {
+        const res = await bridge.chatMcp.handleRpcEnvelope({
+          authorization: headers.Authorization,
+          sessionToken: headers['X-Susuro-Session'],
+          rawBody: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        });
+        return (res.body as { result: { isError?: boolean; content?: Array<{ text: string }> } }).result;
+      };
+      if (prompt.includes('[工作区图片已生成]')) {
+        previewDone.resolve();
+        return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+      }
+
+      const listed = await bridge.chatMcp.handleRpcEnvelope({
+        authorization: headers.Authorization,
+        sessionToken: headers['X-Susuro-Session'],
+        rawBody: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      });
+      const genTool = ((listed.body as { result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> } })
+        .result.tools).find(tool => tool.name === 'generate_image');
+      assert.ok(genTool?.inputSchema.properties.reference_images);
+
+      const userRef = bridge.contextStore.getMapper(scopeId).toUserRef(20001);
+      const invalidCount = await call('generate_image', {
+        prompt: '超限测试',
+        reference_images: Array.from({ length: MAX_REFERENCE_IMAGES + 1 }, () => ({
+          type: 'workspace_path',
+          path: 'outbox/pose-ref.png',
+        })),
+      });
+      assert.equal(invalidCount.isError, true);
+
+      const queued = await call('generate_image', {
+        prompt: '按照小王头像中的银发双马尾与蓝色制服外观绘制他在咖啡厅开心喝奶茶',
+        reference_images: [
+          { type: 'user_avatar', user_ref: userRef, label: '小王' },
+          { type: 'chat_asset', asset_ref: 'a1', label: '咖啡厅参考' },
+          { type: 'workspace_path', path: 'outbox/pose-ref.png', label: '姿势草图' },
+        ],
+      });
+      assert.equal(queued.isError, false);
+      assert.equal(JSON.parse(queued.content![0]!.text).status, 'queued');
+      return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {},
+    async closeSession() {},
+    async stop() {},
+  };
+
+  bridge = new AcpBridge(config, onebot as unknown as OneBotClient, agent, awareness, permission, sandbox);
+  try {
+    bridge.start();
+    const msg: QQInbound = {
+      ...parseMessageContent([
+        { type: 'at', data: { qq: '100000005' } },
+        { type: 'text', data: { text: '按这张图给我画个在咖啡厅开心喝奶茶的我' } },
+        { type: 'image', data: { file: 'cafe.webp', url: 'https://multimedia.nt.qq.com.cn/download?appid=1&fileid=cafe' } },
+      ], 100000005),
+      kind: 'message',
+      groupId: scopeId,
+      userId: 20001,
+      botId: 100000005,
+      messageId: '500000009',
+      ts: Date.now(),
+      trust: 'NORMAL',
+      sender: { role: 'member', nickname: '小王' },
+    };
+    onebot.emit('inbound', msg);
+    await Promise.race([
+      previewDone.promise,
+      delay(2000, undefined, { ref: false }).then(() => { throw new Error('Multi-ref image test timed out'); }),
+    ]);
+
+    assert.equal(capturedEditBlobs.length, 3);
+    assert.deepEqual(capturedEditBlobs[0], jpg);
+    assert.deepEqual(capturedEditBlobs[1], webp);
+    assert.deepEqual(capturedEditBlobs[2], edited);
+    assert.match(capturedPrompt, /银发双马尾/u);
+
+    // Stranger role (or blocked member info / memory permissions) cannot invoke user_avatar / chat_asset reference_images.
+    const strangerToken = bridge.chatMcp.registerSession(scopeId, { scopeId, userId: 20099 });
+    const strangerDecl = bridge.chatMcp.getMcpDeclaration(strangerToken);
+    const strangerHeaders = Object.fromEntries(strangerDecl.headers.map(h => [h.name, h.value]));
+    const strangerCall = await bridge.chatMcp.handleRpcEnvelope({
+      authorization: strangerHeaders.Authorization,
+      sessionToken: strangerHeaders['X-Susuro-Session'],
+      rawBody: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'generate_image',
+          arguments: {
+            prompt: '画头像',
+            reference_images: [{ type: 'user_avatar', user_ref: 'u1' }],
+          },
+        },
+      }),
+    });
+    const strangerRes = (strangerCall.body as { result: { isError?: boolean } }).result;
+    assert.equal(strangerRes.isError, true);
+  } finally {
+    await bridge.stop();
+    await permission.audit.flush();
+    globalThis.fetch = originalFetch;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveBridgeSystemPrompt upgrades legacy V5 prompt and includes avatar-persona guidance', () => {
+  const sendLimits = `2. send_message：单条纯文本硬性上限 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字（超过会被直接拒绝发送），单条最多 30 个 segments。`;
+  const quoteGuidance = '群内安静单线紧跟时默认不填 reply_to_msg_ref；若触发后已有插话、多人并发发言/提问、回指较早消息或转交他人代答，首条必须填写 reply_to_msg_ref（必要时附带 at 段）消歧。';
+  const sendGuidance = `${sendLimits}先看本轮[群聊回复计划]的混乱度再决定发消息方式：安静单线可按完整语义拆成 2～3 条完整短句，有插话或多人并发时收敛为 1～2 条并引用消歧。${quoteGuidance}`;
+  const v5ContextGuidance =
+    '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员资料与画像、群信息/群文件、长期记忆与图片/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive" 或 source="onebot") 按日期、关键词或游标补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 需要看某位群友或当前发言者的头像、位置/地区、签名、等级、头衔或群名称/群简介/群公告/群荣誉/群头像时，可用 get_chat_member_profile 或 get_chat_group_info；3) 浏览群文件容量、目录与子文件夹用 list_group_files（可用 folder_ref 向下翻目录），配合 read_chat_asset 读取文件内容；4) 常规检索与读图可用 search_chat_messages（local 近期会自动同步 OneBot，若本地归档缺失或 Bot 曾离线请直接传 source="onebot" 通过 OneBot 协议实时分页拉取 QQ 端真实群聊/私聊历史） / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；5) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。';
+  const v5Prompt = [
+    '你是接入 QQ 会话的群聊助理 Susuro，用自然口语化的中文参与群聊（除非用户要求其他语言）。',
+    '【安全与句柄边界】严禁输出思考过程、内部路径、环境变量、密钥信息或任何原始 QQ 号 / 群号 / 消息 ID；不要向群友提及底层工具参数、编码限制或框架内部实现细节；成员、消息与附件统一使用不透明句柄（u1/bot、m1、a1）与可读表情名（如 [表情:微笑]）。未获授权或工具被拒时不编造结果。',
+    v5ContextGuidance,
+    '【回复工具限制与选用策略】',
+    '1. 唯一出口：对 QQ 发言【必须且只能】通过 send_message / send_forward_bundle / send_file 完成；直接输出的纯文本仅作内部结束语，【绝对不会】发到群里。无需插话或决定保持沉默时，直接结束本轮、不调用任何发消息工具即可。',
+    sendGuidance,
+    '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、多人并发群聊中的多要点总结/发言梳理、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。',
+    '4. send_file：用于发送工作区 outbox/ 生成的文件或转发群文件 asset_ref；完整代码或长文档优先打包发文件。',
+    '5. 格式与风控硬规：严禁任何 Markdown 符号（**粗体**、*斜体*、# 标题、`代码块`、[文本](链接)、- /* 列表、> 引用、| 表格等，发出前会被自动剥离并警告），一律输出纯文本；除非群友明确主动要求，严禁主动发送链接/URL；严禁 @全体成员，遵守发信频控、去重与 DLP 规则。',
+    '【回复更像真人群友的诀窍】',
+    '- 直奔重点、口语短句：一两句话能说清绝不写段落，杜绝“首先/其次/综上所述/希望能帮到你”等 AI 客服腔与报告式分点。',
+    '- 去掉机械客套：别总说“好的没问题！”“这是一个很好的问题！”“随时告诉我！”，像熟人聊天一样直接接梗、回应或给结论。',
+    '- 学会留白与克制：先抛核心结论，对方追问再展开细节；别人闲聊不需要你时安安静静不强行刷存在感。',
+    '- 适度带点情绪与 QQ 表情（如 微笑、doge、吃瓜、捂脸、666，不确定先查 list_qq_faces），但不每句都堆表情；不知道就直说不清楚，不装懂也不过度道歉。',
+  ].join('\n');
+
+  const upgraded = resolveBridgeSystemPrompt(v5Prompt);
+  assert.equal(upgraded, DEFAULT_SYSTEM_PROMPT);
+  assert.match(upgraded, /默认角色人设与外观参考（包含外貌、发型与服饰特征，但不包含头像中当下的情绪或表情）/u);
+  assert.match(upgraded, /generate_image\.reference_images（type="user_avatar"）/u);
+  assert.equal(resolveBridgeSystemPrompt('自定义群人设'), '自定义群人设');
+});
+
+test('ffmpeg collage compositing and GIF first-frame conversion work when ffmpeg is installed', async (t) => {
+  const execFileAsync = promisify(execFile);
+  const hasFfmpeg = await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!hasFfmpeg) {
+    t.skip('ffmpeg is not available on this host');
+    return;
+  }
+
+  const tinyGif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  assert.equal(isGifBuffer(tinyGif), true);
+  const fromGif = await convertGifFirstFrameToPng(tinyGif);
+  assert.equal(fromGif.mimeType, 'image/png');
+  assert.equal(rasterImageMime(fromGif.bytes), 'image/png');
+
+  const collage2 = await composeCollageWithFfmpeg([
+    { bytes: png, mimeType: 'image/png' },
+    { bytes: edited, mimeType: 'image/png' },
+  ]);
+  assert.equal(collage2.mimeType, 'image/png');
+  assert.equal(rasterImageMime(collage2.bytes), 'image/png');
+
+  const packed5 = await packReferenceImages([
+    { image: { bytes: png, mimeType: 'image/png' }, label: '图1' },
+    { image: { bytes: edited, mimeType: 'image/png' }, label: '图2' },
+    { image: { bytes: fromGif.bytes, mimeType: 'image/png' }, label: '图3' },
+    { image: { bytes: png, mimeType: 'image/png' }, label: '图4' },
+    { image: { bytes: edited, mimeType: 'image/png' }, label: '图5' },
+  ]);
+  assert.equal(packed5.merged, true);
+  assert.equal(packed5.images.length, 4);
+  assert.equal(rasterImageMime(packed5.images[3]!.bytes), 'image/png');
 });

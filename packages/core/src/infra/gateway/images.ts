@@ -1,7 +1,7 @@
 import { asRecord } from '../../onebot/protocol.js';
 import { normalizeOpenAiUrl } from './client.js';
 
-export const MAX_GENERATED_IMAGE_BYTES = 4 * 1024 * 1024;
+export const MAX_GENERATED_IMAGE_BYTES = 8 * 1024 * 1024;
 export const IMAGE_GENERATION_TIMEOUT_MS = 300_000;
 const MAX_RESPONSE_BYTES = Math.ceil(MAX_GENERATED_IMAGE_BYTES / 3) * 4 + 64 * 1024;
 
@@ -9,10 +9,16 @@ export const IMAGE_SIZES = ['1024x1024', '1536x1024', '1024x1536'] as const;
 
 export class ImageGenerationError extends Error {}
 
+export type ImageReferenceInput =
+  | { readonly type: 'user_avatar'; readonly userRef: string; readonly label?: string }
+  | { readonly type: 'chat_asset'; readonly assetRef: string; readonly label?: string }
+  | { readonly type: 'workspace_path'; readonly path: string; readonly label?: string };
+
 export interface ImageGenerationRequest {
   readonly prompt: string;
   readonly size?: typeof IMAGE_SIZES[number];
   readonly sourcePath?: string;
+  readonly referenceImages?: readonly ImageReferenceInput[];
 }
 
 export interface ImageGenerationEndpoint {
@@ -71,27 +77,39 @@ function imageBytes(base64: unknown): Buffer {
 export async function requestGeneratedImage(
   endpoint: ImageGenerationEndpoint,
   request: ImageGenerationRequest,
-  source: WorkspaceRasterImage | undefined,
+  sources: WorkspaceRasterImage | readonly WorkspaceRasterImage[] | undefined,
   signal: AbortSignal,
 ): Promise<WorkspaceRasterImage> {
+  const sourceList = !sources ? [] : Array.isArray(sources) ? sources : [sources];
+  const hasSource = sourceList.length > 0;
   const baseUrl = imageBaseUrl(endpoint.baseUrl);
-  const url = normalizeOpenAiUrl(baseUrl, source ? 'images/edits' : 'images/generations');
+  const url = normalizeOpenAiUrl(baseUrl, hasSource ? 'images/edits' : 'images/generations');
   const headers: Record<string, string> = { accept: 'application/json' };
   if (endpoint.apiKey) headers.authorization = `Bearer ${endpoint.apiKey}`;
   const fields = {
     model: endpoint.model,
     prompt: request.prompt,
     n: '1',
-    size: request.size ?? (source ? 'auto' : '1024x1024'),
+    size: request.size ?? (hasSource ? 'auto' : '1024x1024'),
     quality: 'medium',
     output_format: 'jpeg',
   };
   let body: BodyInit;
-  if (source) {
+  if (sourceList.length === 1) {
+    const source = sourceList[0]!;
     const form = new FormData();
     for (const [name, value] of Object.entries(fields)) form.set(name, value);
     const extension = source.mimeType === 'image/jpeg' ? 'jpg' : source.mimeType.split('/')[1];
     form.set('image', new Blob([new Uint8Array(source.bytes)], { type: source.mimeType }), `image.${extension}`);
+    body = form;
+  } else if (sourceList.length > 1) {
+    const form = new FormData();
+    for (const [name, value] of Object.entries(fields)) form.set(name, value);
+    for (let i = 0; i < sourceList.length; i += 1) {
+      const source = sourceList[i]!;
+      const extension = source.mimeType === 'image/jpeg' ? 'jpg' : source.mimeType.split('/')[1];
+      form.append('image[]', new Blob([new Uint8Array(source.bytes)], { type: source.mimeType }), `image-${i + 1}.${extension}`);
+    }
     body = form;
   } else {
     headers['content-type'] = 'application/json';

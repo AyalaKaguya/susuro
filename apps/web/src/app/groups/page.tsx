@@ -3,10 +3,10 @@
 import Link from 'next/link';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { GroupDetail, GroupSummary, GroupTimelineItem } from '@susuro/contracts';
-import { Plus, Trash2 } from 'lucide-react';
+import { Plus, Terminal, Trash2 } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -201,17 +201,28 @@ function GroupsContent() {
           <TabsTrigger value="situation">群态势</TabsTrigger>
           <TabsTrigger value="config">态势与群配置</TabsTrigger>
         </TabsList>
-        {editingConfig ? <Badge
-          className={
-            syncState === 'synced'
-              ? 'status-badge-ok'
-              : syncState === 'error'
-                ? 'status-badge-danger'
-                : 'status-badge-warn'
-          }
-        >
-          {syncState === 'synced' ? '已同步' : syncState === 'error' ? '校验失败' : '同步中'}
-        </Badge> : null}
+        <div className="flex items-center gap-2">
+          {selectedId ? (
+            <Link
+              href={`/agent?scopeId=${encodeURIComponent(selectedId)}`}
+              className={buttonVariants({ size: 'sm', variant: 'outline' })}
+            >
+              <Terminal className="size-3.5" aria-hidden="true" />
+              实时工作台
+            </Link>
+          ) : null}
+          {editingConfig ? <Badge
+            className={
+              syncState === 'synced'
+                ? 'status-badge-ok'
+                : syncState === 'error'
+                  ? 'status-badge-danger'
+                  : 'status-badge-warn'
+            }
+          >
+            {syncState === 'synced' ? '已同步' : syncState === 'error' ? '校验失败' : '同步中'}
+          </Badge> : null}
+        </div>
       </div>
 
       {error ? (

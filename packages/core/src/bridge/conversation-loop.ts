@@ -12,7 +12,7 @@ import type { QQInbound } from '../onebot/protocol.js';
 import { projectChatAudio, type ChatAudioHooks, type ChatImageHooks } from './audio.js';
 import type { ChatContextStore } from './chat-context-store.js';
 import type { ChatMcpServer } from './chat-mcp-server.js';
-import { ContextBuffer } from './context-buffer.js';
+import { ContextBuffer, type ContextMessage } from './context-buffer.js';
 import type { OpaqueIdMapper } from './opaque-ids.js';
 import type { ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import { resolveGroupPromptMentions } from './reply-format.js';
@@ -50,6 +50,39 @@ export type MemoryRecallProvider = (
   req: MemoryRecallContextRequest,
 ) => Promise<MemoryRecallContextResult | null | undefined>;
 
+export interface LoopTrackedSessionInfo {
+  readonly sessionId: string;
+  readonly scopeId: string;
+  readonly kind: 'primary' | 'admin_isolated' | 'ephemeral' | 'scheduled';
+  readonly role?: RoleName;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly cwd?: string;
+}
+
+export interface LoopInspectionSnapshot {
+  readonly scopeId: string;
+  readonly status: LoopStatus;
+  readonly primarySession?: {
+    readonly sessionId: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+    readonly boundRole?: RoleName;
+    readonly turnCount: number;
+    readonly lastUsedAt: number;
+    readonly busy: boolean;
+  };
+  readonly activeTasks: ReadonlyArray<{
+    readonly taskId: string;
+    readonly startedAt: number;
+    readonly messageId?: string;
+    readonly userId: number;
+    readonly textPreview: string;
+  }>;
+  readonly primaryDeliveredSeq: number;
+  readonly contextMessages: readonly ContextMessage[];
+}
+
 export interface LoopInfraHooks {
   readonly awareness?: AwarenessEngine;
   readonly permission?: PermissionEngine;
@@ -69,6 +102,7 @@ export interface LoopInfraHooks {
   readonly getEffectiveConfig?: (scopeId: string) => EffectiveGroupConfig;
   readonly getSessionModelOverrides?: (scopeId: string) => Partial<Pick<AcpConfig, 'model' | 'reasoningEffort'>> | undefined;
   readonly setPendingReaction?: (scopeId: string, messageId: string, active: boolean) => Promise<void>;
+  readonly onSessionTracked?: (info: LoopTrackedSessionInfo) => void;
 }
 
 export interface InboundTurnMeta {
@@ -174,6 +208,7 @@ export class ConversationLoop {
   private readonly queue: QueueItem[] = [];
   private readonly activeTasks = new Map<string, ActiveTask>();
   private readonly activeTurnControllers = new Set<AbortController>();
+  private readonly activeTurnSessions = new Set<string>();
   private readonly backgroundPromises = new Set<Promise<void>>();
   private readonly sessionMcpTokens = new Map<string, string>();
   private readonly lifetime = new AbortController();
@@ -213,6 +248,63 @@ export class ConversationLoop {
       queueLength: this.queue.length,
       contextMessageCount: this.context.currentSeq,
     };
+  }
+
+  getInspectionSnapshot(contextLimit = 60): LoopInspectionSnapshot {
+    const status = this.getStatus();
+    const primary = this.primarySession;
+    const present = primary && this.acp.hasSession?.(primary.sessionId) !== false ? primary : undefined;
+    const ctxSnap = this.context.getSnapshot(contextLimit);
+    return {
+      scopeId: this.scopeId,
+      status,
+      ...(present ? {
+        primarySession: {
+          sessionId: present.sessionId,
+          ...(present.modelOptions.model ? { model: present.modelOptions.model } : {}),
+          ...(present.modelOptions.reasoningEffort ? { reasoningEffort: present.modelOptions.reasoningEffort } : {}),
+          ...(present.boundRole ? { boundRole: present.boundRole } : {}),
+          turnCount: present.turnCount,
+          lastUsedAt: present.lastUsedAt,
+          busy: present.busy,
+        },
+      } : {}),
+      activeTasks: [...this.activeTasks.values()].map(task => ({
+        taskId: task.taskId,
+        startedAt: task.startedAt,
+        ...(task.triggerInbound.messageId ? { messageId: task.triggerInbound.messageId } : {}),
+        userId: task.triggerInbound.userId,
+        textPreview: task.triggerInbound.text.slice(0, 120),
+      })),
+      primaryDeliveredSeq: ctxSnap.primaryDeliveredSeq,
+      contextMessages: ctxSnap.messages,
+    };
+  }
+
+  async cancelActiveTurn(): Promise<boolean> {
+    const hasActive = this.activeTurnControllers.size > 0
+      || this.activeTurnSessions.size > 0
+      || Boolean(this.primarySession?.busy);
+    if (!hasActive) return false;
+    const sessionIds = new Set<string>(this.activeTurnSessions);
+    if (this.primarySession?.sessionId) {
+      sessionIds.add(this.primarySession.sessionId);
+    }
+    for (const controller of this.activeTurnControllers) {
+      controller.abort(new Error('Cancelled by console operator'));
+    }
+    await Promise.all([...sessionIds].map(sid => this.acp.cancelSession(sid).catch(() => {})));
+    return true;
+  }
+
+  async resetPrimarySession(): Promise<boolean> {
+    await this.cancelActiveTurn();
+    const expired = this.primarySession;
+    this.primarySession = undefined;
+    this.context.resetPrimaryCursor();
+    if (!expired) return false;
+    await this.closeAcpSession(expired.sessionId);
+    return true;
   }
 
   enqueueInbound(inbound: QQInbound, meta: InboundTurnMeta = {}): void {
@@ -390,14 +482,29 @@ export class ConversationLoop {
     try {
       // The same configured Agent handles the decision in a scoped session with task-only MCP.
       const sandbox = await this.infra.sandbox?.prepareSessionWorkspace(this.scopeId, 'none');
+      const modelOptions = this.sessionModelOptions();
       const session = await this.acp.createSession({
         scopeId: this.scopeId,
         cwd: sandbox?.cwd,
         sanitizeText: text => this.infra.contextStore?.sanitizeText(this.scopeId, text) ?? this.infra.mapper?.sanitizeText(text) ?? text,
-        ...this.sessionModelOptions(),
+        ...modelOptions,
         mcpServers: [chat.getMcpDeclaration(token)],
       });
       sessionId = session.sessionId;
+      chat.bindAcpSessionId(token, sessionId);
+      try {
+        this.infra.onSessionTracked?.({
+          sessionId,
+          scopeId: this.scopeId,
+          kind: 'scheduled',
+          role: this.infra.permission?.resolveRole(actor),
+          model: modelOptions.model,
+          reasoningEffort: modelOptions.reasoningEffort,
+          cwd: sandbox?.cwd,
+        });
+      } catch {
+        // Non-blocking telemetry hook.
+      }
       if (canRun()) {
         // The MCP session binds the owner for task operations without granting their native ACP permissions.
         const result = await this.acp.promptSession(sessionId, this.formatScheduledTaskPrompt(event), undefined, signal);
@@ -433,7 +540,11 @@ export class ConversationLoop {
     ].join('\n');
   }
 
-  private async createScopedSession(actor?: ActorIdentity, modelOptions = this.sessionModelOptions()): Promise<{ sessionId: string }> {
+  private async createScopedSession(
+    actor?: ActorIdentity,
+    modelOptions = this.sessionModelOptions(),
+    kind: 'primary' | 'admin_isolated' | 'ephemeral' = 'ephemeral',
+  ): Promise<{ sessionId: string }> {
     const perms = actor && this.infra.permission
       ? this.infra.permission.resolvePermissions(actor)
       : undefined;
@@ -476,6 +587,22 @@ export class ConversationLoop {
       });
       if (mcpToken) {
         this.sessionMcpTokens.set(handle.sessionId, mcpToken);
+        this.infra.chatMcp?.bindAcpSessionId(mcpToken, handle.sessionId);
+      }
+      try {
+        this.infra.onSessionTracked?.({
+          sessionId: handle.sessionId,
+          scopeId: this.scopeId,
+          kind,
+          role: kind === 'primary'
+            ? (this.scopeId.startsWith('private:') ? perms?.role : 'member')
+            : perms?.role,
+          model: modelOptions.model,
+          reasoningEffort: modelOptions.reasoningEffort,
+          cwd: wsHandle?.cwd,
+        });
+      } catch {
+        // Non-blocking telemetry hook.
       }
       return handle;
     } catch (error) {
@@ -512,7 +639,7 @@ export class ConversationLoop {
     }
 
     if (!this.primarySession) {
-      const handle = await this.createScopedSession(actor, modelOptions);
+      const handle = await this.createScopedSession(actor, modelOptions, 'primary');
       this.context.resetPrimaryCursor();
       this.primarySession = {
         sessionId: handle.sessionId,
@@ -528,13 +655,17 @@ export class ConversationLoop {
     return this.primarySession;
   }
 
-  private async acquireSessionForTurn(actor?: ActorIdentity, isolated = false): Promise<{
+  private async acquireSessionForTurn(
+    actor?: ActorIdentity,
+    isolated = false,
+    isolatedKind: 'admin_isolated' | 'ephemeral' = 'ephemeral',
+  ): Promise<{
     sessionId: string;
     isPrimary: boolean;
     isNewSession: boolean;
   }> {
     if (isolated || this.primarySession?.busy) {
-      const ephemeral = await this.createScopedSession(actor);
+      const ephemeral = await this.createScopedSession(actor, this.sessionModelOptions(), isolated ? isolatedKind : 'ephemeral');
       return { sessionId: ephemeral.sessionId, isPrimary: false, isNewSession: true };
     }
     const primary = await this.ensurePrimarySession(actor);
@@ -639,6 +770,7 @@ export class ConversationLoop {
     const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(
       actor,
       Boolean(meta.wakeWord?.persona) || adminIsolated,
+      adminIsolated ? 'admin_isolated' : 'ephemeral',
     );
     const awarenessSnapshot = this.infra.awareness?.buildSnapshot(this.scopeId, inbound);
     const effectiveGroup = this.infra.getEffectiveConfig?.(this.scopeId);
@@ -806,6 +938,7 @@ export class ConversationLoop {
     const toolCalls = new Map<string, AcpToolCallInfo>();
     const abortController = new AbortController();
     this.activeTurnControllers.add(abortController);
+    this.activeTurnSessions.add(sessionId);
     const maxTimer = setTimeout(() => {
       abortController.abort(new Error(`ACP task exceeded ${this.config.asyncMaxMs}ms limit`));
       void this.acp.cancelSession(sessionId);
@@ -1051,6 +1184,7 @@ export class ConversationLoop {
     this.backgroundPromises.add(completionWatcher);
     void completionWatcher.finally(() => {
       this.activeTurnControllers.delete(abortController);
+      this.activeTurnSessions.delete(sessionId);
       this.backgroundPromises.delete(completionWatcher);
     });
 
@@ -1139,6 +1273,7 @@ export class ConversationLoop {
       const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(
         item.actor,
         Boolean(item.wakeWord?.persona) || adminIsolated,
+        adminIsolated ? 'admin_isolated' : 'ephemeral',
       );
       const primary = isPrimary && this.primarySession?.sessionId === sessionId ? this.primarySession : undefined;
       const missedSinceDetach = this.context.sinceSeq(

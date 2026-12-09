@@ -75,8 +75,14 @@ export {
 export { buildClientCapabilities, evaluatePermission } from './acp/policy.js';
 export { mergePermissionToolCall, StdioAcpClient } from './acp/client.js';
 export type {
+  AcpCapabilitiesInfo,
   AcpDriver,
+  AcpForkSessionOptions,
+  AcpForkedSessionResult,
+  AcpLoadSessionOptions,
+  AcpLoadedSessionResult,
   AcpMcpServerDeclaration,
+  AcpObservedEvent,
   AcpPermissionEvaluator,
   AcpPromptCallbacks,
   AcpPromptImage,
@@ -212,13 +218,18 @@ export {
   type AdminAuditRecord,
   type ChatMcpOutboundCallbacks,
   type GroupModePatchInput,
+  type McpSessionMode,
+  type McpToolCallObservedEvent,
+  type VirtualDeliveryRecord,
 } from './bridge/chat-mcp-server.js';
 export type { PersonMemoryHooks, PersonProfileOptions, PersonProfileResult } from './bridge/person-memory.js';
-export { ContextBuffer } from './bridge/context-buffer.js';
+export { ContextBuffer, type ContextBufferSnapshot, type ContextMessage } from './bridge/context-buffer.js';
 export {
   ConversationLoop,
   type LoopInfraHooks,
+  type LoopInspectionSnapshot,
   type LoopStatus,
+  type LoopTrackedSessionInfo,
   type MemoryRecallContextRequest,
   type MemoryRecallContextResult,
   type MemoryRecallProvider,
@@ -271,6 +282,31 @@ export {
   type GatewayProviderProbeResult,
   type GatewayTokenUsage,
 } from './infra/gateway/client.js';
+export {
+  IMAGE_SIZES,
+  ImageGenerationError,
+  MAX_GENERATED_IMAGE_BYTES,
+  rasterImageMime,
+  requestGeneratedImage,
+  type ImageGenerationEndpoint,
+  type ImageGenerationOutcome,
+  type ImageGenerationRequest,
+  type ImageReferenceInput,
+  type WorkspaceRasterImage,
+} from './infra/gateway/images.js';
+export {
+  MAX_DIRECT_EDIT_IMAGES,
+  MAX_REFERENCE_IMAGES,
+  buildMergedReferencePromptNote,
+  composeCollageWithFfmpeg,
+  convertGifFirstFrameToPng,
+  isGifBuffer,
+  packReferenceImages,
+  planReferenceImageSlots,
+  type CollageCompositor,
+  type NamedRasterReference,
+  type PackedReferenceImages,
+} from './infra/gateway/image-compose.js';
 export {
   DomainEventBus,
   type CoreDomainEvent,
