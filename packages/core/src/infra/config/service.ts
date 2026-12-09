@@ -267,6 +267,9 @@ function mapSandboxSection(raw?: NonNullable<TomlConfig['sandbox']>): Partial<Om
     ...(raw.max_output_bytes !== undefined ? { maxOutputBytes: raw.max_output_bytes } : {}),
     ...(raw.network_enabled !== undefined ? { networkEnabled: raw.network_enabled } : {}),
     ...(raw.docker_image !== undefined ? { dockerImage: raw.docker_image } : {}),
+    ...(raw.cleanup_enabled !== undefined ? { cleanupEnabled: raw.cleanup_enabled } : {}),
+    ...(raw.file_retention_days !== undefined ? { fileRetentionDays: raw.file_retention_days } : {}),
+    ...(raw.cleanup_interval_days !== undefined ? { cleanupIntervalDays: raw.cleanup_interval_days } : {}),
   };
 }
 
@@ -534,12 +537,15 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
   const sandbox: SandboxConfig = Object.freeze({
     rootDir: path.resolve(baseDir, toml.sandbox?.root_dir ?? defaults.sandboxRootDir),
     executor: toml.sandbox?.executor ?? 'none',
-    maxWorkspaceBytes: 67_108_864,
-    maxWorkspaceFiles: 200,
+    maxWorkspaceBytes: 268_435_456,
+    maxWorkspaceFiles: 500,
     execTimeoutMs: 10_000,
     maxOutputBytes: 65_536,
     networkEnabled: false,
     dockerImage: 'node:24-alpine',
+    cleanupEnabled: true,
+    fileRetentionDays: 7,
+    cleanupIntervalDays: 7,
     ...mapSandboxSection(toml.sandbox),
   });
 

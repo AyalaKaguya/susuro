@@ -302,6 +302,9 @@ const SandboxTomlSchema = z.object({
   max_output_bytes: z.number().int().min(256).max(1_048_576).optional(),
   network_enabled: z.boolean().optional(),
   docker_image: z.string().min(1).optional(),
+  cleanup_enabled: z.boolean().optional(),
+  file_retention_days: z.number().int().min(1).max(365).optional(),
+  cleanup_interval_days: z.number().int().min(1).max(90).optional(),
 }).strict();
 
 const TimeWindowSchema = z.string().regex(
@@ -554,6 +557,9 @@ export interface SandboxConfig {
   readonly maxOutputBytes: number;
   readonly networkEnabled: boolean;
   readonly dockerImage: string;
+  readonly cleanupEnabled?: boolean;
+  readonly fileRetentionDays?: number;
+  readonly cleanupIntervalDays?: number;
 }
 
 export interface FirewallRewriteRule {

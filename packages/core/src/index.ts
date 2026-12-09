@@ -126,7 +126,14 @@ export type {
   WakeWordMatch,
 } from './infra/awareness/types.js';
 export { sanitizeFilenameSegment } from './infra/sandbox/filename.js';
-export { WorkspaceManager, toOpaqueSandboxKey, toSafeScopeKey } from './infra/sandbox/workspace.js';
+export {
+  DEFAULT_WORKSPACE_CLEANUP_INTERVAL_DAYS,
+  DEFAULT_WORKSPACE_RETENTION_DAYS,
+  WorkspaceManager,
+  toOpaqueSandboxKey,
+  toSafeScopeKey,
+  type WorkspaceCleanupReport,
+} from './infra/sandbox/workspace.js';
 export {
   CodexSandboxExecutor,
   DockerSandboxExecutor,

@@ -9,7 +9,7 @@ import type { ConfigService } from '../infra/config/service.js';
 import { TomlConfigSchema, toPlainObject, type HumanlikeConfig } from '../infra/config/schema.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import { findWakeWord } from '../infra/awareness/wake-words.js';
-import { ImageGenerationError, requestGeneratedImage, type ImageGenerationRequest, type ImageReferenceInput } from '../infra/gateway/images.js';
+import { ImageGenerationError, MAX_GENERATED_IMAGE_BYTES, requestGeneratedImage, type ImageGenerationRequest, type ImageReferenceInput } from '../infra/gateway/images.js';
 import { MAX_REFERENCE_IMAGES, packReferenceImages } from '../infra/gateway/image-compose.js';
 import { resolveGatewayProviderEndpoint } from '../infra/gateway/models.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
@@ -45,6 +45,8 @@ const BURST_FOLLOWUP_WINDOW_MS = 12_000;
 const MAX_PENDING_AUDIO_WAKES = 500;
 const MAX_LOOPS = 200;
 const MAX_ACTIVE_IMAGE_GENERATIONS = 3;
+const WORKSPACE_CLEANUP_STARTUP_DELAY_MS = 30_000;
+const WORKSPACE_CLEANUP_CHECK_INTERVAL_MS = 6 * 3_600_000;
 
 function isSameTtsConfig(
   first: { readonly base_url: string; readonly model: string; readonly voice: string },
@@ -107,6 +109,8 @@ export class AcpBridge {
   private videoHooks?: ChatVideoHooks;
   private groupModeUpdater?: (scopeId: string, patch: GroupModePatchInput) => Promise<Record<string, unknown>>;
   private sessionLifecycleListener?: (info: LoopTrackedSessionInfo) => void;
+  private workspaceCleanupStartupTimer?: NodeJS.Timeout;
+  private workspaceCleanupInterval?: NodeJS.Timeout;
   private readonly pendingAudioWakes = new Map<string, {
     readonly inbound: QQInbound;
     readonly meta: InboundTurnMeta;
@@ -300,9 +304,47 @@ export class AcpBridge {
         `[susuro:bridge] failed to start chat MCP server: ${err instanceof Error ? err.message : String(err)}\n`,
       );
     });
+    if (!this.workspaceCleanupStartupTimer) {
+      this.workspaceCleanupStartupTimer = setTimeout(() => {
+        this.workspaceCleanupStartupTimer = undefined;
+        void this.runWorkspaceMaintenance();
+      }, WORKSPACE_CLEANUP_STARTUP_DELAY_MS);
+      this.workspaceCleanupStartupTimer.unref?.();
+    }
+    if (!this.workspaceCleanupInterval) {
+      this.workspaceCleanupInterval = setInterval(() => {
+        void this.runWorkspaceMaintenance();
+      }, WORKSPACE_CLEANUP_CHECK_INTERVAL_MS);
+      this.workspaceCleanupInterval.unref?.();
+    }
+  }
+
+  private async runWorkspaceMaintenance(): Promise<void> {
+    if (this.sendLifetime.signal.aborted) return;
+    try {
+      const report = await this.sandbox.workspaces.runScheduledCleanupIfDue();
+      if (report && report.removedFiles > 0) {
+        const freedMb = (report.freedBytes / (1024 * 1024)).toFixed(2);
+        process.stderr.write(
+          `[susuro:sandbox] weekly cleanup pruned ${report.removedFiles} expired files (${freedMb} MiB) across ${report.scannedScopes} workspaces\n`,
+        );
+      }
+    } catch (err) {
+      process.stderr.write(
+        `[susuro:sandbox] weekly cleanup failed: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.workspaceCleanupStartupTimer) {
+      clearTimeout(this.workspaceCleanupStartupTimer);
+      this.workspaceCleanupStartupTimer = undefined;
+    }
+    if (this.workspaceCleanupInterval) {
+      clearInterval(this.workspaceCleanupInterval);
+      this.workspaceCleanupInterval = undefined;
+    }
     this.sendLifetime.abort();
     for (const pending of this.coalescePending.values()) {
       clearTimeout(pending.timer);
@@ -394,6 +436,15 @@ export class AcpBridge {
       }
       if (refInputs.length > MAX_REFERENCE_IMAGES) {
         throw new ImageGenerationError(`参考图最多支持 ${MAX_REFERENCE_IMAGES} 张`);
+      }
+
+      let quota = await this.sandbox.workspaces.checkQuota(scopeId);
+      if (quota.totalBytes + MAX_GENERATED_IMAGE_BYTES > quota.maxBytes || quota.fileCount + 1 > quota.maxFiles) {
+        await this.sandbox.workspaces.cleanupExpiredFiles(scopeId).catch(() => ({ removedFiles: 0, freedBytes: 0 }));
+        quota = await this.sandbox.workspaces.checkQuota(scopeId);
+      }
+      if (quota.totalBytes >= quota.maxBytes || quota.fileCount >= quota.maxFiles) {
+        throw new ImageGenerationError('当前会话工作区配额已满，请先清理旧文件后再试');
       }
 
       const resolvedRefs = await Promise.all(

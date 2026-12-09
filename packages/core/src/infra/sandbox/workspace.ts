@@ -4,6 +4,20 @@ import path from 'node:path';
 import type { SandboxConfig } from '../config/schema.js';
 import type { QuotaStatus, SandboxWorkspace } from './types.js';
 
+export const DEFAULT_WORKSPACE_RETENTION_DAYS = 7;
+export const DEFAULT_WORKSPACE_CLEANUP_INTERVAL_DAYS = 7;
+const MS_PER_DAY = 86_400_000;
+const CLEANUP_STAMP_FILENAME = '.last-weekly-cleanup';
+const PROTECTED_WORKSPACE_SUBDIRS = new Set(['inbox', 'outbox']);
+
+export interface WorkspaceCleanupReport {
+  readonly scannedScopes: number;
+  readonly removedFiles: number;
+  readonly freedBytes: number;
+  readonly cutoffMs: number;
+  readonly ranAt: number;
+}
+
 function isWithinDir(baseReal: string, target: string): boolean {
   const rel = path.relative(baseReal, target);
   if (rel === '') return true;
@@ -174,6 +188,145 @@ export class WorkspaceManager {
       }
     }
     return removed;
+  }
+
+  async cleanupExpiredFiles(
+    scopeId: string,
+    maxAgeMs?: number,
+    now = Date.now(),
+  ): Promise<{ readonly removedFiles: number; readonly freedBytes: number }> {
+    const cfg = this.getConfig();
+    const retentionMs = maxAgeMs ?? (cfg.fileRetentionDays ?? DEFAULT_WORKSPACE_RETENTION_DAYS) * MS_PER_DAY;
+    const cutoffMs = now - retentionMs;
+    const ws = await this.ensureWorkspace(scopeId);
+    const wsPruned = await this.pruneExpiredInDir(ws.workspaceDir, cutoffMs, true, PROTECTED_WORKSPACE_SUBDIRS);
+    const tmpPruned = await this.pruneExpiredInDir(ws.tmpDir, cutoffMs, true);
+    return {
+      removedFiles: wsPruned.removedFiles + tmpPruned.removedFiles,
+      freedBytes: wsPruned.freedBytes + tmpPruned.freedBytes,
+    };
+  }
+
+  async cleanupAllExpiredWorkspaces(options?: {
+    readonly maxAgeMs?: number;
+    readonly now?: number;
+  }): Promise<WorkspaceCleanupReport> {
+    const cfg = this.getConfig();
+    const now = options?.now ?? Date.now();
+    const retentionMs = options?.maxAgeMs ?? (cfg.fileRetentionDays ?? DEFAULT_WORKSPACE_RETENTION_DAYS) * MS_PER_DAY;
+    const cutoffMs = now - retentionMs;
+    const baseRoot = path.resolve(cfg.rootDir);
+
+    let entries;
+    try {
+      entries = await readdir(baseRoot, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { scannedScopes: 0, removedFiles: 0, freedBytes: 0, cutoffMs, ranAt: now };
+      }
+      throw error;
+    }
+
+    let scannedScopes = 0;
+    let removedFiles = 0;
+    let freedBytes = 0;
+
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const scopeRoot = path.join(baseRoot, entry.name);
+      const st = await existsStat(scopeRoot);
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
+      scannedScopes += 1;
+      const wsPruned = await this.pruneExpiredInDir(
+        path.join(scopeRoot, 'workspace'),
+        cutoffMs,
+        true,
+        PROTECTED_WORKSPACE_SUBDIRS,
+      );
+      const tmpPruned = await this.pruneExpiredInDir(path.join(scopeRoot, 'tmp'), cutoffMs, true);
+      removedFiles += wsPruned.removedFiles + tmpPruned.removedFiles;
+      freedBytes += wsPruned.freedBytes + tmpPruned.freedBytes;
+    }
+
+    return { scannedScopes, removedFiles, freedBytes, cutoffMs, ranAt: now };
+  }
+
+  async runScheduledCleanupIfDue(now = Date.now()): Promise<WorkspaceCleanupReport | null> {
+    const cfg = this.getConfig();
+    if (cfg.cleanupEnabled === false) return null;
+
+    const intervalMs = (cfg.cleanupIntervalDays ?? DEFAULT_WORKSPACE_CLEANUP_INTERVAL_DAYS) * MS_PER_DAY;
+    const baseRoot = path.resolve(cfg.rootDir);
+    const stampPath = path.join(baseRoot, CLEANUP_STAMP_FILENAME);
+    const rawStamp = await readFile(stampPath, 'utf8').catch(() => undefined);
+    const lastRunAt = rawStamp ? Number(rawStamp.trim()) : NaN;
+    if (Number.isFinite(lastRunAt) && lastRunAt > 0 && now - lastRunAt < intervalMs) {
+      return null;
+    }
+
+    const report = await this.cleanupAllExpiredWorkspaces({ now });
+    await mkdir(baseRoot, { recursive: true, mode: 0o700 });
+    const tmpStamp = path.join(baseRoot, `${CLEANUP_STAMP_FILENAME}-${randomBytes(6).toString('hex')}`);
+    await writeFile(tmpStamp, String(now), { mode: 0o600 });
+    await rename(tmpStamp, stampPath).catch(async err => {
+      await rm(tmpStamp, { force: true }).catch(() => {});
+      throw err;
+    });
+    return report;
+  }
+
+  private async pruneExpiredInDir(
+    dir: string,
+    cutoffMs: number,
+    preserveRoot: boolean,
+    protectedSubdirs?: ReadonlySet<string>,
+  ): Promise<{ removedFiles: number; freedBytes: number }> {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { removedFiles: 0, freedBytes: 0 };
+      }
+      throw error;
+    }
+
+    let removedFiles = 0;
+    let freedBytes = 0;
+    let remainingEntries = 0;
+
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      const stat = await existsStat(fullPath);
+      if (!stat) continue;
+      if (stat.isSymbolicLink()) {
+        remainingEntries += 1;
+        continue;
+      }
+      if (stat.isDirectory()) {
+        const preserveChild = Boolean(protectedSubdirs?.has(entry.name));
+        const sub = await this.pruneExpiredInDir(fullPath, cutoffMs, preserveChild);
+        removedFiles += sub.removedFiles;
+        freedBytes += sub.freedBytes;
+        const leftover = await readdir(fullPath).catch(() => ['__keep__']);
+        if (leftover.length > 0 || preserveChild) {
+          remainingEntries += 1;
+        }
+        continue;
+      }
+      if (stat.isFile() && stat.mtimeMs <= cutoffMs) {
+        await rm(fullPath, { force: true });
+        removedFiles += 1;
+        freedBytes += stat.size;
+      } else {
+        remainingEntries += 1;
+      }
+    }
+
+    if (!preserveRoot && remainingEntries === 0) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+    return { removedFiles, freedBytes };
   }
 
   private async walkDir(dir: string, acc: { totalBytes: number; fileCount: number }): Promise<void> {

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { SandboxConfig } from '../infra/config/schema.js';
+import { ConfigService } from '../infra/config/service.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
 
 function makeSandboxConfig(rootDir: string, overrides: Partial<SandboxConfig> = {}): SandboxConfig {
@@ -96,6 +97,83 @@ test('NodePermissionExecutor runs allowed code inside workspace and blocks readi
     });
     assert.equal(escapeRes.ok, false);
     assert.ok(escapeRes.stderr.includes('ERR_ACCESS_DENIED'));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Sandbox defaults raise quota to 256 MiB / 500 files and weekly cleanup prunes files older than 7 days', async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-sbx-cleanup-'));
+  try {
+    const configPath = path.join(tmpDir, 'susuro.toml');
+    await writeFile(configPath, '[bridge]\nasync_threshold_ms = 3000\n', 'utf8');
+    const svc = new ConfigService({
+      baseDir: tmpDir,
+      configPath,
+      env: { ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005' },
+    });
+    const defaults = svc.get().sandbox;
+    assert.equal(defaults.maxWorkspaceBytes, 268_435_456);
+    assert.equal(defaults.maxWorkspaceFiles, 500);
+    assert.equal(defaults.cleanupEnabled, true);
+    assert.equal(defaults.fileRetentionDays, 7);
+    assert.equal(defaults.cleanupIntervalDays, 7);
+
+    const mgr = new SandboxManager(() => svc.get().sandbox);
+    const ws = await mgr.prepareSessionWorkspace('100000001', 'workspace-rw');
+    await mkdir(path.join(ws.workspace.workspaceDir, 'inbox'), { recursive: true });
+    await mkdir(path.join(ws.workspace.workspaceDir, 'outbox', 'nested'), { recursive: true });
+
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0);
+    const eightDaysAgo = new Date(now - 8 * 86_400_000);
+    const twoDaysAgo = new Date(now - 2 * 86_400_000);
+
+    const oldInbox = path.join(ws.workspace.workspaceDir, 'inbox', 'old.png');
+    const freshInbox = path.join(ws.workspace.workspaceDir, 'inbox', 'fresh.png');
+    const oldOutbox = path.join(ws.workspace.workspaceDir, 'outbox', 'nested', 'old-gen.png');
+    const freshOutbox = path.join(ws.workspace.workspaceDir, 'outbox', 'fresh-gen.png');
+    const oldTmp = path.join(ws.workspace.tmpDir, 'old.tmp');
+
+    await writeFile(oldInbox, Buffer.alloc(1024));
+    await writeFile(freshInbox, Buffer.alloc(512));
+    await writeFile(oldOutbox, Buffer.alloc(2048));
+    await writeFile(freshOutbox, Buffer.alloc(256));
+    await writeFile(oldTmp, Buffer.alloc(128));
+
+    await Promise.all([
+      utimes(oldInbox, eightDaysAgo, eightDaysAgo),
+      utimes(oldOutbox, eightDaysAgo, eightDaysAgo),
+      utimes(oldTmp, eightDaysAgo, eightDaysAgo),
+      utimes(freshInbox, twoDaysAgo, twoDaysAgo),
+      utimes(freshOutbox, twoDaysAgo, twoDaysAgo),
+    ]);
+
+    const report1 = await mgr.workspaces.runScheduledCleanupIfDue(now);
+    assert.ok(report1);
+    assert.equal(report1.scannedScopes, 1);
+    assert.equal(report1.removedFiles, 3);
+    assert.equal(report1.freedBytes, 1024 + 2048 + 128);
+
+    await assert.rejects(stat(oldInbox), { code: 'ENOENT' });
+    await assert.rejects(stat(oldOutbox), { code: 'ENOENT' });
+    await assert.rejects(stat(oldTmp), { code: 'ENOENT' });
+    await assert.rejects(stat(path.join(ws.workspace.workspaceDir, 'outbox', 'nested')), { code: 'ENOENT' });
+    assert.equal((await stat(path.join(ws.workspace.workspaceDir, 'inbox'))).isDirectory(), true);
+    assert.equal((await stat(freshInbox)).isFile(), true);
+    assert.equal((await stat(freshOutbox)).isFile(), true);
+    assert.equal((await stat(path.join(defaults.rootDir, '.scope-salt'))).isFile(), true);
+
+    // Calling again before 7 days elapse is a no-op
+    const reportEarly = await mgr.workspaces.runScheduledCleanupIfDue(now + 3 * 86_400_000);
+    assert.equal(reportEarly, null);
+
+    // Calling 7 days later runs again and prunes files that have now aged past 7 days
+    const reportWeekly = await mgr.workspaces.runScheduledCleanupIfDue(now + 7 * 86_400_000);
+    assert.ok(reportWeekly);
+    assert.equal(reportWeekly.removedFiles, 2);
+    assert.equal(reportWeekly.freedBytes, 512 + 256);
+    await assert.rejects(stat(freshInbox), { code: 'ENOENT' });
+    await assert.rejects(stat(freshOutbox), { code: 'ENOENT' });
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
