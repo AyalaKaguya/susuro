@@ -216,6 +216,92 @@ async function callMcpHttp(
   }
 }
 
+test('direct conversation video can be delegated by opaque handle and forward nodes stay outside video inspection', async () => {
+  const baseDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-video-'));
+  const cfg = new ConfigService({ baseDir, env: {
+    ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005', QQ_GROUP_IDS: '100000001',
+  } });
+  const scopeId = '100000001';
+  const onebot = new MockOneBot();
+  const permission = new PermissionEngine(cfg);
+  const sandbox = new SandboxManager(() => cfg.get().sandbox);
+  const awareness = new AwarenessEngine(cfg, onebot as unknown as OneBotClient);
+  let mcp: NonNullable<AcpSessionCreateOptions['mcpServers']>[number] | undefined;
+  let resolvePrompt!: (text: string) => void;
+  const capturedPrompt = new Promise<string>(resolve => { resolvePrompt = resolve; });
+  const bridge = new AcpBridge(cfg, onebot as unknown as OneBotClient, {
+    async createSession(options) {
+      mcp = options?.mcpServers?.[0];
+      return { sessionId: 'video-turn' };
+    },
+    async promptSession(_id, text) {
+      resolvePrompt(text);
+      return { outputText: 'NO_REPLY', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {},
+    async closeSession() {},
+    async stop() {},
+  }, awareness, permission, sandbox);
+  let calls = 0;
+  bridge.setVideoHooks({
+    enabled: () => true,
+    inspect: async (scope, asset, options) => {
+      calls += 1;
+      assert.equal(scope, scopeId);
+      assert.equal(asset.messageId, '542030124');
+      assert.equal(asset.segmentIndex, 1);
+      assert.deepEqual(options, { mode: 'both', startSec: 1, endSec: 3 });
+      return { start_sec: 1, end_sec: 3, duration_sec: 4, summary: '画面内容', audio: { status: 'ready', text: '20001 在说话' } };
+    },
+  });
+  const makeInbound = (messageId: string, segments: unknown): QQInbound => ({
+    ...parseMessageContent(segments, 100000005), kind: 'message', groupId: scopeId, messageId,
+    userId: 20001, botId: 100000005, ts: Date.now(), trust: 'NORMAL', sender: { role: 'member' },
+  });
+  try {
+    await bridge.chatMcp.start();
+    bridge.start();
+    onebot.forwardPayload = { messages: [{ user_id: 20001, content: [{ type: 'video', data: { url: 'https://media.qq.com/forward.mp4' } }] }] };
+    const forwarded = bridge.contextStore.recordInbound(makeInbound('542030123', [{ type: 'forward', data: { id: 'forward' } }]));
+    onebot.emit('inbound', makeInbound('542030124', [
+      { type: 'at', data: { qq: '100000005' } }, { type: 'video', data: { url: 'https://media.qq.com/direct.mp4' } },
+      { type: 'text', data: { text: '看看视频里说了什么' } },
+    ]));
+    const timeout = setTimeout(() => resolvePrompt(''), 3000);
+    const prompt = await capturedPrompt.finally(() => clearTimeout(timeout));
+    assert.match(prompt, /把 asset_ref 和问题交给一个子代理/u);
+    assert.match(prompt, /inspect_video/u);
+    assert.doesNotMatch(prompt, /542030124|media\.qq\.com/u);
+    assert.ok(mcp);
+    const token = mcp.headers.find(header => header.name === 'X-Susuro-Session')?.value;
+    const headers = Object.fromEntries(mcp.headers.map(header => [header.name, header.value]));
+    const invoke = (name: string, args: Record<string, unknown>, withHeaders = headers) =>
+      callMcpHttp(mcp!.url, withHeaders, 'tools/call', { name, arguments: args }, bridge.chatMcp);
+    const assetRefs = bridge.contextStore.getVideoRefs(scopeId, '542030124');
+    assert.equal(assetRefs.length, 1);
+    assert.match(prompt, new RegExp(`"asset_ref":"${assetRefs[0]}"`, 'u'));
+    const forward = await invoke('read_chat_asset', { asset_ref: forwarded.assetRefs[0] });
+    assert.match(JSON.stringify(forward.body), /\[视频\]/u);
+    assert.doesNotMatch(JSON.stringify(forward.body), /forward\.mp4|kind\\?":\\?"video/u);
+    const ref = assetRefs[0]!;
+    const result = await invoke('inspect_video', { asset_ref: ref, mode: 'both', start_sec: 1, end_sec: 3 });
+    assert.match(JSON.stringify(result.body), /画面内容/u);
+    assert.doesNotMatch(JSON.stringify(result.body), /20001|542030124/u);
+    assert.match(JSON.stringify((await invoke('inspect_video', { asset_ref: ref, url: 'https://media.qq.com/other.mp4' })).body), /"isError":true/u);
+    bridge.contextStore.forgetDirectVideo(scopeId, '542030124');
+    assert.match(JSON.stringify((await invoke('inspect_video', { asset_ref: ref })).body), /已撤回/u);
+    const foreign = bridge.chatMcp.registerSession('100000002', { scopeId: '100000002', userId: 20001, qqRole: 'member' });
+    assert.match(JSON.stringify((await invoke('inspect_video', { asset_ref: ref }, { ...headers, 'X-Susuro-Session': foreign })).body), /"isError":true/u);
+    assert.equal(calls, 1);
+    bridge.chatMcp.unregisterSession(token);
+    bridge.chatMcp.unregisterSession(foreign);
+  } finally {
+    await bridge.stop();
+    await permission.audit.flush();
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
 test('MCP notifies the turn once on confirmed delivery and attributes late receipts to the sending turn', async () => {
   let markSendStarted!: () => void;
   const sendStarted = new Promise<void>(resolve => { markSendStarted = resolve; });

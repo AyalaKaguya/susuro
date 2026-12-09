@@ -225,3 +225,54 @@ test('MemoryLabService batches bursty DomainEventBus chat.inbound.accepted event
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Video evidence is linked to its source, deduplicated, and follows memory ingest and recall controls', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'susuro-mem-video-'));
+  const eventBus = new DomainEventBus();
+  const scopeId = '889';
+  let memoryEnabled = true;
+  const runtime = {
+    rootDir: dir, eventBus,
+    configService: {
+      get: () => ({ qq: { groupIds: [889], botId: 1 }, gatewayModels: {}, groups: {} }),
+      getEffectiveGroupConfig: () => ({ firewall: { memoryIngestEnabled: memoryEnabled, memoryAutoConsolidate: false } }),
+      on: () => {}, off: () => {},
+    },
+    audio: { subscribe: () => () => {}, get: () => [] },
+    images: { subscribe: () => () => {}, replayMemoryResults: () => {} },
+    bridge: { setMemoryRecallProvider: () => {}, contextStore: { isMessageRecalled: () => false } },
+    setMemoryPipelineBadgesProvider: () => {}, getGatewayModelsConfig: () => ({}),
+    getConfiguredScopeIds: () => [scopeId], getAwarenessDir: () => path.join(dir, '.run', 'awareness'),
+    getAwarenessTimeline: () => [], getDirectoryGroupLabel: () => 'VideoGroup', emitMemoryEvent: () => {},
+  } as unknown as SusuroRuntimeService;
+  const service = new MemoryLabService(runtime);
+  const ts = Date.now();
+  const inbound: QQInbound = {
+    kind: 'message', groupId: scopeId, userId: 90001, botId: 1, messageId: '50001', segments: [], text: '[视频]',
+    directText: '', mentionedUserIds: [], isAtBot: false, hasForward: false, imageCount: 0, faceIds: [], ts, trust: 'NORMAL',
+  };
+  const asset = { messageId: '50001', segmentIndex: 2, timestamp: ts, senderId: 90001, senderName: '测试员' };
+  const result = { duration_sec: 80, start_sec: 0, end_sec: 60, summary: '演示了打开设置页面',
+    frames: [{ timestamp_sec: 3, description: '出现设置菜单' }], audio: { status: 'ready' as const, text: '首先打开设置' } };
+  try {
+    await service.onModuleInit();
+    eventBus.emit({ type: 'chat.inbound.accepted', ts, scopeId, inbound });
+    await service.flushPendingIngests(scopeId);
+    eventBus.emit({ type: 'chat.video.inspected', ts, scopeId, asset, result });
+    eventBus.emit({ type: 'chat.video.inspected', ts, scopeId, asset, result });
+    memoryEnabled = false;
+    eventBus.emit({ type: 'chat.video.inspected', ts, scopeId, asset: { ...asset, messageId: '50002' }, result });
+    const page = service.getScopeMessages(scopeId, { limit: 20 });
+    assert.equal(page.total, 3);
+    const evidence = page.messages.filter(message => message.reply_to === '50001');
+    assert.equal(evidence.length, 2);
+    assert.match(evidence.map(row => row.content).join('\n'), /3 秒画面：出现设置菜单/u);
+    assert.match(evidence.map(row => row.content).join('\n'), /音轨转写：首先打开设置/u);
+    eventBus.emit({ type: 'onebot.inbound', ts, scopeId, inbound: { ...inbound, kind: 'recall' } });
+    assert.deepEqual(service.getScopeMessages(scopeId, { limit: 20 }).messages
+      .filter(message => message.reply_to === '50001').map(message => message.content), ['[视频已撤回]', '[视频已撤回]']);
+  } finally {
+    await service.onModuleDestroy();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

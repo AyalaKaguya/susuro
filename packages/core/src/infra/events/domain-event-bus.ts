@@ -1,5 +1,6 @@
 import type { QQActionResult, QQConnectionEvent, QQInbound } from '../../onebot/client.js';
 import type { SusuroConfig } from '../config/schema.js';
+import type { ChatVideoAsset, ChatVideoResult } from '../../bridge/video.js';
 
 export type CoreDomainEvent =
   | { readonly type: 'onebot.connection'; readonly ts: number; readonly event: QQConnectionEvent }
@@ -9,6 +10,8 @@ export type CoreDomainEvent =
   | { readonly type: 'config.reloaded'; readonly ts: number; readonly config: SusuroConfig; readonly summary: Record<string, unknown> }
   | { readonly type: 'gateway.credentials.updated'; readonly ts: number; readonly providerId: string }
   | { readonly type: 'memory.ingested'; readonly ts: number; readonly scopeId: string; readonly count: number }
+  | { readonly type: 'chat.video.inspected'; readonly ts: number; readonly scopeId: string;
+      readonly asset: Omit<ChatVideoAsset, 'source'>; readonly result: ChatVideoResult }
   | { readonly type: 'memory.batch.completed'; readonly ts: number; readonly scopeId: string; readonly batchId: string }
   | { readonly type: 'memory.status.changed'; readonly ts: number; readonly scopeId: string; readonly summary: string; readonly data?: Record<string, unknown> }
   | { readonly type: 'scheduled_task.updated'; readonly ts: number; readonly scopeId?: string; readonly summary: string; readonly data?: Record<string, unknown> }

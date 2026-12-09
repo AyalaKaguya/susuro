@@ -119,6 +119,8 @@ const GatewayModelSelectionSchema = z.object({
   model: z.string().trim().min(1).max(256).regex(/^[\w./:@-]+$/u),
 }).strict();
 
+const GatewayImageGenerationSchema = GatewayModelSelectionSchema.partial({ provider: true });
+
 const GatewayReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 export type GatewayReasoningEffort = z.infer<typeof GatewayReasoningEffortSchema>;
 
@@ -145,13 +147,14 @@ export const GatewayModelTomlSchema = z.object({
   bert: GatewayModelSelectionSchema.optional(),
   memory: GatewayModelSelectionSchema.extend({ reasoning_effort: GatewayReasoningEffortSchema.optional() }).optional(),
   vision: GatewayModelSelectionSchema.optional(),
+  image_generation: GatewayImageGenerationSchema.optional(),
   asr: GatewayAsrSchema.optional(),
   tts: GatewayTtsSchema.optional(),
   providers: z.record(GatewayProviderIdSchema, GatewayProviderSchema).optional(),
 }).strict().transform(({ fast_reply: _retired, ...config }) => config).superRefine((config, context) => {
-  for (const role of ['decision', 'bert', 'memory', 'vision'] as const) {
+  for (const role of ['decision', 'bert', 'memory', 'vision', 'image_generation'] as const) {
     const model = config[role];
-    if (model && !Object.hasOwn(config.providers ?? {}, model.provider)) {
+    if (model?.provider && !Object.hasOwn(config.providers ?? {}, model.provider)) {
       context.addIssue({ code: 'custom', path: [role, 'provider'], message: 'Provider is not configured' });
     }
   }

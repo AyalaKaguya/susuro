@@ -217,7 +217,7 @@ export class ImagePipeline {
     for (const id of ids) remove.run(id);
   }
 
-  private recordUsage(model: string, usage: unknown, durationMs: number): void {
+  recordUsage(model: string, usage: unknown, durationMs: number): void {
     if (!this.db || !usage || typeof usage !== 'object') return;
     const data = usage as Record<string, unknown>;
     const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0

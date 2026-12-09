@@ -4,10 +4,13 @@ import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import type { AcpDriver } from '../acp/client.js';
+import { resolveAcpProviderEndpoint } from '../acp/codex-home.js';
 import type { ConfigService } from '../infra/config/service.js';
 import { TomlConfigSchema, toPlainObject, type HumanlikeConfig } from '../infra/config/schema.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import { findWakeWord } from '../infra/awareness/wake-words.js';
+import { ImageGenerationError, requestGeneratedImage, type ImageGenerationRequest } from '../infra/gateway/images.js';
+import { resolveGatewayProviderEndpoint } from '../infra/gateway/models.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
 import type { HumanlikeEngine } from '../infra/humanlike/engine.js';
 import type { HumanlikeTriggerMode } from '../infra/humanlike/types.js';
@@ -22,6 +25,7 @@ import { ChatContextStore, type ChatIdentityHooks } from './chat-context-store.j
 import { ChatMcpServer, type GroupModePatchInput } from './chat-mcp-server.js';
 import type { PersonMemoryHooks } from './person-memory.js';
 import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
+import type { ChatVideoHooks } from './video.js';
 import { countVisibleChars } from './reply-format.js';
 import {
   ConversationLoop,
@@ -37,6 +41,7 @@ const TEXT_SEND_PAUSE_MS = 3000;
 const BURST_FOLLOWUP_WINDOW_MS = 12_000;
 const MAX_PENDING_AUDIO_WAKES = 500;
 const MAX_LOOPS = 200;
+const MAX_ACTIVE_IMAGE_GENERATIONS = 3;
 
 function isSameTtsConfig(
   first: { readonly base_url: string; readonly model: string; readonly voice: string },
@@ -89,12 +94,14 @@ export class AcpBridge {
   private readonly lastBotTextSendAt = new Map<string, number>();
   private readonly coalescePending = new Map<string, PendingCoalesceTurn>();
   private readonly activeHumanlikeTurns = new Set<Promise<void>>();
+  private activeImageGenerations = 0;
   private sendLifetime = new AbortController();
   private memoryRecallProvider?: MemoryRecallProvider;
   private personMemoryHooks?: PersonMemoryHooks;
   private scheduledTaskHooks?: ScheduledTaskHooks;
   private audioHooks?: ChatAudioHooks;
   private imageHooks?: ChatImageHooks;
+  private videoHooks?: ChatVideoHooks;
   private groupModeUpdater?: (scopeId: string, patch: GroupModePatchInput) => Promise<Record<string, unknown>>;
   private readonly pendingAudioWakes = new Map<string, {
     readonly inbound: QQInbound;
@@ -134,6 +141,8 @@ export class AcpBridge {
       sendVoice: params => this.sendVoiceReply(params),
       getAudioHooks: () => this.audioHooks,
       getImageHooks: () => this.imageHooks,
+      getVideoHooks: () => this.videoHooks,
+      canGenerateImage: (scopeId, actor) => this.canGenerateImage(scopeId, actor),
       canAccessAudio: (scopeId, actor, download) => {
         if (!actor || actor.scopeId !== scopeId || this.sendLifetime.signal.aborted) return false;
         const access = this.permission.resolvePermissions(actor);
@@ -333,6 +342,56 @@ export class AcpBridge {
     this.imageHooks = hooks;
   }
 
+  setVideoHooks(hooks?: ChatVideoHooks): void {
+    this.videoHooks = hooks;
+  }
+
+  private canGenerateImage(scopeId: string, actor: ActorIdentity): boolean {
+    const config = this.configService.get();
+    const selection = config.gatewayModels.image_generation;
+    if (!selection || this.sendLifetime.signal.aborted || actor.scopeId !== scopeId || !this.resolveOneBotTarget(scopeId)
+      || this.configService.getEffectiveGroupConfig(scopeId).readOnly) return false;
+    const access = this.permission.resolvePermissions(actor);
+    return !access.isBlocked && access.canTrigger && access.chatCapabilities.richOutbound
+      && (access.sandboxLevel === 'workspace-rw' || access.sandboxLevel === 'exec-sandboxed')
+      && Boolean(selection.provider || (config.acp.preset === 'codex' && !config.acp.command));
+  }
+
+  private async generateImage(actor: ActorIdentity, request: ImageGenerationRequest, signal: AbortSignal): Promise<string> {
+    const { scopeId } = actor;
+    const config = this.configService.get();
+    const selection = config.gatewayModels.image_generation;
+    if (!selection || !this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
+    if (this.activeImageGenerations >= MAX_ACTIVE_IMAGE_GENERATIONS) throw new ImageGenerationError('生图任务较多，请稍后重试');
+    ++this.activeImageGenerations;
+    try {
+      const prompt = this.firewall.filterDerivedText(scopeId, request.prompt);
+      if (!prompt?.trim()) throw new ImageGenerationError('图片描述未通过会话防火墙');
+      const endpoint = await (selection.provider
+        ? resolveGatewayProviderEndpoint(config.gatewayModels, selection.provider)
+        : resolveAcpProviderEndpoint(config.acp)).catch(() => undefined);
+      if (!endpoint) throw new ImageGenerationError('生图供应商配置不可用');
+      const source = request.sourcePath ? await this.contextStore.readWorkspaceRasterImage(scopeId, request.sourcePath)
+        .catch(() => { throw new ImageGenerationError('无法读取工作区原图，请使用本会话的 PNG、JPEG 或 WebP 文件'); }) : undefined;
+      signal.throwIfAborted();
+      if (!this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
+      const image = await requestGeneratedImage({ ...endpoint, model: selection.model }, {
+        ...request, prompt: this.contextStore.sanitizeText(scopeId, prompt),
+      }, source, signal);
+      signal.throwIfAborted();
+      if (!this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
+      const saved = await this.contextStore.stageGeneratedImage(scopeId, image, signal)
+        .catch(() => { throw new ImageGenerationError('无法保存生成的图片，请检查会话工作区配额'); });
+      this.permission.audit.record({
+        kind: 'workspace_write', scopeId, userId: actor.userId, role: this.permission.resolveRole(actor),
+        action: 'generate_image', allowed: true, reason: 'ok', meta: { bytes: image.bytes.byteLength, edited: Boolean(source) },
+      });
+      return saved;
+    } finally {
+      --this.activeImageGenerations;
+    }
+  }
+
   filterAudioText(scopeId: string, text: string): string | undefined {
     return this.firewall.filterDerivedText(scopeId, text);
   }
@@ -500,6 +559,11 @@ export class AcpBridge {
           contextStore: this.contextStore,
           getAudioHooks: () => this.audioHooks,
           getImageHooks: () => this.imageHooks,
+          getVideoHooks: () => this.videoHooks,
+          imageGeneration: {
+            enabled: actor => this.canGenerateImage(scopeId, actor),
+            generate: (actor, request, signal) => this.generateImage(actor, request, signal),
+          },
           recallMemory: req => (this.memoryRecallProvider ? this.memoryRecallProvider(req) : Promise.resolve(null)),
           getEffectiveConfig: scope => this.configService.getEffectiveGroupConfig(scope),
           getSessionModelOverrides: scope => this.configService.get().groups[scope]?.acp,
@@ -535,6 +599,7 @@ export class AcpBridge {
 
   private handleInbound(rawInbound: QQInbound, uploadedAudio = false): void {
     if (rawInbound.kind === 'recall' && rawInbound.messageId) {
+      this.contextStore.forgetDirectVideo(rawInbound.groupId, rawInbound.messageId);
       this.pendingAudioWakes.delete(`${rawInbound.groupId}:${rawInbound.messageId}`);
       this.audioHooks?.forget?.(rawInbound);
       this.imageHooks?.forget(rawInbound);

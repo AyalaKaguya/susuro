@@ -2,8 +2,8 @@ import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { parseMessageContent, type QQInbound, type QQInboundAudio, type QQInboundImage, type QQSegment } from '@susuro/core';
 import type { GroupMessageMedia } from '@susuro/contracts';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
+import { downloadVideo } from './video-source.js';
 
-const MAX_VIDEO_BYTES = 64 * 1024 * 1024;
 const CACHE_MS = 30_000;
 
 interface Sources {
@@ -26,40 +26,6 @@ function audioMime(bytes: Buffer, extension: string): string {
   if (bytes.toString('ascii', 0, 4) === '#!AM') return 'audio/amr';
   const byExtension: Record<string, string> = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.m4a': 'audio/mp4' };
   return byExtension[extension] ?? 'application/octet-stream';
-}
-
-async function downloadVideo(data: Record<string, unknown>): Promise<{ bytes: Buffer; mimeType: string }> {
-  const urlValue = typeof data.url === 'string' ? data.url : typeof data.file === 'string' ? data.file : '';
-  const url = new URL(urlValue);
-  if (url.protocol !== 'https:' || url.username || url.password || url.port
-    || !/(^|\.)(qq\.com|qq\.com\.cn|qpic\.cn|gtimg\.cn)$/iu.test(url.hostname)) {
-    throw new Error('Unsupported video source');
-  }
-  const declared = Number(data.file_size ?? 0);
-  if (Number.isFinite(declared) && declared > MAX_VIDEO_BYTES) throw new Error('Video exceeds size limit');
-  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30_000) });
-  if (!response.ok || !response.body) throw new Error('Video unavailable');
-  const sizeHeader = Number(response.headers.get('content-length') ?? 0);
-  if (Number.isFinite(sizeHeader) && sizeHeader > MAX_VIDEO_BYTES) throw new Error('Video exceeds size limit');
-  const reader = response.body.getReader();
-  const chunks: Buffer[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_VIDEO_BYTES) throw new Error('Video exceeds size limit');
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  const bytes = Buffer.concat(chunks, size);
-  const mimeType = bytes.toString('ascii', 4, 8) === 'ftyp' ? 'video/mp4'
-    : bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])) ? 'video/webm' : '';
-  if (!mimeType) throw new Error('Unsupported video format');
-  return { bytes, mimeType };
 }
 
 /** Resolve media only for messages already present in this group's timeline. */

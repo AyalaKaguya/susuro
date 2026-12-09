@@ -21,6 +21,7 @@ import { useCachedApiState } from '@/lib/use-cached-api-state';
 import { useLiveSync } from '@/lib/use-live-sync';
 
 const MODELS_API = '/api/models';
+const MAIN_IMAGE_PROVIDER = '__acp__';
 
 const ROLES = [
   { id: 'decision', name: 'Decision', purpose: '判断是否介入对话' },
@@ -61,11 +62,18 @@ function configPayload(draft: GatewayModelConfig): string {
   }
   const asrUrl = draft.asr?.base_url.trim();
   const tts = draft.tts;
+  const imageGeneration = draft.image_generation;
+  const imageModel = imageGeneration?.model.trim();
+  if (imageGeneration && (!imageModel || !/^[\w./:@-]{1,256}$/u.test(imageModel)
+    || (imageGeneration.provider && !Object.hasOwn(providers, imageGeneration.provider)))) {
+    throw new Error('请填写有效的生图模型标识和 Provider。');
+  }
   if (tts && (!tts.base_url.trim() || !tts.model.trim() || !tts.voice.trim())) {
     throw new Error('请填写语音合成服务地址、模型标识和音色名称。');
   }
   return JSON.stringify({
     ...models,
+    ...(imageGeneration ? { image_generation: { ...imageGeneration, model: imageModel } } : {}),
     ...(asrUrl ? { asr: { base_url: asrUrl } } : {}),
     ...(tts ? { tts: { base_url: tts.base_url.trim(), model: tts.model.trim(), voice: tts.voice.trim() } } : {}),
     ...(Object.keys(providers).length ? { providers } : {}),
@@ -86,6 +94,15 @@ function ModelPreview({ settings }: { readonly settings: GatewayModelSettingsRes
           </div>
         );
       })}
+      <div className="rounded-lg border p-3">
+        <dt className="font-medium">生图与编辑</dt>
+        <dd className="mt-1 break-all text-muted-foreground">{settings.config.image_generation?.model ?? '未配置'}</dd>
+        {settings.config.image_generation ? <dd className="mt-1 break-all">
+          {settings.config.image_generation.provider
+            ? settings.config.providers?.[settings.config.image_generation.provider]?.name
+            : '主模型供应商'}
+        </dd> : null}
+      </div>
       <div className="rounded-lg border p-3">
         <dt className="font-medium">音频理解（ASR）</dt>
         <dd className="mt-1 break-all text-muted-foreground">{settings.config.asr?.base_url ?? '未配置'}</dd>
@@ -158,6 +175,7 @@ function ModelsContent() {
 
   const values = draft ?? settings.config;
   const providers = values.providers ?? {};
+  const imageGeneration = values.image_generation;
   const savedProviders = settings.config.providers ?? {};
   const hasChanges = draft !== null && JSON.stringify(draft) !== JSON.stringify(settings.config);
   const change = (patch: Partial<GatewayModelConfig>) => setDraft(previous => ({ ...(previous ?? settings.config), ...patch }));
@@ -166,6 +184,7 @@ function ModelsContent() {
     const provider = values[role.id]?.provider;
     return provider ? [provider] : [];
   }));
+  if (imageGeneration?.provider) usedProviderIds.add(imageGeneration.provider);
 
   const save = () => void run(async () => {
     const next = await apiFetch<GatewayModelSettingsResponse>(MODELS_API, {
@@ -315,6 +334,39 @@ function ModelsContent() {
             </Card>
           );
         })}
+        <Card>
+          <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle>生图与编辑</CardTitle>
+            <Badge variant={settings.config.image_generation ? 'secondary' : 'outline'}>
+              {settings.config.image_generation ? '已保存' : '未配置'}
+            </Badge>
+          </CardHeader>
+          <CardContent>
+            <fieldset disabled={busy} className="space-y-3">
+              <SelectField
+                label="生图 Provider"
+                value={imageGeneration ? imageGeneration.provider ?? MAIN_IMAGE_PROVIDER : ''}
+                options={[
+                  { value: '', label: '未配置' },
+                  { value: MAIN_IMAGE_PROVIDER, label: '主模型供应商' },
+                  ...Object.entries(providers).map(([id, provider]) => ({ value: id, label: provider.name || id })),
+                ]}
+                onChange={provider => change({ image_generation: provider ? {
+                  model: imageGeneration?.model || 'gpt-image-2',
+                  ...(provider !== MAIN_IMAGE_PROVIDER ? { provider } : {}),
+                } : undefined })}
+              />
+              {imageGeneration ? <TextField
+                label="生图模型标识"
+                value={imageGeneration.model}
+                placeholder="gpt-image-2"
+                suggestions={imageGeneration.provider ? discoveredModels[imageGeneration.provider] : undefined}
+                onChange={model => change({ image_generation: { ...imageGeneration, model } })}
+              /> : null}
+              <p className="text-sm text-muted-foreground">需要有 Images 接口权限的凭据。图片生成和编辑均在后台完成。</p>
+            </fieldset>
+          </CardContent>
+        </Card>
         <Card>
           <CardHeader className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle>音频理解（ASR）</CardTitle>

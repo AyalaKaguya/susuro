@@ -64,6 +64,7 @@ import type {
   MessageTrafficResponse,
 } from '@susuro/contracts';
 import { AudioPipeline, audioMessageId } from './audio-pipeline.js';
+import { ChatVideoTool } from './chat-video-tool.js';
 import { firewallConfigToTomlMap, humanlikeConfigToTomlMap, stripUndefined } from './config-toml-utils.js';
 import { ConsoleEventBusService } from './console-event-bus.service.js';
 import { ImagePipeline } from './image-pipeline.js';
@@ -110,6 +111,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   readonly bridge: AcpBridge;
   readonly audio: AudioPipeline;
   readonly images: ImagePipeline;
+  private readonly video: ChatVideoTool;
   readonly consoleEvents: ConsoleEventBusService;
   private readonly ownsConsoleEvents: boolean;
   private unsubscribeAudio?: () => void;
@@ -186,6 +188,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       (scope, text) => this.bridge.filterAudioText(scope, text),
     );
     this.images = new ImagePipeline(path.join(this.rootDir, '.run', 'images', 'jobs.sqlite'), this);
+    this.video = new ChatVideoTool(this);
 
     this.firewall.setMemoryIngestHook(inbound => {
       this.eventBus.emit({
@@ -239,6 +242,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     this.audio.start();
     this.images.start();
+    this.bridge.setVideoHooks(this.video);
     this.bridge.setImageHooks({
       ingest: inbound => this.images.register(inbound),
       forget: inbound => this.images.forget(inbound),
@@ -283,6 +287,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.configService.stopWatch();
     this.unsubscribeAudio?.();
     this.unsubscribeAudio = undefined;
+    this.bridge.setVideoHooks(undefined);
+    this.video.stop();
     this.bridge.setImageHooks(undefined);
     await this.images.stop();
     await this.audio.stop();

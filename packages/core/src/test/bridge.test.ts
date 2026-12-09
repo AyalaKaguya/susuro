@@ -83,9 +83,10 @@ test('group turns include nearby messages already delivered to the primary sessi
   const options = { includeSystem: false, fullSnapshot: false };
   const { prompt } = buffer.formatInboundPrompt(question, options);
   const [context, trigger] = prompt.split('[当前触发消息 - 当前群聊]');
-  assert.match(prompt, /\[群聊回复计划\].*20～40 字/su);
+  assert.match(prompt, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
   assert.match(prompt, /当前对话混乱度: 低/u);
   assert.ok(context?.includes('[本轮上下文判断]'));
+  assert.match(context ?? '', /相邻几轮不要大段重复.*换一种说法也算重复/u);
   assert.ok(context?.includes('[近期会话上下文 - 当前群聊]'));
   for (const text of [...delivered, latestDiscussion]) {
     assert.ok(context?.includes(text), text);
@@ -99,8 +100,17 @@ test('group turns include nearby messages already delivered to the primary sessi
     ...options,
     humanlike: { enabled: true },
   }).prompt;
-  assert.match(quoted, /\[群聊回复计划\].*20～40 字/su);
+  assert.match(quoted, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
   assert.match(quoted, /引用原消息 .*VR 头显选购和体验/u);
+  assert.match(quoted, /明确问原因、含义、依据或要求复述时，才解释对应的点/u);
+  assert.match(quoted, /有新问题或新观点时，直接回应新增部分/u);
+
+  const previousReply = buffer.appendAssistant('这价格已经住在天花板上了', '300');
+  const reaction = { ...message(11, '？'), replyToMsgId: previousReply.messageId };
+  const reactionPrompt = buffer.formatInboundPrompt(reaction, options).prompt;
+  assert.match(reactionPrompt, /单发「？」或「？？」也可能是在震惊、吐槽或接梗/u);
+  assert.match(reactionPrompt, /顺着原来的梗用一句话把笑点往前推/u);
+  assert.match(reactionPrompt, /引用原消息 .*这价格已经住在天花板上了[\s\S]*内容: ？$/u);
 
   const continued = buffer.formatAsyncContinuation({
     taskId: 'T1',
@@ -109,7 +119,16 @@ test('group turns include nearby messages already delivered to the primary sessi
     outputText: '',
     missedSinceDetach: [],
   }, false);
-  assert.match(continued, /\[群聊回复计划\].*20～40 字/su);
+  assert.match(continued, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
+  assert.match(continued, /相邻几轮不要大段重复/u);
+  assert.match(continued, /顺着原来的梗用一句话把笑点往前推/u);
+  for (const replyPrompt of [prompt, quoted, continued]) {
+    assert.match(replyPrompt, /每个文字气泡最多两句话，一句说清就收/u);
+    assert.match(replyPrompt, /别为了凑字数或凑结构补一句防御式的辩解/u);
+    assert.match(replyPrompt, /省略整条消息最后的句号/u);
+    assert.match(replyPrompt, /复制粘贴的效果时.*可以超过两句/u);
+    assert.doesNotMatch(replyPrompt, /20～40 字/u);
+  }
 });
 
 test('private turns retain incremental history in a reused session', () => {
@@ -127,6 +146,9 @@ test('private turns retain incremental history in a reused session', () => {
   assert.ok(!prompt.includes(earlier.text));
   assert.ok(!prompt.includes('[本轮上下文判断]'));
   assert.ok(!prompt.includes('[群聊回复计划]'));
+  assert.doesNotMatch(prompt, /相邻几轮不要大段重复/u);
+  assert.match(prompt, /每个文字气泡最多两句话/u);
+  assert.match(prompt, /省略整条消息最后的句号/u);
 });
 
 test('buildSanitizedCodexConfig preserves provider and strips desktop plugins/hooks/MCPs', () => {

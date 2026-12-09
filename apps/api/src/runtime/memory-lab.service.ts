@@ -46,6 +46,7 @@ import {
   resolveGatewayRoleEndpoint,
   shouldAutoConsolidate,
   type AutoConsolidateTriggerReason,
+  type CoreDomainEventOf,
   type MemoryEmbeddingEndpointConfig,
   type MemoryEntityType,
   type MemoryLlmEndpointConfig,
@@ -187,6 +188,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private unsubscribeInboundAccepted?: () => void;
   private unsubscribeAudio?: () => void;
   private unsubscribeImages?: () => void;
+  private unsubscribeVideo?: () => void;
+  private unsubscribeVideoRecall?: () => void;
   private unsubscribeGatewayCredentials?: () => void;
   private lastGatewayModelsSig = '';
   private closing = false;
@@ -292,6 +295,13 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.trackIngest(this.finishRawMessageIngest(inbound.groupId, msg.msg_id, inserted));
     });
     this.runtime.images.replayMemoryResults();
+    this.unsubscribeVideo = this.runtime.eventBus?.on('chat.video.inspected', event => this.ingestVideoResult(event));
+    this.unsubscribeVideoRecall = this.runtime.eventBus?.on('onebot.inbound', ({ inbound }) => {
+      if (this.closing || inbound.kind !== 'recall' || !inbound.messageId) return;
+      if (this.store?.markVideoEvidenceRecalled(this.runIdForScope(inbound.groupId), inbound.messageId)) {
+        this.bumpScopeGeneration(inbound.groupId);
+      }
+    });
     for (const { scopeId, message } of this.store.listPendingAudioMessages()) {
       this.settleAudioMessage(scopeId, message.msg_id);
     }
@@ -345,6 +355,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     this.unsubscribeInboundAccepted = undefined;
     this.unsubscribeAudio?.();
     this.unsubscribeImages?.();
+    this.unsubscribeVideo?.();
+    this.unsubscribeVideoRecall?.();
     if (!this.runtime.eventBus) {
       this.runtime.firewall.setMemoryIngestHook(undefined);
     }
@@ -904,6 +916,38 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private inboundSenderName(inbound: QQInbound): string {
     return (inbound.sender?.card?.trim() || inbound.sender?.nickname?.trim())
       || '成员';
+  }
+
+  private ingestVideoResult({ scopeId, asset, result }: CoreDomainEventOf<'chat.video.inspected'>): void {
+    const store = this.store;
+    if (!store || this.closing || !this.runtime.configService.getEffectiveGroupConfig(scopeId).firewall.memoryIngestEnabled
+      || this.runtime.bridge.contextStore.isMessageRecalled(scopeId, asset.messageId)) return;
+    const header = `[视频分析结果，机器识别可能有误，消息发送者仅代表视频分享者 | 第 ${result.start_sec}–${result.end_sec} 秒，共 ${result.duration_sec} 秒]`;
+    const visual = [
+      ...(result.sampled_at_sec?.length ? [`抽帧时间（秒）：${result.sampled_at_sec.join('、')}`] : []),
+      ...(result.summary ? [`画面摘要：${result.summary}`] : []),
+      ...(result.frames ?? []).map(frame => `${frame.timestamp_sec} 秒画面：${frame.description}`),
+    ];
+    const transcript = result.audio?.status === 'ready' && result.audio.text ? [`音轨转写：${result.audio.text}`] : [];
+    const runId = this.runIdForScope(scopeId);
+    const date = Date.now();
+    for (const [kind, evidence] of [['visual', visual], ['audio', transcript]] as const) {
+      if (!evidence.length) continue;
+      const msgId = `video:${asset.messageId}:${asset.segmentIndex}:${result.start_sec}:${result.end_sec}:${kind}`;
+      if (store.getMessagesByIds(runId, [msgId])[msgId]) continue;
+      const inserted = this.insertRawMessage(scopeId, {
+        msg_id: msgId,
+        timestamp: asset.timestamp > 0 ? asset.timestamp : date,
+        sender_id: String(asset.senderId),
+        sender_name: asset.senderName,
+        content: [header, ...evidence].join('\n').slice(0, 5400),
+        reply_to: asset.messageId,
+      });
+      if (inserted) {
+        this.bumpScopeGeneration(scopeId);
+        this.trackIngest(this.finishRawMessageIngest(scopeId, msgId, true));
+      }
+    }
   }
 
   private settleAudioMessage(scopeId: string, msgId: string, unavailable = false): void {

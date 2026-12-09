@@ -103,6 +103,20 @@ pnpm start:web
 
 开启记忆摄取的会话可以通过记忆召回测试检索转写和声音标签。控制台 API 的 `GET /api/memory/scopes/:scopeId/audio?q=...` 也提供按会话查询，包括处理状态。队列保存结果及音频来源。当前模型推理在本机完成，转写文本会随对话或记忆梳理送往相应的已配置模型。
 
+## 聊天视频
+
+配置 Vision 或 ASR 后，苏苏洛可通过 `inspect_video` 查看群聊和私聊里直接发送的视频。对于需要看视频的问题，主代理可以把视频句柄交给会话中获准使用的 Codex 子代理。子代理用 `mode="visual"` 查看抽帧，按需用 `mode="audio"` 转写音轨，或用 `mode="both"` 同时取证。主代理用子代理返回的证据回答。
+
+媒体处理由 [本地视频工具](tools/video/inspect.mjs) 执行，需要在 Susuro API 的 `PATH` 上安装 `ffmpeg` 和 `ffprobe`。工具复用「模型」页配置的 Vision 和 ASR，支持 MP4 和 WebM，每次最多分析 60 秒和 8 张采样帧，长视频可按秒数分段查看。临时视频和音轨会在调用结束后清理。
+
+启用记忆摄取时，识别结果将作为带时间范围和原消息引用的材料进入现有记忆梳理流程。视频截图和转写属于可能有误的机器识别材料。合并转发里的视频沿用已有的转发阅读流程。
+
+## 异步生图与微调
+
+在「模型 → 生图与编辑」选择主模型供应商并填写模型标识，也可以指定已有的网关 Provider 使用其单独保存的凭据。供应商需要支持 `/v1/images/generations` 和 `/v1/images/edits`。该配置保存在 `[gateway_models.image_generation]`。
+
+用户明确提出图片需求时，苏苏洛调用 `generate_image` 就会把任务交给后台。生成完成后，图片先保存到原会话的 `outbox/`，随后作为预览带入续接对话。苏苏洛可用 `source_path` 提交微调，或用 `send_message` 的 `workspace_path` 把满意的版本发回原会话。编辑会生成一个新文件，旧版本可继续使用。
+
 ## 许可证
 
 Susuro 采用 [MIT 许可证](LICENSE)。内置第三方组件的版权和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。

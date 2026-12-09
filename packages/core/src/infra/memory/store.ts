@@ -619,7 +619,7 @@ export class MemoryConsolidationStore {
       LEFT JOIN memory_raw_messages quoted ON quoted.dataset_id = m.dataset_id AND quoted.msg_id = m.reply_to
       LEFT JOIN memory_audio_messages a ON a.scope_id = ? AND a.msg_id = m.msg_id
       WHERE m.dataset_id = ? AND m.sender_id = ? ${afterTs !== undefined ? 'AND m.timestamp >= ?' : ''}
-        AND NOT (substr(m.msg_id, 1, 7) = 'vision:' AND quoted.msg_id IS NOT NULL)
+        AND NOT (substr(m.msg_id, 1, 6) = 'video:' OR (substr(m.msg_id, 1, 7) = 'vision:' AND quoted.msg_id IS NOT NULL))
     `).all(scopeId, datasetId, userId, ...(afterTs !== undefined ? [afterTs] : []));
     return summarizePersonMessages(rows.map(row => ({
       timestamp: Number(row.timestamp), content: String(row.content), replyTo: row.reply_to === null ? null : String(row.reply_to),
@@ -643,7 +643,7 @@ export class MemoryConsolidationStore {
     const exact = userId === undefined ? [] : [userId];
     const rawNames = this.db.prepare(`
       SELECT sender_id, sender_name, count(*) AS count, max(timestamp) AS last_at
-      FROM memory_raw_messages WHERE dataset_id = ? ${exact.length ? 'AND sender_id = ?' : ''}
+      FROM memory_raw_messages WHERE dataset_id = ? AND substr(msg_id, 1, 6) <> 'video:' ${exact.length ? 'AND sender_id = ?' : ''}
       GROUP BY sender_id, sender_name ORDER BY last_at DESC, sender_name
     `).all(this.archiveDatasetId(runId), ...exact);
     for (const row of rawNames) {
@@ -1437,6 +1437,15 @@ export class MemoryConsolidationStore {
       'UPDATE memory_raw_messages SET content = ? WHERE dataset_id = ? AND msg_id = ?',
     ).run(cleaned, datasetId, msgId);
     return Number(res.changes) > 0;
+  }
+
+  markVideoEvidenceRecalled(datasetId: string, msgId: string): boolean {
+    const marker = '[视频已撤回]';
+    const result = this.db.prepare(`
+      UPDATE memory_raw_messages SET content = ?
+      WHERE dataset_id = ? AND reply_to = ? AND substr(msg_id, 1, 6) = 'video:' AND content <> ?
+    `).run(marker, datasetId, msgId, marker);
+    return Number(result.changes) > 0;
   }
 
   registerAudioMessage(scopeId: string, message: MemoryRawMessage): void {

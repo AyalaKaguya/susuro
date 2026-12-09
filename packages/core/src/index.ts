@@ -236,6 +236,7 @@ export {
   type CoreDomainEventOf,
   type CoreDomainEventType,
 } from './infra/events/domain-event-bus.js';
+export { VIDEO_MAX_WINDOW_SECONDS, type ChatVideoAsset, type ChatVideoRequest, type ChatVideoResult } from './bridge/video.js';
 export {
   createCoreRuntime,
   type CoreRuntimeBundle,

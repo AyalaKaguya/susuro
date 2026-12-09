@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
+import { MAX_GENERATED_IMAGE_BYTES, rasterImageMime, type WorkspaceRasterImage } from '../infra/gateway/images.js';
 import { isIdentityAlias, normalizePersonName } from '../infra/memory/identities.js';
 import type { PersonIdentityHint } from '../infra/memory/people.js';
 import { sanitizeFilenameSegment } from '../infra/sandbox/filename.js';
@@ -17,15 +18,17 @@ import {
   type QQInboundFile,
   type QQInboundForward,
   type QQInboundImage,
+  type QQSegment,
 } from '../onebot/protocol.js';
 import { OpaqueIdMapper, type OpaqueUserPersistence } from './opaque-ids.js';
+import type { ChatVideoAsset } from './video.js';
 
 const MAX_MESSAGES_PER_SCOPE = 500;
 const MAX_ASSETS_PER_SCOPE = 300;
 const MAX_IMAGE_DOWNLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const MAX_OUTBOUND_FILE_BYTES = 8 * 1024 * 1024;
-const MAX_MCP_INLINE_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_MCP_INLINE_IMAGE_BYTES = MAX_GENERATED_IMAGE_BYTES;
 const MAX_TEXT_PREVIEW_BYTES = 16 * 1024;
 const MAX_WORKSPACE_TEXT_BYTES = 32 * 1024;
 const MAX_WORKSPACE_WRITE_BYTES = 2 * 1024 * 1024;
@@ -36,6 +39,7 @@ const ONEBOT_HISTORY_CACHE_TTL_MS = 15_000;
 const ONEBOT_HISTORY_PAGE_SIZE = 50;
 const ONEBOT_HISTORY_MAX_PAGES = 5;
 const ONEBOT_HISTORY_TIMEOUT_MS = 8_000;
+const VIDEO_RECALL_LIMIT = 1000;
 
 export interface ChatIdentityHooks extends OpaqueUserPersistence {
   knownIds(scopeId: string): { readonly userIds: readonly string[]; readonly messageIds: readonly string[] };
@@ -120,7 +124,7 @@ function decodeStrictBase64(raw: string): Buffer {
   return Buffer.from(normalized, 'base64');
 }
 
-export type AssetKind = 'image' | 'file' | 'forward';
+export type AssetKind = 'image' | 'file' | 'forward' | 'video';
 
 export interface ChatMessageDto {
   readonly msg_ref: string;
@@ -157,6 +161,11 @@ export interface ChatAssetDto {
 }
 
 export type ReadAssetResult =
+  | {
+      readonly kind: 'video';
+      readonly asset_ref: string;
+      readonly msg_ref?: string;
+    }
   | {
       readonly kind: 'forward';
       readonly asset_ref: string;
@@ -280,6 +289,7 @@ interface StoredAsset {
   readonly busid?: number;
   readonly size?: number;
   readonly forwardId?: string;
+  readonly video?: { readonly segmentIndex: number; readonly source: QQSegment['data'] };
   workspacePath?: string;
   mimeType?: string;
 }
@@ -308,6 +318,7 @@ interface ScopeArchive {
   readonly assets: StoredAsset[];
   readonly assetByRef: Map<string, StoredAsset>;
   readonly assetByKey: Map<string, StoredAsset>;
+  readonly recalledVideos: Set<string>;
   seededFromAwareness: boolean;
   groupFilesFetchedAt: number;
   onebotHistoryFetchedAt: number;
@@ -464,7 +475,17 @@ export class ChatContextStore {
   }
 
   isMessageRecalled(scopeId: string, messageId: string): boolean {
-    return this.deps.awareness?.isMessageRecalled(scopeId, messageId) ?? false;
+    return this.archives.get(scopeId)?.recalledVideos.has(messageId) === true
+      || (this.deps.awareness?.isMessageRecalled(scopeId, messageId) ?? false);
+  }
+
+  forgetDirectVideo(scopeId: string, messageId: string): void {
+    const archive = this.archives.get(scopeId);
+    const message = archive?.messageByRawId.get(messageId);
+    if (!archive || !message || !message.assetRefs.some(ref => archive.assetByRef.get(ref)?.kind === 'video')) return;
+    const recalled = archive.recalledVideos;
+    recalled.add(messageId);
+    if (recalled.size > VIDEO_RECALL_LIMIT) recalled.delete(recalled.values().next().value!);
   }
 
   hasOneBotClient(): boolean {
@@ -482,6 +503,7 @@ export class ChatContextStore {
         assets: [],
         assetByRef: new Map(),
         assetByKey: new Map(),
+        recalledVideos: new Set(),
         seededFromAwareness: false,
         groupFilesFetchedAt: 0,
         onebotHistoryFetchedAt: 0,
@@ -513,6 +535,7 @@ export class ChatContextStore {
       busid?: number;
       size?: number;
       forwardId?: string;
+      video?: StoredAsset['video'];
     },
   ): StoredAsset {
     const existing = archive.assetByKey.get(input.assetKey);
@@ -533,6 +556,7 @@ export class ChatContextStore {
       busid: input.busid,
       size: input.size,
       forwardId: input.forwardId,
+      video: input.video,
     };
     archive.assets.push(entry);
     archive.assetByRef.set(assetRef, entry);
@@ -612,6 +636,29 @@ export class ChatContextStore {
     return refs;
   }
 
+  private registerDirectVideos(
+    archive: ScopeArchive,
+    msgRef: string,
+    senderUserId: number,
+    ts: number,
+    segments: readonly QQSegment[],
+  ): string[] {
+    const refs: string[] = [];
+    for (const [segmentIndex, { type, data }] of segments.entries()) {
+      if (type !== 'video') continue;
+      refs.push(this.registerAsset(archive, {
+        assetKey: `video:${msgRef}:${segmentIndex}`,
+        kind: 'video',
+        name: '视频',
+        senderUserId,
+        msgRef,
+        ts,
+        video: { segmentIndex, source: data },
+      }).assetRef);
+    }
+    return refs;
+  }
+
   private pushMessage(archive: ScopeArchive, entry: StoredMessage): void {
     if (entry.rawMessageId && archive.messageByRawId.has(entry.rawMessageId)) {
       return;
@@ -651,6 +698,9 @@ export class ChatContextStore {
       files: inbound.files ?? parsedFromSegs?.files,
       forwards: inbound.forwards ?? parsedFromSegs?.forwards,
     });
+    if (inbound.messageId && !this.isMessageRecalled(inbound.groupId, inbound.messageId)) {
+      assetRefs.push(...this.registerDirectVideos(archive, msgRef, inbound.userId, inbound.ts, inbound.segments));
+    }
     this.pushMessage(archive, {
       msgRef,
       rawMessageId: inbound.messageId,
@@ -665,6 +715,9 @@ export class ChatContextStore {
       assetRefs,
       isBot: inbound.userId === this.deps.botId,
     });
+
+    const stored = archive.messageByRef.get(msgRef);
+    if (stored && assetRefs.length) stored.assetRefs = [...new Set([...stored.assetRefs, ...assetRefs])];
 
     return { msgRef, userRef, assetRefs };
   }
@@ -744,6 +797,7 @@ export class ChatContextStore {
           item.imageCount > 0 ||
           item.hasForward ||
           item.text.includes('[图片]') ||
+          item.text.includes('[视频]') ||
           item.text.includes('[文件:') ||
           item.text.includes('[合并转发'),
       });
@@ -761,10 +815,12 @@ export class ChatContextStore {
     this.seedFromAwarenessIfNeeded(scopeId);
     const archive = this.getArchive(scopeId);
     const existing = archive.messageByRawId.get(rawMessageId);
+    if (this.isMessageRecalled(scopeId, rawMessageId)) return undefined;
     const existingHasExpectedAsset =
       existing &&
       (!existing.needsHydration &&
-        !(existing.text.includes('[图片]') && !existing.assetRefs.some(ref => archive.assetByRef.get(ref)?.kind === 'image')));
+        !(['image', 'video'] as const).some(kind => existing.text.includes(kind === 'image' ? '[图片]' : '[视频]')
+          && !existing.assetRefs.some(ref => archive.assetByRef.get(ref)?.kind === kind)));
     if (existingHasExpectedAsset) {
       return existing;
     }
@@ -777,6 +833,7 @@ export class ChatContextStore {
         .query('get_msg', { message_id: numericId(rawMessageId) ?? rawMessageId })
         .catch(() => undefined),
     );
+    if (this.isMessageRecalled(scopeId, rawMessageId)) return undefined;
     const sourceGroup = positiveId(rawRes?.group_id);
     const parsed = rawRes ? parseMessageContent(rawRes.message ?? rawRes.raw_message, this.deps.botId) : undefined;
     const sender = rawRes ? parseSender(rawRes.sender) : undefined;
@@ -795,6 +852,12 @@ export class ChatContextStore {
     const ts = rawTime !== undefined && rawTime > 0 ? rawTime * 1000 : existing?.ts ?? Date.now();
     const msgRef = existing?.msgRef ?? archive.mapper.toMsgRef(rawMessageId);
     const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid > 0 ? uid : undefined, ts, parsed);
+    const confirmedVideoScope = privMatch
+      ? (existing?.userId === uid || (uid === peerUserId && rawRes.message_type === 'private'))
+      : String(sourceGroup) === scopeId || existing?.userId === uid;
+    if (uid > 0 && confirmedVideoScope) {
+      assetRefs.push(...this.registerDirectVideos(archive, msgRef, uid, ts, parsed.segments));
+    }
 
     if (existing) {
       if (uid > 0 && existing.userId <= 0) {
@@ -865,6 +928,7 @@ export class ChatContextStore {
     const assets = msg.assetRefs
       .map(ref => archive.assetByRef.get(ref))
       .filter((a): a is StoredAsset => a !== undefined)
+      .filter(a => a.kind !== 'video' || !msg.rawMessageId || !this.isMessageRecalled(scopeId, msg.rawMessageId))
       .map(a => ({ asset_ref: a.assetRef, kind: a.kind, name: archive.mapper.sanitizeText(a.name) }));
 
     return {
@@ -918,6 +982,7 @@ export class ChatContextStore {
     }
 
     const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid, ts, parsed);
+    assetRefs.push(...this.registerDirectVideos(archive, msgRef, uid, ts, parsed.segments));
     if (!parsed.text && assetRefs.length === 0) return existing;
 
     if (existing) {
@@ -1283,6 +1348,29 @@ export class ChatContextStore {
     return message?.forwardMatchText ?? message?.text;
   }
 
+  getVideoAsset(scopeId: string, assetRef: string): ChatVideoAsset | undefined {
+    const archive = this.getArchive(scopeId);
+    const asset = archive.assetByRef.get(assetRef);
+    if (!asset?.video || !asset.msgRef) return undefined;
+    const message = archive.messageByRef.get(asset.msgRef);
+    if (!message?.rawMessageId || this.isMessageRecalled(scopeId, message.rawMessageId)) return undefined;
+    return {
+      messageId: message.rawMessageId,
+      segmentIndex: asset.video.segmentIndex,
+      senderId: message.userId,
+      senderName: this.resolveName(scopeId, message.userId, message.speakerHint),
+      timestamp: message.ts,
+      source: asset.video.source,
+    };
+  }
+
+  getVideoRefs(scopeId: string, messageId: string): string[] {
+    const archive = this.getArchive(scopeId);
+    if (this.isMessageRecalled(scopeId, messageId)) return [];
+    return (archive.messageByRawId.get(messageId)?.assetRefs ?? [])
+      .filter(ref => archive.assetByRef.get(ref)?.kind === 'video');
+}
+
   getCurrentMemberName(scopeId: string, userId: string): string | undefined {
     const uid = Number(userId);
     const member = this.deps.awareness?.roster.getMember(scopeId, uid);
@@ -1415,6 +1503,7 @@ export class ChatContextStore {
     for (let i = archive.assets.length - 1; i >= 0; i--) {
       const a = archive.assets[i]!;
       if (kind !== 'all' && a.kind !== kind) continue;
+      if (a.kind === 'video' && !this.getVideoAsset(scopeId, a.assetRef)) continue;
       if (targetUserId !== undefined && a.senderUserId !== targetUserId) continue;
       const senderUserRef = a.senderUserId ? archive.mapper.toUserRef(a.senderUserId) : undefined;
       const senderName = a.senderUserId ? this.resolveName(scopeId, a.senderUserId) : undefined;
@@ -1571,6 +1660,11 @@ export class ChatContextStore {
     const asset = archive.assetByRef.get(assetRef.trim());
     if (!asset) {
       throw new Error('Unknown asset_ref');
+    }
+
+    if (asset.kind === 'video') {
+      if (!this.getVideoAsset(scopeId, assetRef)) throw new Error('视频不存在或已撤回');
+      return { kind: 'video', asset_ref: asset.assetRef, msg_ref: asset.msgRef };
     }
 
     if (asset.kind === 'forward') {
@@ -2273,13 +2367,41 @@ export class ChatContextStore {
     const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES, true);
     if (!downloaded.buffer.length) throw new Error('Image is empty');
     const bytes = downloaded.buffer;
-    const mimeType = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png'
-      : bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])) ? 'image/jpeg'
-      : ['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii')) ? 'image/gif'
-      : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp'
-      : '';
+    const mimeType = rasterImageMime(bytes)
+      ?? (['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii')) ? 'image/gif' : undefined);
     if (!mimeType) throw new Error('Unsupported image format');
     return { mimeType, data: downloaded.buffer.toString('base64') };
+  }
+
+  async readWorkspaceRasterImage(scopeId: string, relativePath: string): Promise<WorkspaceRasterImage> {
+    if (!this.deps.sandbox) throw new Error('工作区不可用');
+    const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relativePath);
+    const info = await stat(absPath);
+    if (!info.isFile() || info.size <= 0 || info.size > MAX_GENERATED_IMAGE_BYTES) {
+      throw new Error('工作区图片为空或超过 4 MiB');
+    }
+    const bytes = await readFile(absPath);
+    const mimeType = rasterImageMime(bytes);
+    if (!mimeType || bytes.byteLength > MAX_GENERATED_IMAGE_BYTES) throw new Error('工作区图片需为 PNG、JPEG 或 WebP');
+    return { bytes, mimeType };
+  }
+
+  async stageGeneratedImage(scopeId: string, image: WorkspaceRasterImage, signal: AbortSignal): Promise<string> {
+    const { bytes, mimeType } = image;
+    if (!bytes.length || bytes.byteLength > MAX_GENERATED_IMAGE_BYTES || rasterImageMime(bytes) !== mimeType) {
+      throw new Error('生成图片格式无效或超过 4 MiB');
+    }
+    const extension = mimeType === 'image/jpeg' ? 'jpg' : mimeType.split('/')[1];
+    const { absPath, relPath } = await this.ensureWritablePath(scopeId, `outbox/generated-${randomUUID()}.${extension}`);
+    await this.checkWriteQuota(scopeId, bytes.byteLength, 1);
+    signal.throwIfAborted();
+    await mkdir(path.dirname(absPath), { recursive: true });
+    await writeFile(absPath, bytes, { flag: 'wx', mode: 0o600, signal })
+      .catch(async error => {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await rm(absPath, { force: true }).catch(() => {});
+        throw error;
+      });
+    return relPath;
   }
 
   async resolveOutboundImage(

@@ -4,6 +4,7 @@ import type { AcpDriver, AcpPromptImage, AcpPromptResult, AcpSessionCreateOption
 import type { AcpConfig, BridgeConfig, EffectiveGroupConfig, RoleName } from '../config.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import type { WakeWordMatch } from '../infra/awareness/types.js';
+import { IMAGE_GENERATION_TIMEOUT_MS, ImageGenerationError, type ImageGenerationOutcome, type ImageGenerationRequest } from '../infra/gateway/images.js';
 import type { PermissionEngine } from '../infra/permission/engine.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
@@ -17,6 +18,8 @@ import type { ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tas
 import { resolveGroupPromptMentions } from './reply-format.js';
 import type { MemoryRecallFocus } from '../infra/memory/people.js';
 import type { EffortLevel, StyleClusterId } from '../infra/humanlike/types.js';
+import { hasSubagentTool } from '../acp/codex-home.js';
+import type { ChatVideoHooks } from './video.js';
 
 export type ReplySender = (
   scopeId: string,
@@ -56,6 +59,11 @@ export interface LoopInfraHooks {
   readonly contextStore?: ChatContextStore;
   readonly getAudioHooks?: () => ChatAudioHooks | undefined;
   readonly getImageHooks?: () => ChatImageHooks | undefined;
+  readonly getVideoHooks?: () => ChatVideoHooks | undefined;
+  readonly imageGeneration?: {
+    enabled(actor: ActorIdentity): boolean;
+    generate(actor: ActorIdentity, request: ImageGenerationRequest, signal: AbortSignal): Promise<string>;
+  };
   readonly recallMemory?: MemoryRecallProvider;
   readonly memoryRecallTimeoutMs?: number;
   readonly getEffectiveConfig?: (scopeId: string) => EffectiveGroupConfig;
@@ -98,6 +106,7 @@ export interface LoopStatus {
 interface PrimarySessionState {
   sessionId: string;
   readonly modelOptions: SessionModelOptions;
+  readonly imageGenerationAvailable: boolean;
   readonly boundRole?: RoleName;
   turnCount: number;
   lastUsedAt: number;
@@ -140,6 +149,7 @@ type QueueItem =
       toolCalls: readonly AcpToolCallInfo[];
       result?: AcpPromptResult;
       errorMessage?: string;
+      imageGeneration?: { readonly outcome: ImageGenerationOutcome; readonly round: number; readonly contextSeq: number };
     };
 
 function isSilentReply(text: string): boolean {
@@ -157,6 +167,7 @@ function isOutboundDeliveryTool(title: string): boolean {
  * agent for seamless continuation without blocking other conversations or new messages.
  */
 const MAX_QUEUE_DEPTH = 32;
+const MAX_IMAGE_GENERATION_ROUNDS = 3;
 
 export class ConversationLoop {
   readonly context: ContextBuffer;
@@ -165,7 +176,8 @@ export class ConversationLoop {
   private readonly activeTurnControllers = new Set<AbortController>();
   private readonly backgroundPromises = new Set<Promise<void>>();
   private readonly sessionMcpTokens = new Map<string, string>();
-  private readonly scheduledLifetime = new AbortController();
+  private readonly lifetime = new AbortController();
+  private imageWork?: Promise<void>;
   private primarySession: PrimarySessionState | undefined;
   private pumping = false;
   private stopped = false;
@@ -247,7 +259,8 @@ export class ConversationLoop {
 
   async stop(): Promise<void> {
     this.stopped = true;
-    this.scheduledLifetime.abort();
+    const imageWork = this.imageWork;
+    this.lifetime.abort();
     for (const controller of this.activeTurnControllers) {
       controller.abort(new Error('Conversation loop stopped'));
     }
@@ -266,6 +279,7 @@ export class ConversationLoop {
       this.infra.chatMcp?.unregisterSession(token);
     }
     this.sessionMcpTokens.clear();
+    await imageWork?.catch(() => {});
   }
 
   private kickPump(): void {
@@ -364,7 +378,7 @@ export class ConversationLoop {
     const chat = this.infra.chatMcp;
     if (!chat) return 'unavailable';
     const signal = AbortSignal.any([
-      this.scheduledLifetime.signal,
+      this.lifetime.signal,
       AbortSignal.timeout(Math.min(this.config.asyncMaxMs, 45_000)),
     ]);
     const canRun = () => !signal.aborted && item.canRun();
@@ -474,6 +488,8 @@ export class ConversationLoop {
     await this.acp.waitForReload?.();
     const now = Date.now();
     const modelOptions = this.sessionModelOptions();
+    // A persistent ACP session can cache its MCP tool list. Renew it when the image tool grant changes.
+    const imageGenerationAvailable = Boolean(actor && this.infra.imageGeneration?.enabled(actor));
     const isPrivate = this.scopeId.startsWith('private:');
     const targetRole: RoleName | undefined = actor && this.infra.permission
       ? (isPrivate ? this.infra.permission.resolveRole(actor) : 'member')
@@ -485,6 +501,7 @@ export class ConversationLoop {
         (isPrivate && targetRole && this.primarySession.boundRole && this.primarySession.boundRole !== targetRole) ||
         this.primarySession.modelOptions.model !== modelOptions.model ||
         this.primarySession.modelOptions.reasoningEffort !== modelOptions.reasoningEffort ||
+        this.primarySession.imageGenerationAvailable !== imageGenerationAvailable ||
         now - this.primarySession.lastUsedAt > this.sessionIdleMs() ||
         this.primarySession.turnCount >= this.config.sessionMaxTurns)
     ) {
@@ -500,6 +517,7 @@ export class ConversationLoop {
       this.primarySession = {
         sessionId: handle.sessionId,
         modelOptions,
+        imageGenerationAvailable,
         boundRole: targetRole,
         turnCount: 0,
         lastUsedAt: now,
@@ -670,6 +688,17 @@ export class ConversationLoop {
         })
       : undefined;
 
+    const permissions = this.infra.permission?.resolvePermissions(actor);
+    const videoRefs = this.infra.getVideoHooks?.()?.enabled() && permissions?.chatCapabilities.memoryAccess
+      ? [...new Set([inbound.messageId, inbound.replyToMsgId, ...this.context.recentMessageIds()])]
+        .filter((id): id is string => Boolean(id))
+        .flatMap(id => this.infra.contextStore?.getVideoRefs(this.scopeId, id).map(asset_ref => ({
+          asset_ref,
+          msg_ref: mapper?.toMsgRef(id),
+          source: id === inbound.messageId ? '当前' : id === inbound.replyToMsgId ? '引用' : '近期',
+        })) ?? []).slice(0, 8)
+      : [];
+
     const { prompt, maxSeqIncluded } = this.context.formatInboundPrompt(inbound, {
       includeSystem: isNewSession || !isPrimary,
       fullSnapshot: isNewSession || !isPrimary,
@@ -686,6 +715,9 @@ export class ConversationLoop {
       wakeWord: meta.wakeWord,
       riskNote: meta.riskNote,
       assetRefs: meta.assetRefs,
+      videoRefs,
+      delegateVideo: hasSubagentTool(permissions?.allowedTools ?? []),
+      canGenerateImage: (!meta.allowSilentSkip || meta.nameMention) && this.infra.imageGeneration?.enabled(actor),
       attachedImageRefs: attachedImages.map(img => img.assetRef),
       audioContext: audioSections(),
       imageContext: (() => {
@@ -890,7 +922,10 @@ export class ConversationLoop {
     }
 
     const mcpToken = this.sessionMcpTokens.get(sessionId);
-    this.infra.chatMcp?.beginTurn(mcpToken, { actor, triggerInbound, onFirstDelivery: notifyFirstDelivery });
+    this.infra.chatMcp?.beginTurn(mcpToken, {
+      actor, triggerInbound, onFirstDelivery: notifyFirstDelivery, signal: abortController.signal,
+      queueImage: !allowSilentSkip || nameMention ? this.imageTaskSubmitter(actor, triggerInbound) : undefined,
+    });
     this.acp.setSessionActor?.(sessionId, actor);
     const promptPromise = this.acp.promptSession(
       sessionId,
@@ -917,6 +952,7 @@ export class ConversationLoop {
 
     const completionWatcher = promptPromise
       .then(async result => {
+        this.infra.chatMcp?.endImageSubmission(mcpToken);
         settled = true;
         clearAsyncTimer();
         clearReactionTimer();
@@ -967,6 +1003,7 @@ export class ConversationLoop {
         releaseForeground();
       })
       .catch(async error => {
+        this.infra.chatMcp?.endImageSubmission(mcpToken);
         settled = true;
         clearAsyncTimer();
         clearReactionTimer();
@@ -1020,10 +1057,60 @@ export class ConversationLoop {
     await foregroundPromise;
   }
 
+  private imageTaskSubmitter(
+    actor: ActorIdentity,
+    inbound: QQInbound,
+    round = 1,
+    contextSeq = this.context.currentSeq,
+  ): ((request: ImageGenerationRequest) => string) | undefined {
+    const hooks = this.infra.imageGeneration;
+    if (!hooks?.enabled(actor) || !this.infra.contextStore) return undefined;
+    let submitted = false;
+    return request => {
+      if (this.stopped || !hooks.enabled(actor) || this.isSourceRecalled(inbound)) throw new Error('当前会话无法提交生图任务');
+      if (submitted || this.imageWork) throw new Error('本会话已有生图任务正在处理');
+      if (round > MAX_IMAGE_GENERATION_ROUNDS) throw new Error('已达到本次图片任务的微调次数，请先查看已有结果');
+      submitted = true;
+      const taskId = `T${++this.taskSeq}`;
+      const detachTurnSeq = this.foregroundTurnSeq;
+      const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(IMAGE_GENERATION_TIMEOUT_MS)]);
+      this.activeTasks.set(taskId, { taskId, triggerInbound: inbound, startedAt: Date.now() });
+      const work = Promise.resolve().then(async () => {
+        let outcome: ImageGenerationOutcome;
+        try {
+          outcome = { status: 'ready', path: await hooks.generate(actor, request, signal) };
+        } catch (error) {
+          outcome = { status: 'failed', error: signal.aborted ? '生图任务超时或已取消'
+            : error instanceof ImageGenerationError ? error.message : '生图任务失败' };
+        } finally {
+          this.activeTasks.delete(taskId);
+          this.imageWork = undefined;
+        }
+        if (this.stopped || this.isSourceRecalled(inbound)) return;
+        this.queue.push({
+          kind: 'async_completed', taskId, triggerInbound: inbound, actor, ranOnPrimary: false, detachTurnSeq,
+          sentViaMcp: 0, allowSilentSkip: false, toolCalls: [], imageGeneration: { outcome, round, contextSeq },
+        });
+        this.kickPump();
+      });
+      this.imageWork = work;
+      this.backgroundPromises.add(work);
+      const cleanup = () => { this.backgroundPromises.delete(work); };
+      void work.then(cleanup, cleanup);
+      return taskId;
+    };
+  }
+
+  private isSourceRecalled(inbound: QQInbound): boolean {
+    return !!inbound.messageId && this.infra.contextStore?.isMessageRecalled(this.scopeId, inbound.messageId) === true;
+  }
+
   private async handleAsyncCompleted(
     item: Extract<QueueItem, { kind: 'async_completed' }>,
   ): Promise<void> {
     try {
+      if (item.imageGeneration && (!item.actor || !this.infra.imageGeneration?.enabled(item.actor)
+        || this.isSourceRecalled(item.triggerInbound))) return;
       if (this.infra.chatMcp && item.sentViaMcp > 0 && !item.errorMessage) {
         return;
       }
@@ -1055,9 +1142,16 @@ export class ConversationLoop {
       );
       const primary = isPrimary && this.primarySession?.sessionId === sessionId ? this.primarySession : undefined;
       const missedSinceDetach = this.context.sinceSeq(
-        this.context.currentSeq - interveningTurns,
+        item.imageGeneration?.contextSeq ?? this.context.currentSeq - interveningTurns,
         item.triggerInbound.messageId,
       );
+
+      const imageOutcome = item.imageGeneration?.outcome;
+      const preview = imageOutcome?.status === 'ready'
+        ? await this.infra.contextStore?.readWorkspaceRasterImage(this.scopeId, imageOutcome.path).catch(() => undefined)
+        : undefined;
+      const resultImage = imageOutcome?.status === 'ready' && !preview
+        ? { status: 'failed' as const, error: '工作区图片无法预览' } : imageOutcome;
 
       const continuationPrompt = this.context.formatAsyncContinuation(
         {
@@ -1066,7 +1160,8 @@ export class ConversationLoop {
           toolCalls: item.toolCalls,
           outputText: result?.outputText ?? '',
           stopReason: result?.stopReason,
-          errorMessage: item.errorMessage,
+          errorMessage: resultImage?.status === 'failed' ? resultImage.error : item.errorMessage,
+          imageGeneration: resultImage,
           missedSinceDetach,
           nameMention: item.nameMention,
           wakeWord: item.wakeWord,
@@ -1086,11 +1181,16 @@ export class ConversationLoop {
         actor: item.actor,
         triggerInbound: item.triggerInbound,
         onFirstDelivery: item.onFirstDelivery,
+        queueImage: preview && item.actor && item.imageGeneration
+          && item.imageGeneration.round < MAX_IMAGE_GENERATION_ROUNDS
+          ? this.imageTaskSubmitter(item.actor, item.triggerInbound, item.imageGeneration.round + 1, item.imageGeneration.contextSeq)
+          : undefined,
       });
       this.acp.setSessionActor?.(sessionId, item.actor);
 
       try {
-        const continuationResult = await this.acp.promptSession(sessionId, continuationPrompt);
+        const continuationResult = await this.acp.promptSession(sessionId, continuationPrompt, undefined, undefined,
+          preview ? [{ data: preview.bytes.toString('base64'), mimeType: preview.mimeType }] : undefined);
         if (!this.infra.chatMcp) {
           const reply = continuationResult.outputText.trim();
           if (reply && !(item.allowSilentSkip && isSilentReply(reply))) {
@@ -1101,6 +1201,7 @@ export class ConversationLoop {
         const msg = error instanceof Error ? error.message : String(error);
         process.stderr.write(`[susuro:bridge] ACP async continuation error (${this.scopeId}, ${item.taskId}): ${msg}\n`);
       } finally {
+        this.infra.chatMcp?.endImageSubmission(mcpToken);
         this.acp.setSessionActor?.(sessionId, undefined);
         if (primary) {
           primary.busy = false;

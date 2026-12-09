@@ -463,6 +463,16 @@ export async function updateAcpProviderApiKey(
   return true;
 }
 
+export async function resolveAcpProviderEndpoint(cfg: AcpConfig): Promise<{ baseUrl: string; apiKey?: string } | undefined> {
+  if (!usesBuiltinAcp(cfg)) return undefined;
+  const models = await readModelConfig(cfg);
+  const providerId = models.effective.model_provider;
+  const baseUrl = providerUrl(models.effective, providerId);
+  if (!baseUrl) return undefined;
+  const { key: apiKey } = await resolveProviderApiKey(cfg, models, providerId, baseUrl);
+  return { baseUrl, apiKey };
+}
+
 export async function prepareCodexRuntime(
   cfg: AcpConfig,
   extraAllowedTools?: readonly string[],
