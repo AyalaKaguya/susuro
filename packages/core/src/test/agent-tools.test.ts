@@ -928,12 +928,15 @@ test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, f
         const listed = await invokeMcp('tools/list');
         assert.equal(listed.status, 200);
         const tools = ((listed.body.result as Record<string, unknown>).tools as Array<{ name: string }>).map(t => t.name);
-        assert.equal(tools.length, 18);
+        assert.equal(tools.length, 21);
         assert.ok(tools.includes('send_message'));
         assert.ok(tools.includes('send_forward_bundle'));
         assert.ok(tools.includes('send_file'));
         assert.ok(tools.includes('search_workspace_files'));
         assert.ok(tools.includes('write_workspace_file'));
+        assert.ok(tools.includes('get_chat_member_profile'));
+        assert.ok(tools.includes('get_chat_group_info'));
+        assert.ok(tools.includes('list_group_files'));
 
         // 3. Context search & member list (verify zero raw ID leakage)
         const searchRes = await invokeMcp('tools/call', {
@@ -2355,6 +2358,9 @@ test('ChatMcpServer enforces 3-tier stranger vs member gates in both tools/list 
       'list_chat_assets',
       'read_chat_asset',
       'recall_memory',
+      'get_chat_member_profile',
+      'get_chat_group_info',
+      'list_group_files',
       'exec_sandbox_command',
     ]) {
       assert.equal(listed.includes(blockedTool), false, `Stranger must not see ${blockedTool}`);
@@ -2365,6 +2371,9 @@ test('ChatMcpServer enforces 3-tier stranger vs member gates in both tools/list 
       { name: 'write_workspace_file', arguments: { path: 'outbox/x.txt', content: 'hi' } },
       { name: 'send_forward_bundle', arguments: { items: [{ segments: [{ type: 'text', text: 'hi' }] }] } },
       { name: 'send_file', arguments: { workspace_path: 'outbox/x.txt' } },
+      { name: 'get_chat_member_profile', arguments: {} },
+      { name: 'get_chat_group_info', arguments: {} },
+      { name: 'list_group_files', arguments: {} },
     ]) {
       const res = (await callMcpHttp(strangerDecl.url, strangerHeaders, 'tools/call', toolCall, server)).body.result as {
         isError?: boolean;

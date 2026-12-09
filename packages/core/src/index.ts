@@ -45,7 +45,7 @@ export type {
   QQObservedContact,
   QQObservedFileUpload,
 } from './onebot/client.js';
-export { ONEBOT_MAX_MESSAGE_SEGMENTS, normalizeOneBotEvent, parseMessageContent, parseSender } from './onebot/protocol.js';
+export { ONEBOT_MAX_MESSAGE_SEGMENTS, asRecord, normalizeOneBotEvent, parseMessageContent, parseSender, positiveId } from './onebot/protocol.js';
 export type {
   ForwardNode,
   ParsedMessageContent,
@@ -59,6 +59,7 @@ export type {
   QQSendSegment,
   QQSenderInfo,
   QQSenderRole,
+  RecordData,
 } from './onebot/protocol.js';
 export { faceIdToName, faceNameToId, listKnownFaces, replaceFaceIdsInText } from './onebot/qq-faces.js';
 export {
@@ -118,6 +119,7 @@ export type {
   TriggerMode,
   WakeWordMatch,
 } from './infra/awareness/types.js';
+export { sanitizeFilenameSegment } from './infra/sandbox/filename.js';
 export { WorkspaceManager, toOpaqueSandboxKey, toSafeScopeKey } from './infra/sandbox/workspace.js';
 export {
   CodexSandboxExecutor,
@@ -160,12 +162,51 @@ export {
   ChatContextStore,
   type AssetKind,
   type ChatAssetDto,
+  type ChatAvatarDto,
+  type ChatGroupFileDto,
+  type ChatGroupFilesDto,
+  type ChatGroupFileSystemDto,
+  type ChatGroupFolderDto,
+  type ChatGroupHonorMemberDto,
+  type ChatGroupInfoDto,
+  type ChatGroupInfoResult,
+  type ChatGroupNoticeDto,
   type ChatMemberDto,
+  type ChatMemberLocationDto,
+  type ChatMemberProfileDto,
+  type ChatMemberProfileResult,
   type ChatMessageDto,
   type ReadAssetResult,
   type ReadWorkspaceFileResult,
   type WorkspaceFileEntry,
 } from './bridge/chat-context-store.js';
+export {
+  MAX_QQ_AVATAR_BYTES,
+  buildGroupAvatarUrls,
+  buildUserAvatarUrls,
+  detectAvatarImageMime,
+  downloadQqBoundedBytes,
+  extractMemberLocation,
+  fetchQqAvatarBytes,
+  formatEpochClock,
+  isAllowedQqMediaUrl,
+  normalizeRawGroupFilesListing,
+  normalizeRawGroupFileSystemInfo,
+  normalizeRawGroupHonors,
+  normalizeRawGroupInfo,
+  normalizeRawGroupNotices,
+  normalizeRawMemberProfile,
+  type NormalizedGroupFile,
+  type NormalizedGroupFileSystemInfo,
+  type NormalizedGroupFilesListing,
+  type NormalizedGroupFolder,
+  type NormalizedGroupHonorMember,
+  type NormalizedGroupHonors,
+  type NormalizedGroupInfo,
+  type NormalizedGroupNotice,
+  type NormalizedMemberProfile,
+  type RawMemberLocation,
+} from './bridge/qq-profile.js';
 export {
   ChatMcpServer,
   type AdminAuditRecord,

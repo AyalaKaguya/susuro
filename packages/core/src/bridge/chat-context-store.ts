@@ -21,6 +21,22 @@ import {
   type QQSegment,
 } from '../onebot/protocol.js';
 import { OpaqueIdMapper, type OpaqueUserPersistence } from './opaque-ids.js';
+import {
+  MAX_QQ_AVATAR_BYTES,
+  buildGroupAvatarUrls,
+  buildUserAvatarUrls,
+  detectAvatarImageMime,
+  downloadQqBoundedBytes,
+  fetchQqAvatarBytes,
+  formatEpochClock,
+  normalizeRawGroupFilesListing,
+  normalizeRawGroupFileSystemInfo,
+  normalizeRawGroupHonors,
+  normalizeRawGroupInfo,
+  normalizeRawGroupNotices,
+  normalizeRawMemberProfile,
+  type NormalizedGroupHonorMember,
+} from './qq-profile.js';
 import type { ChatVideoAsset } from './video.js';
 
 const MAX_MESSAGES_PER_SCOPE = 500;
@@ -146,6 +162,135 @@ export interface ChatMemberDto {
   readonly aliases: readonly string[];
   readonly archive_message_count: number;
   readonly profile_count: number;
+}
+
+export interface ChatAvatarDto {
+  readonly available: boolean;
+  readonly workspace_path?: string;
+  readonly mime_type?: string;
+  readonly bytes?: number;
+  readonly error?: string;
+}
+
+export interface ChatMemberLocationDto {
+  readonly display: string;
+  readonly country?: string;
+  readonly province?: string;
+  readonly city?: string;
+  readonly area?: string;
+  readonly hometown?: string;
+}
+
+export interface ChatMemberProfileDto {
+  readonly user_ref: string;
+  readonly scope_type: 'group' | 'private';
+  readonly display_name: string;
+  readonly nickname?: string;
+  readonly card?: string;
+  readonly role: string;
+  readonly sex?: string;
+  readonly age?: number;
+  readonly birthday?: string;
+  readonly signature?: string;
+  readonly qq_level?: number;
+  readonly group_level?: string;
+  readonly title?: string;
+  readonly title_expire_time?: string;
+  readonly join_time?: string;
+  readonly last_sent_time?: string;
+  readonly shut_up_until?: string;
+  readonly is_active_5m: boolean;
+  readonly recent_message_count: number;
+  readonly location: ChatMemberLocationDto | null;
+  readonly avatar?: ChatAvatarDto;
+}
+
+export interface ChatMemberProfileResult {
+  readonly profile: ChatMemberProfileDto;
+  readonly avatarImage?: { readonly data: string; readonly mimeType: string };
+}
+
+export interface ChatGroupNoticeDto {
+  readonly notice_id?: string;
+  readonly sender_user_ref?: string;
+  readonly sender_name?: string;
+  readonly publish_time?: string;
+  readonly text: string;
+  readonly image_count: number;
+  readonly pinned?: boolean;
+}
+
+export interface ChatGroupHonorMemberDto {
+  readonly user_ref: string;
+  readonly display_name: string;
+  readonly description?: string;
+  readonly day_count?: number;
+}
+
+export interface ChatGroupInfoDto {
+  readonly scope_type: 'group';
+  readonly group_name?: string;
+  readonly member_count?: number;
+  readonly max_member_count?: number;
+  readonly group_memo?: string;
+  readonly group_create_time?: string;
+  readonly group_level?: number;
+  readonly all_shut?: boolean;
+  readonly owner?: { readonly user_ref: string; readonly display_name: string };
+  readonly admins: readonly { readonly user_ref: string; readonly display_name: string }[];
+  readonly notices: readonly ChatGroupNoticeDto[];
+  readonly honors?: {
+    readonly current_talkative?: ChatGroupHonorMemberDto;
+    readonly talkative_list: readonly ChatGroupHonorMemberDto[];
+    readonly performer_list: readonly ChatGroupHonorMemberDto[];
+    readonly legend_list: readonly ChatGroupHonorMemberDto[];
+    readonly strong_newbie_list: readonly ChatGroupHonorMemberDto[];
+    readonly emotion_list: readonly ChatGroupHonorMemberDto[];
+  };
+  readonly avatar?: ChatAvatarDto;
+}
+
+export interface ChatGroupInfoResult {
+  readonly group: ChatGroupInfoDto;
+  readonly avatarImage?: { readonly data: string; readonly mimeType: string };
+}
+
+export interface ChatGroupFileSystemDto {
+  readonly file_count?: number;
+  readonly limit_count?: number;
+  readonly used_space_bytes?: number;
+  readonly total_space_bytes?: number;
+}
+
+export interface ChatGroupFolderDto {
+  readonly folder_ref: string;
+  readonly folder_name: string;
+  readonly create_time?: string;
+  readonly creator_user_ref?: string;
+  readonly creator_name?: string;
+  readonly total_file_count?: number;
+}
+
+export interface ChatGroupFileDto {
+  readonly asset_ref: string;
+  readonly name: string;
+  readonly size_bytes?: number;
+  readonly upload_time?: string;
+  readonly modify_time?: string;
+  readonly dead_time?: string;
+  readonly download_times?: number;
+  readonly uploader_user_ref?: string;
+  readonly uploader_name?: string;
+  readonly cached_workspace_path?: string;
+}
+
+export interface ChatGroupFilesDto {
+  readonly folder_ref?: string;
+  readonly system_info?: ChatGroupFileSystemDto;
+  readonly folder_count: number;
+  readonly file_count: number;
+  readonly folders: readonly ChatGroupFolderDto[];
+  readonly files: readonly ChatGroupFileDto[];
 }
 
 export interface ChatAssetDto {
@@ -363,71 +508,8 @@ function extFromImageMime(mime: string | undefined, fallbackUrlOrFile?: string):
   return '.png';
 }
 
-function isHttpUrl(url: string | undefined): url is string {
-  if (!url) return false;
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
-}
-
-async function downloadBoundedBytes(
-  url: string,
-  maxBytes: number,
-  timeoutMs: number,
-  qqOnly = false,
-): Promise<{ buffer: Buffer; contentType?: string }> {
-  if (!isHttpUrl(url)) {
-    throw new Error('Only http/https media URLs are permitted');
-  }
-  if (qqOnly) {
-    const parsed = new URL(url);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port
-      || !/(^|\.)(qq\.com|qq\.com\.cn|qpic\.cn|gtimg\.cn)$/iu.test(parsed.hostname)) {
-      throw new Error('Unsupported QQ image download host');
-    }
-  }
-  const res = await fetch(url, {
-    redirect: qqOnly ? 'error' : 'follow',
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) {
-    throw new Error(`Media download failed (${res.status})`);
-  }
-  const lenHeader = Number(res.headers.get('content-length') ?? 0);
-  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
-    throw new Error(`Media exceeds ${maxBytes} byte limit`);
-  }
-  const reader = res.body?.getReader();
-  if (!reader) {
-    const ab = await res.arrayBuffer();
-    if (ab.byteLength > maxBytes) throw new Error(`Media exceeds ${maxBytes} byte limit`);
-    return {
-      buffer: Buffer.from(ab),
-      contentType: res.headers.get('content-type') ?? undefined,
-    };
-  }
-  const chunks: Buffer[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        void reader.cancel();
-        throw new Error(`Media exceeds ${maxBytes} byte limit`);
-      }
-      chunks.push(Buffer.from(value));
-    }
-  }
-  return {
-    buffer: Buffer.concat(chunks),
-    contentType: res.headers.get('content-type') ?? undefined,
-  };
-}
+const AVATAR_CACHE_TTL_MS = 600_000;
+const AVATAR_EXTS = ['.jpg', '.png', '.webp', '.gif'] as const;
 
 /**
  * Per-conversation rich context archive, asset/media materializer, and opaque handle registry.
@@ -1575,7 +1657,7 @@ export class ChatContextStore {
 
     if (asset.url) {
       try {
-        return await downloadBoundedBytes(asset.url, maxBytes, 15_000, qqOnly);
+        return await downloadQqBoundedBytes(asset.url, maxBytes, 15_000, qqOnly);
       } catch (err) {
         failedUrl = asset.url;
         lastError = err;
@@ -1641,7 +1723,7 @@ export class ChatContextStore {
 
       if (freshUrl) {
         try {
-          return await downloadBoundedBytes(freshUrl, maxBytes, 15_000, qqOnly);
+          return await downloadQqBoundedBytes(freshUrl, maxBytes, 15_000, qqOnly);
         } catch (err) {
           lastError = err;
         }
@@ -2471,6 +2553,487 @@ export class ChatContextStore {
       base64DataUri: `base64://${buf.toString('base64')}`,
       fileName,
       bytes: buf.byteLength,
+    };
+  }
+
+  private async materializeQqAvatar(
+    scopeId: string,
+    cacheFilenameBase: string,
+    urls: readonly string[],
+    opts: { readonly cacheInWorkspace: boolean; readonly noCache: boolean },
+  ): Promise<{
+    readonly avatar: ChatAvatarDto;
+    readonly avatarImage?: { readonly data: string; readonly mimeType: string };
+  }> {
+    const canCache = opts.cacheInWorkspace && Boolean(this.deps.sandbox);
+    if (canCache && !opts.noCache && this.deps.sandbox) {
+      for (const ext of AVATAR_EXTS) {
+        const relPath = `inbox/${sanitizeFilenameSegment(`${cacheFilenameBase}${ext}`, 'avatar.jpg')}`;
+        const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relPath).catch(() => undefined);
+        if (!absPath) continue;
+        const st = await stat(absPath).catch(() => undefined);
+        if (!st?.isFile() || st.size <= 0 || st.size > MAX_QQ_AVATAR_BYTES) continue;
+        if (Date.now() - st.mtimeMs >= AVATAR_CACHE_TTL_MS) continue;
+        const buf = await readFile(absPath).catch(() => undefined);
+        const detected = buf ? detectAvatarImageMime(buf) : undefined;
+        if (!buf || !detected) continue;
+        return {
+          avatar: {
+            available: true,
+            workspace_path: relPath,
+            mime_type: detected.mimeType,
+            bytes: buf.byteLength,
+          },
+          avatarImage: {
+            data: buf.toString('base64'),
+            mimeType: detected.mimeType,
+          },
+        };
+      }
+    }
+
+    try {
+      const fetched = await fetchQqAvatarBytes(urls, MAX_QQ_AVATAR_BYTES, 8_000);
+      let workspacePath: string | undefined;
+      if (canCache && this.deps.sandbox) {
+        try {
+          const target = await this.ensureWorkspaceInboxPath(scopeId, `${cacheFilenameBase}${fetched.ext}`);
+          const prevSt = await stat(target.absPath).catch(() => undefined);
+          const prevBytes = prevSt?.isFile() ? prevSt.size : 0;
+          const deltaBytes = Math.max(0, fetched.buffer.byteLength - prevBytes);
+          const quota = await this.deps.sandbox.workspaces.checkQuota(scopeId);
+          if (quota.totalBytes + deltaBytes <= quota.maxBytes && quota.fileCount + (prevSt ? 0 : 1) <= quota.maxFiles) {
+            await writeFile(target.absPath, fetched.buffer, { mode: 0o600 });
+            workspacePath = target.relPath;
+          }
+        } catch {
+          // Best-effort workspace cache; still return the avatar inline image.
+        }
+      }
+      return {
+        avatar: {
+          available: true,
+          ...(workspacePath ? { workspace_path: workspacePath } : {}),
+          mime_type: fetched.mimeType,
+          bytes: fetched.buffer.byteLength,
+        },
+        avatarImage: {
+          data: fetched.buffer.toString('base64'),
+          mimeType: fetched.mimeType,
+        },
+      };
+    } catch {
+      return {
+        avatar: {
+          available: false,
+          error: '头像暂时无法获取',
+        },
+      };
+    }
+  }
+
+  async getMemberProfile(
+    scopeId: string,
+    opts: {
+      readonly user_ref?: string;
+      readonly actorUserId?: number;
+      readonly include_avatar?: boolean;
+      readonly no_cache?: boolean;
+      readonly cache_in_workspace?: boolean;
+    } = {},
+  ): Promise<ChatMemberProfileResult> {
+    this.seedFromAwarenessIfNeeded(scopeId);
+    const archive = this.getArchive(scopeId);
+    const mapper = this.getMapper(scopeId);
+
+    let uid: number | undefined;
+    if (opts.user_ref) {
+      uid = mapper.resolveUserId(opts.user_ref);
+      if (!uid) throw new Error(`未知成员句柄: ${opts.user_ref}`);
+    } else if (opts.actorUserId && Number.isSafeInteger(opts.actorUserId) && opts.actorUserId > 0) {
+      uid = opts.actorUserId;
+    } else {
+      throw new Error('请提供当前会话的成员句柄 user_ref');
+    }
+
+    const privMatch = /^private:([1-9]\d*)$/u.exec(scopeId);
+    const isGroupScope = /^[1-9]\d*$/u.test(scopeId);
+    if (privMatch) {
+      const peerId = Number(privMatch[1]);
+      if (uid !== peerId && uid !== this.deps.botId) {
+        throw new Error('该成员不属于当前私聊会话');
+      }
+    } else if (!isGroupScope) {
+      throw new Error('当前会话不支持查询成员资料');
+    }
+
+    mapper.registerSensitiveUserIds([uid]);
+    const userRef = mapper.toUserRef(uid);
+    const noCache = opts.no_cache === true;
+    const includeAvatar = opts.include_avatar !== false;
+    const cacheInWorkspace = opts.cache_in_workspace !== false;
+
+    if (isGroupScope && this.deps.awareness && !this.deps.awareness.roster.getMember(scopeId, uid)) {
+      await this.deps.awareness.roster.ensureFresh(scopeId, false).catch(() => {});
+    }
+    const rosterMember = isGroupScope ? this.deps.awareness?.roster.getMember(scopeId, uid) : undefined;
+
+    const signal = AbortSignal.timeout(6_000);
+    const [rawMember, rawStranger] = await Promise.all([
+      isGroupScope && this.deps.onebot
+        ? this.deps.onebot.query('get_group_member_info', { group_id: Number(scopeId), user_id: uid, no_cache: noCache }, signal).catch(() => undefined)
+        : Promise.resolve(undefined),
+      this.deps.onebot
+        ? this.deps.onebot.query('get_stranger_info', { user_id: uid, no_cache: noCache }, signal).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
+
+    const memberRec = asRecord(rawMember);
+    const strangerRec = asRecord(rawStranger);
+    if (isGroupScope && memberRec) {
+      const reportedGroup = positiveId(memberRec.group_id);
+      if (reportedGroup !== undefined && String(reportedGroup) !== scopeId) {
+        throw new Error('未在当前群聊中找到该成员');
+      }
+    }
+    const speakerStats = this.deps.awareness?.getSpeakerStats(scopeId) ?? [];
+    const statItem = speakerStats.find(s => s.userId === uid);
+    if (isGroupScope && !memberRec && !rosterMember) {
+      const knownInGroup = uid === this.deps.botId
+        || uid === opts.actorUserId
+        || Boolean(statItem)
+        || archive.messages.some(m => m.userId === uid)
+        || Boolean(this.identityHooks?.resolveOpaqueUserId(scopeId, userRef));
+      if (!knownInGroup) {
+        throw new Error('未在当前群聊中找到该成员');
+      }
+    }
+
+    const normalized = normalizeRawMemberProfile(uid, memberRec, strangerRec, rosterMember);
+    const isBot = uid === this.deps.botId && this.deps.botId > 0;
+    const sanitize = (text: string) => mapper.sanitizeText(text, id => this.resolveName(scopeId, id));
+    const displayName = isBot
+      ? 'Susuro(Bot)'
+      : sanitize(normalized.card || normalized.nickname || this.resolveName(scopeId, uid));
+    const lastActiveAt = Math.max(statItem?.lastActiveAt ?? 0, rosterMember?.lastActiveAt ?? 0, normalized.lastSentTimeMs ?? 0);
+    const isActive5m = lastActiveAt >= Date.now() - 300_000;
+
+    const location: ChatMemberLocationDto | null = normalized.location
+      ? {
+          display: sanitize(normalized.location.display),
+          ...(normalized.location.country ? { country: sanitize(normalized.location.country) } : {}),
+          ...(normalized.location.province ? { province: sanitize(normalized.location.province) } : {}),
+          ...(normalized.location.city ? { city: sanitize(normalized.location.city) } : {}),
+          ...(normalized.location.area ? { area: sanitize(normalized.location.area) } : {}),
+          ...(normalized.location.hometown ? { hometown: sanitize(normalized.location.hometown) } : {}),
+        }
+      : null;
+
+    const avatarOutcome = includeAvatar
+      ? await this.materializeQqAvatar(scopeId, `avatar_${userRef}`, buildUserAvatarUrls(uid, normalized.avatarUrl), {
+          cacheInWorkspace,
+          noCache,
+        })
+      : undefined;
+
+    const joinTime = formatEpochClock(normalized.joinTimeMs);
+    const lastSentTime = formatEpochClock(normalized.lastSentTimeMs);
+    const titleExpireTime = formatEpochClock(normalized.titleExpireAtMs);
+    const shutUpUntil = formatEpochClock(normalized.shutUpUntilMs);
+
+    const profile: ChatMemberProfileDto = {
+      user_ref: userRef,
+      scope_type: privMatch ? 'private' : 'group',
+      display_name: displayName || userRef,
+      ...(normalized.nickname ? { nickname: sanitize(normalized.nickname) } : {}),
+      ...(normalized.card ? { card: sanitize(normalized.card) } : {}),
+      role: isBot ? 'bot' : (normalized.role ?? statItem?.qqRole ?? 'member'),
+      ...(normalized.sex ? { sex: normalized.sex } : {}),
+      ...(normalized.age !== undefined ? { age: normalized.age } : {}),
+      ...(normalized.birthday ? { birthday: normalized.birthday } : {}),
+      ...(normalized.signature ? { signature: sanitize(normalized.signature) } : {}),
+      ...(normalized.qqLevel !== undefined ? { qq_level: normalized.qqLevel } : {}),
+      ...(normalized.groupLevel ? { group_level: normalized.groupLevel } : {}),
+      ...(normalized.title ? { title: sanitize(normalized.title) } : {}),
+      ...(titleExpireTime ? { title_expire_time: titleExpireTime } : {}),
+      ...(joinTime ? { join_time: joinTime } : {}),
+      ...(lastSentTime ? { last_sent_time: lastSentTime } : {}),
+      ...(shutUpUntil ? { shut_up_until: shutUpUntil } : {}),
+      is_active_5m: isActive5m,
+      recent_message_count: statItem?.messageCount ?? 0,
+      location,
+      ...(avatarOutcome ? { avatar: avatarOutcome.avatar } : {}),
+    };
+
+    return {
+      profile,
+      ...(avatarOutcome?.avatarImage ? { avatarImage: avatarOutcome.avatarImage } : {}),
+    };
+  }
+
+  async getGroupInfo(
+    scopeId: string,
+    opts: {
+      readonly include_avatar?: boolean;
+      readonly include_notices?: boolean;
+      readonly include_honors?: boolean;
+      readonly no_cache?: boolean;
+      readonly cache_in_workspace?: boolean;
+    } = {},
+  ): Promise<ChatGroupInfoResult> {
+    if (!/^[1-9]\d*$/u.test(scopeId)) {
+      throw new Error('仅群聊支持查询群信息');
+    }
+    this.seedFromAwarenessIfNeeded(scopeId);
+    const mapper = this.getMapper(scopeId);
+    const groupId = Number(scopeId);
+    const noCache = opts.no_cache === true;
+    const includeNotices = opts.include_notices !== false;
+    const includeHonors = opts.include_honors === true;
+    const includeAvatar = opts.include_avatar === true;
+    const cacheInWorkspace = opts.cache_in_workspace !== false;
+
+    if (this.deps.awareness) {
+      await this.deps.awareness.roster.ensureFresh(scopeId, noCache).catch(() => {});
+    }
+    const roster = this.deps.awareness?.roster.getRoster(scopeId);
+
+    const signal = AbortSignal.timeout(6_000);
+    const [rawInfo, rawDetail, rawNotices, rawHonors] = await Promise.all([
+      this.deps.onebot
+        ? this.deps.onebot.query('get_group_info', { group_id: groupId, no_cache: noCache }, signal).catch(() => undefined)
+        : Promise.resolve(undefined),
+      this.deps.onebot
+        ? this.deps.onebot.query('get_group_detail_info', { group_id: groupId }, signal).catch(() => undefined)
+        : Promise.resolve(undefined),
+      includeNotices && this.deps.onebot
+        ? this.deps.onebot.query('_get_group_notice', { group_id: groupId }, signal).catch(() => undefined)
+        : Promise.resolve(undefined),
+      includeHonors && this.deps.onebot
+        ? this.deps.onebot.query('get_group_honor_info', { group_id: groupId, type: 'all' }, signal).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
+
+    const normalizedInfo = normalizeRawGroupInfo(groupId, asRecord(rawInfo), asRecord(rawDetail), roster);
+    const parsedNotices = includeNotices ? normalizeRawGroupNotices(rawNotices) : [];
+    const parsedHonors = includeHonors ? normalizeRawGroupHonors(rawHonors) : undefined;
+
+    let ownerId: number | undefined;
+    const adminIds: number[] = [];
+    if (roster) {
+      for (const member of roster.members.values()) {
+        if (member.role === 'owner' && ownerId === undefined) ownerId = member.userId;
+        else if (member.role === 'admin') adminIds.push(member.userId);
+      }
+    }
+    adminIds.sort((a, b) => a - b);
+
+    const honorUserIds = parsedHonors
+      ? [
+          ...(parsedHonors.currentTalkative ? [parsedHonors.currentTalkative.userId] : []),
+          ...parsedHonors.talkativeList.map(h => h.userId),
+          ...parsedHonors.performerList.map(h => h.userId),
+          ...parsedHonors.legendList.map(h => h.userId),
+          ...parsedHonors.strongNewbieList.map(h => h.userId),
+          ...parsedHonors.emotionList.map(h => h.userId),
+        ]
+      : [];
+    mapper.registerSensitiveUserIds([
+      ...(ownerId !== undefined ? [ownerId] : []),
+      ...adminIds,
+      ...parsedNotices.flatMap(n => (n.senderId !== undefined ? [n.senderId] : [])),
+      ...honorUserIds,
+    ]);
+
+    const sanitize = (text: string) => mapper.sanitizeText(text, id => this.resolveName(scopeId, id));
+    const toMemberTag = (uid: number, fallback?: string) => ({
+      user_ref: mapper.toUserRef(uid),
+      display_name: sanitize(this.resolveName(scopeId, uid, fallback)),
+    });
+
+    const projectHonor = (item: NormalizedGroupHonorMember): ChatGroupHonorMemberDto => ({
+      ...toMemberTag(item.userId, item.nickname),
+      ...(item.description ? { description: sanitize(item.description) } : {}),
+      ...(item.dayCount !== undefined ? { day_count: item.dayCount } : {}),
+    });
+
+    const notices: ChatGroupNoticeDto[] = parsedNotices.map(n => {
+      const publishTime = formatEpochClock(n.publishTimeMs);
+      return {
+        ...(n.noticeId ? { notice_id: n.noticeId } : {}),
+        ...(n.senderId !== undefined ? { sender_user_ref: mapper.toUserRef(n.senderId), sender_name: sanitize(this.resolveName(scopeId, n.senderId)) } : {}),
+        ...(publishTime ? { publish_time: publishTime } : {}),
+        text: sanitize(n.text),
+        image_count: n.imageCount,
+        ...(n.pinned !== undefined ? { pinned: n.pinned } : {}),
+      };
+    });
+
+    const avatarOutcome = includeAvatar
+      ? await this.materializeQqAvatar(scopeId, 'avatar_group', buildGroupAvatarUrls(groupId, normalizedInfo.avatarUrl), {
+          cacheInWorkspace,
+          noCache,
+        })
+      : undefined;
+
+    const createTime = formatEpochClock(normalizedInfo.groupCreateTimeMs);
+    const group: ChatGroupInfoDto = {
+      scope_type: 'group',
+      ...(normalizedInfo.groupName ? { group_name: sanitize(normalizedInfo.groupName) } : {}),
+      ...(normalizedInfo.memberCount !== undefined ? { member_count: normalizedInfo.memberCount } : {}),
+      ...(normalizedInfo.maxMemberCount !== undefined ? { max_member_count: normalizedInfo.maxMemberCount } : {}),
+      ...(normalizedInfo.groupMemo ? { group_memo: sanitize(normalizedInfo.groupMemo) } : {}),
+      ...(createTime ? { group_create_time: createTime } : {}),
+      ...(normalizedInfo.groupLevel !== undefined ? { group_level: normalizedInfo.groupLevel } : {}),
+      ...(normalizedInfo.allShut !== undefined ? { all_shut: normalizedInfo.allShut } : {}),
+      ...(ownerId !== undefined ? { owner: toMemberTag(ownerId) } : {}),
+      admins: adminIds.map(id => toMemberTag(id)),
+      notices,
+      ...(parsedHonors
+        ? {
+            honors: {
+              ...(parsedHonors.currentTalkative ? { current_talkative: projectHonor(parsedHonors.currentTalkative) } : {}),
+              talkative_list: parsedHonors.talkativeList.map(projectHonor),
+              performer_list: parsedHonors.performerList.map(projectHonor),
+              legend_list: parsedHonors.legendList.map(projectHonor),
+              strong_newbie_list: parsedHonors.strongNewbieList.map(projectHonor),
+              emotion_list: parsedHonors.emotionList.map(projectHonor),
+            },
+          }
+        : {}),
+      ...(avatarOutcome ? { avatar: avatarOutcome.avatar } : {}),
+    };
+
+    return {
+      group,
+      ...(avatarOutcome?.avatarImage ? { avatarImage: avatarOutcome.avatarImage } : {}),
+    };
+  }
+
+  async listGroupFiles(
+    scopeId: string,
+    opts: {
+      readonly folder_ref?: string;
+      readonly query?: string;
+      readonly include_system_info?: boolean;
+      readonly limit?: number;
+    } = {},
+  ): Promise<ChatGroupFilesDto> {
+    if (!/^[1-9]\d*$/u.test(scopeId)) {
+      throw new Error('仅群聊支持查询群文件');
+    }
+    if (!this.deps.onebot) {
+      throw new Error('当前 OneBot 连接不可用，无法查询群文件');
+    }
+    this.seedFromAwarenessIfNeeded(scopeId);
+    const archive = this.getArchive(scopeId);
+    const mapper = this.getMapper(scopeId);
+    const groupId = Number(scopeId);
+    const folderRef = opts.folder_ref?.trim();
+    const folderId = folderRef ? mapper.resolveFolderId(folderRef) : undefined;
+    if (folderRef && !folderId) {
+      throw new Error(`未知群文件夹句柄: ${folderRef}`);
+    }
+
+    const signal = AbortSignal.timeout(8_000);
+    const [rawListing, rawSysInfo] = await Promise.all([
+      folderId
+        ? this.deps.onebot.query('get_group_files_by_folder', { group_id: groupId, folder_id: folderId }, signal)
+        : this.deps.onebot.query('get_group_root_files', { group_id: groupId }, signal),
+      opts.include_system_info !== false
+        ? this.deps.onebot.query('get_group_file_system_info', { group_id: groupId }, signal).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
+
+    const listing = normalizeRawGroupFilesListing(rawListing);
+    const sysInfo = opts.include_system_info !== false ? normalizeRawGroupFileSystemInfo(rawSysInfo) : undefined;
+
+    mapper.registerSensitiveUserIds([
+      ...listing.folders.flatMap(f => (f.creatorId !== undefined ? [f.creatorId] : [])),
+      ...listing.files.flatMap(f => (f.uploaderId !== undefined ? [f.uploaderId] : [])),
+    ]);
+
+    const sanitize = (text: string) => mapper.sanitizeText(text, id => this.resolveName(scopeId, id));
+    const term = opts.query?.trim().toLowerCase() ?? '';
+    const limit = Math.max(1, Math.min(100, Math.trunc(opts.limit ?? 50)));
+
+    const folders: ChatGroupFolderDto[] = [];
+    for (const folder of listing.folders) {
+      const ref = mapper.toFolderRef(folder.folderId);
+      const creatorName = folder.creatorId !== undefined
+        ? sanitize(this.resolveName(scopeId, folder.creatorId, folder.creatorName))
+        : (folder.creatorName ? sanitize(folder.creatorName) : undefined);
+      const folderName = sanitize(folder.folderName);
+      if (term) {
+        const hay = `${ref} ${folderName} ${creatorName ?? ''}`.toLowerCase();
+        if (!hay.includes(term)) continue;
+      }
+      const createTime = formatEpochClock(folder.createTimeMs);
+      folders.push({
+        folder_ref: ref,
+        folder_name: folderName,
+        ...(createTime ? { create_time: createTime } : {}),
+        ...(folder.creatorId !== undefined ? { creator_user_ref: mapper.toUserRef(folder.creatorId) } : {}),
+        ...(creatorName ? { creator_name: creatorName } : {}),
+        ...(folder.totalFileCount !== undefined ? { total_file_count: folder.totalFileCount } : {}),
+      });
+      if (folders.length >= limit) break;
+    }
+
+    const files: ChatGroupFileDto[] = [];
+    for (const file of listing.files) {
+      const registered = this.registerAsset(archive, {
+        assetKey: `file:id:${file.fileId}`,
+        kind: 'file',
+        name: file.fileName,
+        senderUserId: file.uploaderId,
+        ts: file.uploadTimeMs ?? file.modifyTimeMs ?? Date.now(),
+        fileId: file.fileId,
+        ...(file.busid !== undefined ? { busid: file.busid } : {}),
+        ...(file.fileSize !== undefined ? { size: file.fileSize } : {}),
+      });
+      const uploaderName = file.uploaderId !== undefined
+        ? sanitize(this.resolveName(scopeId, file.uploaderId, file.uploaderName))
+        : (file.uploaderName ? sanitize(file.uploaderName) : undefined);
+      const fileName = sanitize(file.fileName);
+      if (term) {
+        const hay = `${registered.assetRef} ${fileName} ${uploaderName ?? ''}`.toLowerCase();
+        if (!hay.includes(term)) continue;
+      }
+      const uploadTime = formatEpochClock(file.uploadTimeMs);
+      const modifyTime = formatEpochClock(file.modifyTimeMs);
+      const deadTime = file.deadTimeMs !== undefined && file.deadTimeMs > 0 ? formatEpochClock(file.deadTimeMs) : undefined;
+      files.push({
+        asset_ref: registered.assetRef,
+        name: fileName,
+        ...(file.fileSize !== undefined ? { size_bytes: file.fileSize } : {}),
+        ...(uploadTime ? { upload_time: uploadTime } : {}),
+        ...(modifyTime ? { modify_time: modifyTime } : {}),
+        ...(deadTime ? { dead_time: deadTime } : {}),
+        ...(file.downloadTimes !== undefined ? { download_times: file.downloadTimes } : {}),
+        ...(file.uploaderId !== undefined ? { uploader_user_ref: mapper.toUserRef(file.uploaderId) } : {}),
+        ...(uploaderName ? { uploader_name: uploaderName } : {}),
+        ...(registered.workspacePath ? { cached_workspace_path: registered.workspacePath } : {}),
+      });
+      if (files.length >= limit) break;
+    }
+
+    return {
+      ...(folderRef ? { folder_ref: folderRef } : {}),
+      ...(sysInfo
+        ? {
+            system_info: {
+              ...(sysInfo.fileCount !== undefined ? { file_count: sysInfo.fileCount } : {}),
+              ...(sysInfo.limitCount !== undefined ? { limit_count: sysInfo.limitCount } : {}),
+              ...(sysInfo.usedSpaceBytes !== undefined ? { used_space_bytes: sysInfo.usedSpaceBytes } : {}),
+              ...(sysInfo.totalSpaceBytes !== undefined ? { total_space_bytes: sysInfo.totalSpaceBytes } : {}),
+            },
+          }
+        : {}),
+      folder_count: folders.length,
+      file_count: files.length,
+      folders,
+      files,
     };
   }
 }

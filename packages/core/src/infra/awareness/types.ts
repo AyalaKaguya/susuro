@@ -5,6 +5,13 @@ export interface MemberProfile {
   readonly nickname?: string;
   readonly card?: string;
   readonly role?: QQSenderRole;
+  readonly sex?: string;
+  readonly age?: number;
+  readonly area?: string;
+  readonly level?: string;
+  readonly title?: string;
+  readonly joinTime?: number;
+  readonly lastSentTime?: number;
   readonly lastActiveAt?: number;
 }
 
@@ -12,6 +19,10 @@ export interface GroupRoster {
   readonly groupId: string;
   readonly groupName?: string;
   readonly memberCount?: number;
+  readonly maxMemberCount?: number;
+  readonly groupMemo?: string;
+  readonly groupCreateTime?: number;
+  readonly groupLevel?: number;
   readonly members: ReadonlyMap<number, MemberProfile>;
   readonly updatedAt: number;
 }

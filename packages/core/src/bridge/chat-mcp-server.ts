@@ -325,6 +325,53 @@ const PERSON_PROFILE_TOOL: ToolDefinition = {
   },
 };
 
+const MEMBER_PROFILE_TOOL: ToolDefinition = {
+  name: 'get_chat_member_profile',
+  description: '查询当前群聊或私聊成员的实时 QQ 资料与头像：包括头像图像、所在地区/位置（若对方公开）、昵称、群名片、性别、年龄、生日、个性签名、QQ 等级、群内等级、群头衔、入群/最后发言时间与禁言状态。省略 user_ref 时查询当前发言者。',
+  annotations: READ_ONLY_ANNOTATIONS,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      user_ref: { type: 'string', description: '成员句柄，如 u1 或 bot；省略时查当前发言者' },
+      include_avatar: { type: 'boolean', description: '是否拉取并附带成员头像图像，默认 true', default: true },
+      no_cache: { type: 'boolean', description: '是否跳过缓存强制刷新，默认 false', default: false },
+    },
+    additionalProperties: false,
+  },
+};
+
+const GROUP_INFO_TOOL: ToolDefinition = {
+  name: 'get_chat_group_info',
+  description: '查询当前群聊本身的实时信息，包括群名称、成员数与容量上限、群简介、群等级、建群时间、全员禁言状态、群主/管理员句柄、近期群公告，以及可选的群荣誉与群头像。',
+  annotations: READ_ONLY_ANNOTATIONS,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      include_avatar: { type: 'boolean', description: '是否拉取并附带群头像图像，默认 false', default: false },
+      include_notices: { type: 'boolean', description: '是否包含群公告，默认 true', default: true },
+      include_honors: { type: 'boolean', description: '是否包含群荣誉榜单（龙王/群聊之火等），默认 false', default: false },
+      no_cache: { type: 'boolean', description: '是否跳过缓存强制刷新，默认 false', default: false },
+    },
+    additionalProperties: false,
+  },
+};
+
+const GROUP_FILES_TOOL: ToolDefinition = {
+  name: 'list_group_files',
+  description: '浏览当前群聊的群文件系统容量、子文件夹与群文件列表，返回不透明 folder_ref 与 asset_ref；随后可用 folder_ref 继续进入子文件夹，或用 read_chat_asset / send_file 读取或转发对应文件。',
+  annotations: READ_ONLY_ANNOTATIONS,
+  inputSchema: {
+    type: 'object',
+    properties: {
+      folder_ref: { type: 'string', description: '可选，通过本工具返回的子文件夹句柄（如 f1），省略时列出群文件根目录' },
+      query: { type: 'string', description: '可选，按文件/文件夹名或上传者称呼筛选' },
+      include_system_info: { type: 'boolean', description: '是否返回群文件总容量与文件总数统计，默认 true', default: true },
+      limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+    },
+    additionalProperties: false,
+  },
+};
+
 const SCHEDULED_TASK_TOOLS: readonly ToolDefinition[] = [
   {
     name: 'list_scheduled_tasks',
@@ -1259,6 +1306,13 @@ export class ChatMcpServer {
     return perms ? !perms.isBlocked && perms.chatCapabilities.memoryAccess : true;
   }
 
+  private canUseMemberInfoTools(session: SessionState): boolean {
+    const perms = this.resolveSessionPermissions(session);
+    return perms
+      ? !perms.isBlocked && perms.role !== 'stranger' && perms.chatCapabilities.memoryAccess
+      : true;
+  }
+
   private canUseScheduledTasks(session: SessionState): boolean {
     const perms = this.resolveSessionPermissions(session);
     return perms ? !perms.isBlocked && perms.chatCapabilities.scheduledTasks : true;
@@ -1378,6 +1432,8 @@ export class ChatMcpServer {
           return false;
         })
       : [];
+    const allowMemberInfo = this.canUseMemberInfoTools(session);
+    const isGroupScope = /^[1-9]\d*$/u.test(session.scopeId);
     return [
       ...baseTools,
       ...(allowRichOutbound && this.callbacks.sendVoice && this.callbacks.canSendVoice?.(session.scopeId) ? [VOICE_REPLY_TOOL] : []),
@@ -1387,6 +1443,8 @@ export class ChatMcpServer {
       ...(this.canGenerateImage(session) ? [GENERATE_IMAGE_TOOL] : []),
       ...(allowMemory && this.canRecallMemory(session.scopeId) ? [RECALL_MEMORY_TOOL] : []),
       ...(allowMemory && this.personMemoryHooks(session.scopeId) ? [PERSON_PROFILE_TOOL] : []),
+      ...(allowMemberInfo ? [MEMBER_PROFILE_TOOL] : []),
+      ...(allowMemberInfo && isGroupScope ? [GROUP_INFO_TOOL, GROUP_FILES_TOOL] : []),
       ...scheduled,
       ...admin,
     ];
@@ -2056,6 +2114,85 @@ export class ChatMcpServer {
           limit: typeof args.limit === 'number' ? args.limit : undefined,
         }, this.personMemoryHooks(scopeId)?.listPersonIdentityHints(scopeId));
         return [{ type: 'text', text: JSON.stringify({ count: members.length, members }, null, 2) }];
+      }
+
+      case 'get_chat_member_profile': {
+        if (!this.canUseMemberInfoTools(session)) {
+          throw new Error('当前权限等级未开放群聊成员资料查询');
+        }
+        if (Object.keys(args).some(key => !['user_ref', 'include_avatar', 'no_cache'].includes(key))) {
+          throw new Error('get_chat_member_profile 参数包含未支持字段');
+        }
+        if (args.include_avatar !== undefined && typeof args.include_avatar !== 'boolean') {
+          throw new Error('include_avatar 须为布尔值');
+        }
+        if (args.no_cache !== undefined && typeof args.no_cache !== 'boolean') {
+          throw new Error('no_cache 须为布尔值');
+        }
+        const res = await this.contextStore.getMemberProfile(scopeId, {
+          user_ref: asStr(args.user_ref),
+          actorUserId: session.actor?.userId,
+          include_avatar: args.include_avatar !== false,
+          no_cache: args.no_cache === true,
+          cache_in_workspace: this.canReadWorkspace(session),
+        });
+        const blocks: ToolContentBlock[] = [{ type: 'text', text: JSON.stringify(res.profile, null, 2) }];
+        if (res.avatarImage) {
+          blocks.push({ type: 'image', data: res.avatarImage.data, mimeType: res.avatarImage.mimeType });
+        }
+        return blocks;
+      }
+
+      case 'get_chat_group_info': {
+        if (!this.canUseMemberInfoTools(session)) {
+          throw new Error('当前权限等级未开放群信息查询');
+        }
+        if (!/^[1-9]\d*$/u.test(scopeId)) {
+          throw new Error('get_chat_group_info 仅支持在群聊中使用');
+        }
+        if (Object.keys(args).some(key => !['include_avatar', 'include_notices', 'include_honors', 'no_cache'].includes(key))) {
+          throw new Error('get_chat_group_info 参数包含未支持字段');
+        }
+        for (const key of ['include_avatar', 'include_notices', 'include_honors', 'no_cache'] as const) {
+          if (args[key] !== undefined && typeof args[key] !== 'boolean') {
+            throw new Error(`${key} 须为布尔值`);
+          }
+        }
+        const res = await this.contextStore.getGroupInfo(scopeId, {
+          include_avatar: args.include_avatar === true,
+          include_notices: args.include_notices !== false,
+          include_honors: args.include_honors === true,
+          no_cache: args.no_cache === true,
+          cache_in_workspace: this.canReadWorkspace(session),
+        });
+        const blocks: ToolContentBlock[] = [{ type: 'text', text: JSON.stringify(res.group, null, 2) }];
+        if (res.avatarImage) {
+          blocks.push({ type: 'image', data: res.avatarImage.data, mimeType: res.avatarImage.mimeType });
+        }
+        return blocks;
+      }
+
+      case 'list_group_files': {
+        if (!this.canUseMemberInfoTools(session)) {
+          throw new Error('当前权限等级未开放群文件查询');
+        }
+        if (!/^[1-9]\d*$/u.test(scopeId)) {
+          throw new Error('list_group_files 仅支持在群聊中使用');
+        }
+        if (Object.keys(args).some(key => !['folder_ref', 'query', 'include_system_info', 'limit'].includes(key))) {
+          throw new Error('list_group_files 参数包含未支持字段');
+        }
+        if (args.include_system_info !== undefined && typeof args.include_system_info !== 'boolean') {
+          throw new Error('include_system_info 须为布尔值');
+        }
+        const limit = integerOption(args.limit, 'limit', 1, 100);
+        const res = await this.contextStore.listGroupFiles(scopeId, {
+          folder_ref: asStr(args.folder_ref),
+          query: asStr(args.query),
+          include_system_info: args.include_system_info !== false,
+          limit,
+        });
+        return [{ type: 'text', text: JSON.stringify(res, null, 2) }];
       }
 
       case 'list_chat_assets': {

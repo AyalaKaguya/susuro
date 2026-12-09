@@ -1,7 +1,19 @@
 import type { OneBotQueryAction } from '../../onebot/client.js';
 import type { QQInbound, QQSenderInfo, QQSenderRole, RecordData } from '../../onebot/protocol.js';
-import { asRecord, positiveId } from '../../onebot/protocol.js';
+import { asRecord, numericId, positiveId } from '../../onebot/protocol.js';
 import type { GroupRoster, MemberProfile } from './types.js';
+
+function cleanStr(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : undefined;
+}
+
+function toEpochMs(value: unknown): number | undefined {
+  const n = numericId(value);
+  if (n === undefined || n <= 0) return undefined;
+  return n < 1_000_000_000_000 ? n * 1000 : n;
+}
 
 export interface RosterQueryClient {
   query<T = unknown>(action: OneBotQueryAction, params?: RecordData, signal?: AbortSignal): Promise<T | undefined>;
@@ -20,6 +32,10 @@ export class GroupRosterCache {
   private readonly rosters = new Map<string, {
     groupName?: string;
     memberCount?: number;
+    maxMemberCount?: number;
+    groupMemo?: string;
+    groupCreateTime?: number;
+    groupLevel?: number;
     members: Map<number, MemberProfile>;
     updatedAt: number;
   }>();
@@ -45,6 +61,7 @@ export class GroupRosterCache {
     const prev = entry.members.get(userId);
     const nextActive = prev?.lastActiveAt !== undefined ? Math.max(prev.lastActiveAt, ts) : ts;
     entry.members.set(userId, {
+      ...prev,
       userId,
       nickname: sender?.nickname ?? prev?.nickname,
       card: sender?.card ?? prev?.card,
@@ -60,6 +77,10 @@ export class GroupRosterCache {
       groupId,
       groupName: entry.groupName,
       memberCount: entry.memberCount,
+      maxMemberCount: entry.maxMemberCount,
+      groupMemo: entry.groupMemo,
+      groupCreateTime: entry.groupCreateTime,
+      groupLevel: entry.groupLevel,
       members: entry.members,
       updatedAt: entry.updatedAt,
     };
@@ -129,9 +150,20 @@ export class GroupRosterCache {
       if (typeof info.group_name === 'string' && info.group_name.trim()) {
         entry.groupName = info.group_name.trim().slice(0, 80);
       }
-      if (typeof info.member_count === 'number' && Number.isSafeInteger(info.member_count)) {
-        entry.memberCount = info.member_count;
+      const memberCount = numericId(info.member_count);
+      if (memberCount !== undefined && memberCount >= 0) {
+        entry.memberCount = memberCount;
       }
+      const maxMemberCount = numericId(info.max_member_count);
+      if (maxMemberCount !== undefined && maxMemberCount >= 0) {
+        entry.maxMemberCount = maxMemberCount;
+      }
+      const memo = cleanStr(info.group_memo, 500);
+      if (memo) entry.groupMemo = memo;
+      const createTime = toEpochMs(info.group_create_time);
+      if (createTime !== undefined) entry.groupCreateTime = createTime;
+      const groupLevel = numericId(info.group_level);
+      if (groupLevel !== undefined && groupLevel >= 0) entry.groupLevel = groupLevel;
     }
 
     if (Array.isArray(rawMembers)) {
@@ -143,17 +175,30 @@ export class GroupRosterCache {
         const role = rec?.role === 'owner' || rec?.role === 'admin' || rec?.role === 'member'
           ? rec.role
           : prev?.role;
-        const nickname = typeof rec?.nickname === 'string' && rec.nickname.trim()
-          ? rec.nickname.trim().slice(0, 64)
-          : prev?.nickname;
-        const card = typeof rec?.card === 'string' && rec.card.trim()
-          ? rec.card.trim().slice(0, 64)
-          : prev?.card;
+        const nickname = cleanStr(rec?.nickname, 64) ?? prev?.nickname;
+        const card = cleanStr(rec?.card, 64) ?? prev?.card;
+        const sex = cleanStr(rec?.sex, 16) ?? prev?.sex;
+        const rawAge = numericId(rec?.age);
+        const age = rawAge !== undefined && rawAge > 0 && rawAge < 200 ? rawAge : prev?.age;
+        const area = cleanStr(rec?.area, 128) ?? prev?.area;
+        const level = rec?.level !== undefined && rec?.level !== null && String(rec.level).trim()
+          ? String(rec.level).trim().slice(0, 32)
+          : prev?.level;
+        const title = cleanStr(rec?.title, 64) ?? prev?.title;
+        const joinTime = toEpochMs(rec?.join_time) ?? prev?.joinTime;
+        const lastSentTime = toEpochMs(rec?.last_sent_time) ?? prev?.lastSentTime;
         entry.members.set(uid, {
           userId: uid,
           nickname,
           card,
           role,
+          sex,
+          age,
+          area,
+          level,
+          title,
+          joinTime,
+          lastSentTime,
           lastActiveAt: prev?.lastActiveAt,
         });
       }

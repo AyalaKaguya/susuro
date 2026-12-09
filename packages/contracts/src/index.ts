@@ -363,6 +363,123 @@ export interface GroupTestMessageResponse {
   };
 }
 
+export interface GroupMemberLocation {
+  readonly display: string;
+  readonly country?: string;
+  readonly province?: string;
+  readonly city?: string;
+  readonly area?: string;
+  readonly hometown?: string;
+}
+
+export interface GroupMemberProfileDetail {
+  readonly scopeId: string;
+  readonly scopeType: 'group' | 'private';
+  readonly userId: number;
+  readonly displayName: string;
+  readonly nickname: string | null;
+  readonly card: string | null;
+  readonly role: string;
+  readonly permissionRole: string;
+  readonly isBot: boolean;
+  readonly sex?: string;
+  readonly age?: number;
+  readonly birthday?: string;
+  readonly signature?: string;
+  readonly qqLevel?: number;
+  readonly groupLevel?: string;
+  readonly title?: string;
+  readonly titleExpireAt?: number;
+  readonly joinTime?: number;
+  readonly lastSentTime?: number;
+  readonly shutUpUntil?: number;
+  readonly isActive5m: boolean;
+  readonly lastActiveAt: number | null;
+  readonly messageCountRecent: number;
+  readonly location: GroupMemberLocation | null;
+  readonly avatarEndpoint: string;
+}
+
+export interface GroupNoticeItem {
+  readonly noticeId?: string;
+  readonly senderId?: number;
+  readonly senderName?: string;
+  readonly publishTime?: number;
+  readonly text: string;
+  readonly imageCount: number;
+  readonly pinned?: boolean;
+}
+
+export interface GroupHonorMember {
+  readonly userId: number;
+  readonly displayName: string;
+  readonly description?: string;
+  readonly dayCount?: number;
+}
+
+export interface GroupHonorSummary {
+  readonly currentTalkative?: GroupHonorMember;
+  readonly talkativeList: readonly GroupHonorMember[];
+  readonly performerList: readonly GroupHonorMember[];
+  readonly legendList: readonly GroupHonorMember[];
+  readonly strongNewbieList: readonly GroupHonorMember[];
+  readonly emotionList: readonly GroupHonorMember[];
+}
+
+export interface GroupInfoDetail {
+  readonly scopeId: string;
+  readonly groupName: string | null;
+  readonly memberCount: number;
+  readonly maxMemberCount?: number;
+  readonly groupMemo?: string;
+  readonly groupCreateTime?: number;
+  readonly groupLevel?: number;
+  readonly allShut?: boolean;
+  readonly owner?: { readonly userId: number; readonly displayName: string };
+  readonly admins: readonly { readonly userId: number; readonly displayName: string }[];
+  readonly notices: readonly GroupNoticeItem[];
+  readonly honors?: GroupHonorSummary;
+  readonly avatarEndpoint: string;
+  readonly rosterUpdatedAt: number | null;
+}
+
+export interface GroupFileSystemInfo {
+  readonly fileCount?: number;
+  readonly limitCount?: number;
+  readonly usedSpaceBytes?: number;
+  readonly totalSpaceBytes?: number;
+}
+
+export interface GroupFolderItem {
+  readonly folderId: string;
+  readonly folderName: string;
+  readonly createTime?: number;
+  readonly creatorId?: number;
+  readonly creatorName?: string;
+  readonly totalFileCount?: number;
+}
+
+export interface GroupFileItem {
+  readonly fileId: string;
+  readonly fileName: string;
+  readonly busid?: number;
+  readonly fileSize?: number;
+  readonly uploadTime?: number;
+  readonly modifyTime?: number;
+  readonly deadTime?: number;
+  readonly downloadTimes?: number;
+  readonly uploaderId?: number;
+  readonly uploaderName?: string;
+}
+
+export interface GroupFilesResponse {
+  readonly scopeId: string;
+  readonly folderId: string | null;
+  readonly systemInfo?: GroupFileSystemInfo;
+  readonly folders: readonly GroupFolderItem[];
+  readonly files: readonly GroupFileItem[];
+}
+
 export interface ChatCapabilitiesRow {
   readonly richOutbound: boolean;
   readonly memoryAccess: boolean;

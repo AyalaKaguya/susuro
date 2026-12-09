@@ -47,6 +47,7 @@ export class OpaqueIdMapper {
   private users = new BoundedBiMap<string, string>(5000);
   private readonly messages: BoundedBiMap<string, string>;
   private readonly assets = new BoundedBiMap<string, string>(1000);
+  private readonly folders = new BoundedBiMap<string, string>(500);
   private readonly sensitiveUsers = new Set<string>();
   private readonly sensitiveGroups = new Set<string>();
   private readonly sensitiveMessages = new Set<string>();
@@ -54,6 +55,7 @@ export class OpaqueIdMapper {
   private userSeq = 0;
   private msgSeq = 0;
   private assetSeq = 0;
+  private folderSeq = 0;
 
   constructor(
     readonly scopeId: string,
@@ -156,6 +158,19 @@ export class OpaqueIdMapper {
     return this.assets.getByValue(ref.trim());
   }
 
+  toFolderRef(folderId: string): string {
+    const clean = folderId.trim();
+    const existing = this.folders.getByKey(clean);
+    if (existing) return existing;
+    const ref = `f${++this.folderSeq}`;
+    this.folders.set(clean, ref);
+    return ref;
+  }
+
+  resolveFolderId(ref: string): string | undefined {
+    return this.folders.getByValue(ref.trim());
+  }
+
   describeScopeLabel(): string {
     return this.scopeId.startsWith('private:') ? '当前私聊' : '当前群聊';
   }
@@ -190,9 +205,10 @@ export class OpaqueIdMapper {
     out = out.replace(/(?<!\d)-?\d+(?!\d)/gu, (id, offset: number, source: string) => {
       const digits = id.replace(/^-/u, '');
       if (digits.length < MIN_BARE_ID_DIGITS) return id;
-      if (id === digits && /[uma]/u.test(source[offset - 1] ?? '') && (
+      if (id === digits && /[umaf]/u.test(source[offset - 1] ?? '') && (
         this.resolveMessageId(source.slice(offset - 1, offset + id.length)) !== undefined
         || this.resolveAssetKey(source.slice(offset - 1, offset + id.length)) !== undefined
+        || this.resolveFolderId(source.slice(offset - 1, offset + id.length)) !== undefined
         || this.users.getByValue(source.slice(offset - 1, offset + id.length)) !== undefined
       )) return id;
       const sign = id === digits ? '' : '-';

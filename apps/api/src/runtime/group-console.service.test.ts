@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { AwarenessEngine, ConfigService, PermissionEngine } from '@susuro/core';
+import type { OneBotClient, OneBotQueryAction, RecordData } from '@susuro/core';
+import { GroupConsoleService } from './group-console.service.js';
+import type { SusuroRuntimeService } from './susuro-runtime.service.js';
+
+const TINY_JPEG = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 217]);
+const TINY_PNG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]);
+
+test('GroupConsoleService serves group info, member profile, avatars, and group files', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-group-console-'));
+  const originalFetch = globalThis.fetch;
+  let connected = true;
+
+  globalThis.fetch = (async input => {
+    const url = String(input);
+    if (url.includes('p.qlogo.cn/gh/100000001')) {
+      return new Response(TINY_PNG, { status: 200, headers: { 'content-type': 'image/png' } });
+    }
+    if (url.includes('qlogo.cn')) {
+      return new Response(TINY_JPEG, { status: 200, headers: { 'content-type': 'image/jpeg' } });
+    }
+    if (url === 'https://dl.qq.com/report.txt') {
+      return new Response('group file body', { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const configService = new ConfigService({
+      baseDir: dir,
+      configPath: path.join(dir, 'missing.toml'),
+      env: {
+        ONEBOT_URL: 'ws://127.0.0.1:3001/',
+        QQ_BOT_ID: '100000005',
+        QQ_GROUP_IDS: '100000001',
+        QQ_PRIVATE_ENABLED: '1',
+      },
+    });
+    const tSec = Math.floor(Date.UTC(2026, 11, 8, 12, 0, 0) / 1000);
+    const onebot = {
+      async query(action: OneBotQueryAction, params: RecordData = {}) {
+        switch (action) {
+          case 'get_group_info':
+            return { group_id: 100000001, group_name: '运维研发群', member_count: 42, max_member_count: 500 };
+          case 'get_group_detail_info':
+            return { group_id: 100000001, group_name: '运维研发群', group_memo: '值班群', group_all_shut: false };
+          case 'get_group_member_list':
+            return [
+              { user_id: 20001, nickname: '张三', card: '张三Dev', role: 'member' },
+              { user_id: 20003, nickname: '王五', role: 'owner' },
+            ];
+          case '_get_group_notice':
+            return [{ notice_id: 'n-1', sender_id: 20003, publish_time: tSec, message: { text: '注意发布窗口' }, pinned: 1 }];
+          case 'get_group_honor_info':
+            return { current_talkative: { user_id: 20001, nickname: '张三', day_count: 3 } };
+          case 'get_group_member_info':
+            if (Number(params.user_id) === 20001) {
+              return { group_id: 100000001, user_id: 20001, nickname: '张三', card: '张三Dev', role: 'member', area: '0-0-0', level: '9' };
+            }
+            return undefined;
+          case 'get_stranger_info':
+            if (Number(params.user_id) === 20001) {
+              return { user_id: 20001, nickname: '张三', province: '浙江', city: '杭州', qqLevel: 55, longNick: 'Stay sharp' };
+            }
+            return undefined;
+          case 'get_group_file_system_info':
+            return { file_count: 6, limit_count: 100, used_space: 2048, total_space: 1024 * 1024 };
+          case 'get_group_root_files':
+            return {
+              folders: [{ folder_id: 'f-root', folder_name: '周报' }],
+              files: [{ file_id: 'file-1', file_name: 'report.txt', busid: 102, file_size: 15, uploader: 20001 }],
+            };
+          case 'get_group_files_by_folder':
+            assert.equal(params.folder_id, 'f-root');
+            return {
+              folders: [],
+              files: [{ file_id: 'file-sub-1', file_name: 'week1.txt', busid: 102, file_size: 100, uploader: 20003 }],
+            };
+          case 'get_group_file_url':
+            if (params.file_id === 'file-1') return { url: 'https://dl.qq.com/report.txt' };
+            return undefined;
+          default:
+            return undefined;
+        }
+      },
+    };
+    const awareness = new AwarenessEngine(configService, onebot as unknown as OneBotClient);
+    const permission = new PermissionEngine(configService);
+    const runtime = {
+      configService,
+      awareness,
+      permission,
+      onebot,
+      isOneBotConnected: () => connected,
+    } as unknown as SusuroRuntimeService;
+    const service = new GroupConsoleService(runtime);
+
+    const info = await service.getGroupInfo('100000001', { includeHonors: true });
+    assert.equal(info.groupName, '运维研发群');
+    assert.equal(info.owner?.userId, 20003);
+    assert.equal(info.notices.length, 1);
+    assert.equal(info.honors?.currentTalkative?.dayCount, 3);
+    assert.equal(info.avatarEndpoint, '/api/groups/100000001/avatar');
+
+    const groupAvatar = await service.getGroupAvatar('100000001');
+    assert.equal(groupAvatar.mimeType, 'image/png');
+    assert.deepEqual(groupAvatar.bytes, TINY_PNG);
+
+    const profile = await service.getMemberProfile('100000001', '20001');
+    assert.equal(profile.displayName, '张三Dev');
+    assert.equal(profile.qqLevel, 55);
+    assert.equal(profile.signature, 'Stay sharp');
+    assert.equal(profile.location?.display, '浙江 · 杭州');
+
+    const memberAvatar = await service.getMemberAvatar('100000001', '20001');
+    assert.equal(memberAvatar.mimeType, 'image/jpeg');
+    assert.deepEqual(memberAvatar.bytes, TINY_JPEG);
+
+    const rootFiles = await service.listGroupFiles('100000001');
+    assert.equal(rootFiles.systemInfo?.fileCount, 6);
+    assert.equal(rootFiles.folders[0]?.folderId, 'f-root');
+    assert.equal(rootFiles.files[0]?.uploaderName, '张三Dev');
+
+    const subFiles = await service.listGroupFiles('100000001', { folderId: 'f-root' });
+    assert.equal(subFiles.files[0]?.fileName, 'week1.txt');
+
+    const downloaded = await service.downloadGroupFile('100000001', 'file-1', { busid: 102, name: '../report.txt' });
+    assert.equal(downloaded.fileName, 'report.txt');
+    assert.equal(downloaded.bytes.toString('utf8'), 'group file body');
+
+    // Validation & isolation checks
+    await assert.rejects(service.getGroupInfo('999999999'), NotFoundException);
+    await assert.rejects(service.getMemberProfile('100000001', 'abc'), BadRequestException);
+    await assert.rejects(service.getMemberProfile('private:20001', '20002'), NotFoundException);
+    connected = false;
+    await assert.rejects(service.listGroupFiles('100000001'), BadRequestException);
+    await permission.audit.flush();
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

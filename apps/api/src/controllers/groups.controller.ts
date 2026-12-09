@@ -30,6 +30,89 @@ export class GroupsController {
     return await this.groups.listGroups();
   }
 
+  @Get(':scopeId/info')
+  async getGroupInfo(
+    @Param('scopeId') scopeId: string,
+    @Query('includeNotices') includeNotices?: string,
+    @Query('includeHonors') includeHonors?: string,
+    @Query('noCache') noCache?: string,
+  ) {
+    return await this.groups.getGroupInfo(scopeId, {
+      includeNotices: includeNotices !== '0' && includeNotices !== 'false',
+      includeHonors: includeHonors === '1' || includeHonors === 'true',
+      noCache: noCache === '1' || noCache === 'true',
+    });
+  }
+
+  @Get(':scopeId/avatar')
+  async getGroupAvatar(@Param('scopeId') scopeId: string, @Res() response: Response) {
+    const avatar = await this.groups.getGroupAvatar(scopeId);
+    response.setHeader('Content-Type', avatar.mimeType);
+    response.setHeader('Cache-Control', 'private, max-age=300');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.send(avatar.bytes);
+  }
+
+  @Get(':scopeId/members/:userId/profile')
+  async getMemberProfile(
+    @Param('scopeId') scopeId: string,
+    @Param('userId') userId: string,
+    @Query('noCache') noCache?: string,
+  ) {
+    return await this.groups.getMemberProfile(scopeId, userId, {
+      noCache: noCache === '1' || noCache === 'true',
+    });
+  }
+
+  @Get(':scopeId/members/:userId/avatar')
+  async getMemberAvatar(
+    @Param('scopeId') scopeId: string,
+    @Param('userId') userId: string,
+    @Res() response: Response,
+  ) {
+    const avatar = await this.groups.getMemberAvatar(scopeId, userId);
+    response.setHeader('Content-Type', avatar.mimeType);
+    response.setHeader('Cache-Control', 'private, max-age=300');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.send(avatar.bytes);
+  }
+
+  @Get(':scopeId/files')
+  async listGroupFiles(
+    @Param('scopeId') scopeId: string,
+    @Query('folderId') folderId?: string,
+    @Query('includeSystemInfo') includeSystemInfo?: string,
+  ) {
+    return await this.groups.listGroupFiles(scopeId, {
+      folderId,
+      includeSystemInfo: includeSystemInfo !== '0' && includeSystemInfo !== 'false',
+    });
+  }
+
+  @Get(':scopeId/files/:fileId/download')
+  async downloadGroupFile(
+    @Param('scopeId') scopeId: string,
+    @Param('fileId') fileId: string,
+    @Res() response: Response,
+    @Query('busid') busid?: string,
+    @Query('name') name?: string,
+  ) {
+    const parsedBusid = busid !== undefined && busid !== '' ? Number(busid) : undefined;
+    const downloaded = await this.groups.downloadGroupFile(scopeId, fileId, {
+      busid: parsedBusid !== undefined && Number.isSafeInteger(parsedBusid) ? parsedBusid : undefined,
+      name,
+    });
+    const asciiFallback = downloaded.fileName.replace(/[^\x20-\x7e]+/gu, '_').replace(/["\\]/gu, '_') || 'group-file.bin';
+    response.setHeader('Content-Type', downloaded.mimeType);
+    response.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(downloaded.fileName)}`,
+    );
+    response.setHeader('Cache-Control', 'private, no-store');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.send(downloaded.bytes);
+  }
+
   @Get(':scopeId')
   getGroup(
     @Param('scopeId') scopeId: string,

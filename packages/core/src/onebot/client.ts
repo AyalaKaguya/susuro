@@ -11,9 +11,13 @@ type Role = 'universal' | 'api' | 'event';
 
 export type OneBotQueryAction =
   | 'get_group_info'
+  | 'get_group_detail_info'
   | 'get_group_list'
   | 'get_group_member_list'
   | 'get_group_member_info'
+  | 'get_stranger_info'
+  | '_get_group_notice'
+  | 'get_group_honor_info'
   | 'get_group_msg_history'
   | 'get_friend_msg_history'
   | 'get_friend_list'
@@ -24,7 +28,9 @@ export type OneBotQueryAction =
   | 'get_record'
   | 'get_file'
   | 'get_group_file_url'
-  | 'get_group_root_files';
+  | 'get_group_file_system_info'
+  | 'get_group_root_files'
+  | 'get_group_files_by_folder';
 
 export interface QQObservedFileUpload {
   readonly groupId: string;
@@ -104,9 +110,13 @@ const supportedActions: ReadonlySet<QQAction['action']> = new Set([
 ]);
 const supportedQueries: ReadonlySet<OneBotQueryAction> = new Set([
   'get_group_info',
+  'get_group_detail_info',
   'get_group_list',
   'get_group_member_list',
   'get_group_member_info',
+  'get_stranger_info',
+  '_get_group_notice',
+  'get_group_honor_info',
   'get_group_msg_history',
   'get_friend_msg_history',
   'get_friend_list',
@@ -117,7 +127,9 @@ const supportedQueries: ReadonlySet<OneBotQueryAction> = new Set([
   'get_record',
   'get_file',
   'get_group_file_url',
+  'get_group_file_system_info',
   'get_group_root_files',
+  'get_group_files_by_folder',
 ]);
 
 /**
