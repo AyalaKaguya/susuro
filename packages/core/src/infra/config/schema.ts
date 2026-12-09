@@ -385,7 +385,12 @@ const GroupOverrideTomlSchema = z.object({
   awareness: AwarenessTomlSchema.optional(),
   humanlike: HumanlikeTomlSchema.optional(),
   permissions: PermissionsTomlSchema.omit({ audit_enabled: true, audit_dir: true }).optional(),
-  sandbox: SandboxTomlSchema.omit({ root_dir: true }).optional(),
+  sandbox: SandboxTomlSchema.omit({
+    root_dir: true,
+    cleanup_enabled: true,
+    file_retention_days: true,
+    cleanup_interval_days: true,
+  }).optional(),
   firewall: FirewallTomlSchema.optional(),
   acp: AcpGroupModelTomlSchema.extend({
     allowed_tools: z.array(z.string().min(1)).optional(),

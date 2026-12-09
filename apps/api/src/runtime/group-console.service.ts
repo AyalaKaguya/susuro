@@ -555,6 +555,10 @@ export class GroupConsoleService {
       ]);
       const memberRec = asRecord(rawMember);
       const strangerRec = asRecord(rawStranger);
+      const reportedGroup = positiveId(memberRec?.group_id);
+      if (groupId !== undefined && reportedGroup !== undefined && reportedGroup !== groupId) {
+        throw new NotFoundException('成员不属于当前群聊');
+      }
       if (scopeType === 'group' && !memberRec && !rosterMember && !statItem && userId !== cfg.qq.botId) {
         throw new NotFoundException('未在当前群聊中找到该成员');
       }
@@ -624,6 +628,21 @@ export class GroupConsoleService {
     };
   }
 
+  private async isListedGroupFile(groupId: number, fileId: string, signal: AbortSignal): Promise<boolean> {
+    const folders = new Set<string | undefined>([undefined]);
+    for (const folderId of folders) {
+      if (signal.aborted) return false;
+      const rawListing = await (folderId === undefined
+        ? this.runtime.onebot.query('get_group_root_files', { group_id: groupId }, signal)
+        : this.runtime.onebot.query('get_group_files_by_folder', { group_id: groupId, folder_id: folderId }, signal)
+      ).catch(() => undefined);
+      const listing = normalizeRawGroupFilesListing(rawListing);
+      if (listing.files.some(file => file.fileId === fileId)) return true;
+      for (const folder of listing.folders) folders.add(folder.folderId);
+    }
+    return false;
+  }
+
   async downloadGroupFile(
     scopeId: string,
     rawFileId: string,
@@ -651,6 +670,9 @@ export class GroupConsoleService {
     let fallbackName = opts.name;
 
     if (!url) {
+      if (!await this.isListedGroupFile(groupId, fileId, signal)) {
+        throw new NotFoundException('未在当前群聊中找到该文件');
+      }
       const fileRes = asRecord(
         await this.runtime.onebot.query('get_file', { file_id: fileId }, signal).catch(() => undefined),
       );
@@ -674,7 +696,7 @@ export class GroupConsoleService {
       throw new NotFoundException('群文件下载链接不可用');
     }
     try {
-      const { buffer, contentType } = await downloadQqBoundedBytes(url, MAX_GROUP_FILE_DOWNLOAD_BYTES, 15_000, false);
+      const { buffer, contentType } = await downloadQqBoundedBytes(url, MAX_GROUP_FILE_DOWNLOAD_BYTES, 15_000, true);
       const fileName = sanitizeFilenameSegment(fallbackName ?? fileId, 'group-file.bin');
       const mimeType = contentType?.split(';')[0]?.trim() || guessDownloadMime(fileName);
       return { bytes: buffer, mimeType, fileName };

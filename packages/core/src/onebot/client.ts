@@ -408,7 +408,7 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
     const params = action.params;
     if (peer) {
       const user = positiveId(peer);
-      if (!this.config.privateEnabled || !user || !('user_id' in params) || 'group_id' in params || params.user_id !== user) {
+      if (!this.config.privateEnabled || !user || 'group_id' in params || ('user_id' in params && params.user_id !== user)) {
         throw new Error('OneBot private conversation is unavailable');
       }
     } else if (

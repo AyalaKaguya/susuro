@@ -1312,30 +1312,37 @@ export class ConversationLoop {
         this.context.markPrimaryDeliveredUpTo(this.context.currentSeq);
       }
       const mcpToken = this.sessionMcpTokens.get(sessionId);
-      this.infra.chatMcp?.beginTurn(mcpToken, {
-        actor: item.actor,
-        triggerInbound: item.triggerInbound,
-        onFirstDelivery: item.onFirstDelivery,
-        queueImage: preview && item.actor && item.imageGeneration
-          && item.imageGeneration.round < MAX_IMAGE_GENERATION_ROUNDS
-          ? this.imageTaskSubmitter(item.actor, item.triggerInbound, item.imageGeneration.round + 1, item.imageGeneration.contextSeq)
-          : undefined,
-      });
-      this.acp.setSessionActor?.(sessionId, item.actor);
+      const controller = new AbortController();
+      this.activeTurnControllers.add(controller);
+      this.activeTurnSessions.add(sessionId);
 
       try {
-        const continuationResult = await this.acp.promptSession(sessionId, continuationPrompt, undefined, undefined,
+        if (this.stopped) return;
+        this.infra.chatMcp?.beginTurn(mcpToken, {
+          actor: item.actor,
+          triggerInbound: item.triggerInbound,
+          onFirstDelivery: item.onFirstDelivery,
+          signal: controller.signal,
+          queueImage: preview && item.actor && item.imageGeneration
+            && item.imageGeneration.round < MAX_IMAGE_GENERATION_ROUNDS
+            ? this.imageTaskSubmitter(item.actor, item.triggerInbound, item.imageGeneration.round + 1, item.imageGeneration.contextSeq)
+            : undefined,
+        });
+        this.acp.setSessionActor?.(sessionId, item.actor);
+        const continuationResult = await this.acp.promptSession(sessionId, continuationPrompt, undefined, controller.signal,
           preview ? [{ data: preview.bytes.toString('base64'), mimeType: preview.mimeType }] : undefined);
+        controller.signal.throwIfAborted();
         if (!this.infra.chatMcp) {
           const reply = continuationResult.outputText.trim();
           if (reply && !(item.allowSilentSkip && isSilentReply(reply))) {
             await this.deliverReply(reply, item.triggerInbound.messageId, item.triggerInbound.userId, true, item.onFirstDelivery);
           }
         }
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        process.stderr.write(`[susuro:bridge] ACP async continuation error (${this.scopeId}, ${item.taskId}): ${msg}\n`);
+      } catch {
+        if (!controller.signal.aborted) process.stderr.write('[susuro:bridge] ACP async continuation failed\n');
       } finally {
+        this.activeTurnControllers.delete(controller);
+        this.activeTurnSessions.delete(sessionId);
         this.infra.chatMcp?.endImageSubmission(mcpToken);
         this.acp.setSessionActor?.(sessionId, undefined);
         if (primary) {

@@ -146,3 +146,65 @@ test('GroupConsoleService serves group info, member profile, avatars, and group 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('group file fallbacks require a scoped listing and media URLs stay on trusted hosts', async t => {
+  const group = 1;
+  const scope = String(group);
+  const member = 2;
+  const otherGroup = 3;
+  const destinations = new Map([
+    ['external', 'https://media.example.test/file'],
+    ['redirect', 'https://down.ftn.qq.com/redirect'],
+  ]);
+  const fallbacks: unknown[] = [];
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0]) => {
+    const url = String(input);
+    requests.push(url);
+    if (url === destinations.get('redirect')) {
+      return new Response(null, { status: 302, headers: { location: 'http://inventory.internal/file' } });
+    }
+    return new Response('untrusted payload');
+  });
+  const service = new GroupConsoleService({
+    configService: { get: () => ({ qq: { groupIds: [group], botId: 4 } }) },
+    awareness: { roster: { getMember: () => undefined }, getSpeakerStats: () => [] },
+    isOneBotConnected: () => true,
+    onebot: {
+      async query(action: OneBotQueryAction, params: RecordData) {
+        switch (action) {
+          case 'get_group_member_info':
+            return { group_id: otherGroup, user_id: member, nickname: 'Member' };
+          case 'get_group_file_url':
+            return { url: destinations.get(String(params.file_id)) };
+          case 'get_group_root_files':
+            if (params.group_id !== group) return undefined;
+            return { folders: [{ folder_id: 'reports', folder_name: 'Reports' }], files: [] };
+          case 'get_group_files_by_folder':
+            if (params.group_id !== group || params.folder_id !== 'reports') return undefined;
+            return { files: [{ file_id: 'listed', file_name: 'report.txt' }] };
+          case 'get_file':
+            fallbacks.push(params.file_id);
+            return { file_name: 'report.txt', base64: Buffer.from('verified group file').toString('base64') };
+          default:
+            return undefined;
+        }
+      },
+    },
+  } as unknown as SusuroRuntimeService);
+
+  await assert.rejects(service.getMemberAvatar(scope, String(member)), NotFoundException);
+  await assert.rejects(service.downloadGroupFile(scope, 'unlisted'), NotFoundException);
+  assert.deepEqual(fallbacks, []);
+  assert.deepEqual(requests, []);
+
+  const downloaded = await service.downloadGroupFile(scope, 'listed');
+  assert.equal(downloaded.fileName, 'report.txt');
+  assert.equal(downloaded.bytes.toString('utf8'), 'verified group file');
+  assert.deepEqual(fallbacks, ['listed']);
+
+  await assert.rejects(service.downloadGroupFile(scope, 'external'), NotFoundException);
+  await assert.rejects(service.downloadGroupFile(scope, 'redirect'), NotFoundException);
+  assert.deepEqual(requests, [destinations.get('redirect')]);
+  assert.deepEqual(fallbacks, ['listed']);
+});

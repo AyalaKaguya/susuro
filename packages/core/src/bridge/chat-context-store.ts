@@ -1662,13 +1662,27 @@ export class ChatContextStore {
     return { workspace_path: target.relPath, bytes: bytes.byteLength };
   }
 
-  private async fetchMediaBytesFromAsset(scopeId: string, asset: StoredAsset, maxBytes: number, qqOnly = false): Promise<{ buffer: Buffer; contentType?: string }> {
+  private async readCachedAsset(scopeId: string, asset: StoredAsset): Promise<{ buffer: Buffer; relPath: string } | undefined> {
+    const relPath = asset.workspacePath;
+    if (!relPath || !this.deps.sandbox) return undefined;
+    try {
+      const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relPath);
+      return { buffer: await readFile(absPath), relPath };
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+      if (asset.workspacePath === relPath) asset.workspacePath = undefined;
+      return undefined;
+    }
+  }
+
+  private async fetchMediaBytesFromAsset(scopeId: string, asset: StoredAsset, maxBytes: number): Promise<{ buffer: Buffer; contentType?: string }> {
     let failedUrl: string | undefined;
     let lastError: unknown;
 
     if (asset.url) {
       try {
-        return await downloadQqBoundedBytes(asset.url, maxBytes, 15_000, qqOnly);
+        return await downloadQqBoundedBytes(asset.url, maxBytes, 15_000, true);
       } catch (err) {
         failedUrl = asset.url;
         lastError = err;
@@ -1681,7 +1695,7 @@ export class ChatContextStore {
         if (asset.file) {
           const res = asRecord(await this.deps.onebot.query('get_image', { file: asset.file }).catch(() => undefined));
           if (typeof res?.base64 === 'string' && res.base64) {
-            if (qqOnly && res.base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error('Image exceeds size limit');
+            if (res.base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error('Image exceeds size limit');
             const buf = Buffer.from(res.base64, 'base64');
             if (buf.byteLength > maxBytes) throw new Error('Image exceeds size limit');
             return { buffer: buf, contentType: 'image/png' };
@@ -1734,7 +1748,7 @@ export class ChatContextStore {
 
       if (freshUrl) {
         try {
-          return await downloadQqBoundedBytes(freshUrl, maxBytes, 15_000, qqOnly);
+          return await downloadQqBoundedBytes(freshUrl, maxBytes, 15_000, true);
         } catch (err) {
           lastError = err;
         }
@@ -1823,49 +1837,42 @@ export class ChatContextStore {
       };
     }
 
+    let cached = await this.readCachedAsset(scopeId, asset);
     if (asset.kind === 'image') {
-      let buf: Buffer;
       let mimeType = asset.mimeType ?? 'image/png';
-      if (asset.workspacePath && this.deps.sandbox) {
-        const abs = await this.deps.sandbox.resolveSafePath(scopeId, asset.workspacePath);
-        buf = await readFile(abs);
-      } else {
+      if (!cached) {
         const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES);
-        buf = downloaded.buffer;
         mimeType = downloaded.contentType?.split(';')[0]?.trim() || guessMimeFromExt(extFromImageMime(downloaded.contentType, asset.url ?? asset.file));
         const ext = extFromImageMime(mimeType, asset.url ?? asset.file);
         const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}${ext}`);
-        await writeFile(target.absPath, buf);
+        await writeFile(target.absPath, downloaded.buffer);
+        cached = { buffer: downloaded.buffer, relPath: target.relPath };
         asset.workspacePath = target.relPath;
         asset.mimeType = mimeType;
       }
 
+      const { buffer, relPath } = cached;
       return {
         kind: 'image',
         asset_ref: asset.assetRef,
-        workspace_path: asset.workspacePath ?? `inbox/${asset.assetRef}.png`,
+        workspace_path: relPath,
         mime_type: mimeType,
-        bytes: buf.byteLength,
-        ...(buf.byteLength <= MAX_MCP_INLINE_IMAGE_BYTES ? { inline_base64: buf.toString('base64') } : {}),
+        bytes: buffer.byteLength,
+        ...(buffer.byteLength <= MAX_MCP_INLINE_IMAGE_BYTES ? { inline_base64: buffer.toString('base64') } : {}),
       };
     }
 
     // kind === 'file'
-    let buf: Buffer;
-    let relPath = asset.workspacePath;
-    if (relPath && this.deps.sandbox) {
-      const abs = await this.deps.sandbox.resolveSafePath(scopeId, relPath);
-      buf = await readFile(abs);
-    } else {
+    if (!cached) {
       const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_FILE_DOWNLOAD_BYTES);
-      buf = downloaded.buffer;
       const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}_${archive.mapper.sanitizeText(asset.name)}`);
-      await writeFile(target.absPath, buf);
-      relPath = target.relPath;
-      asset.workspacePath = relPath;
+      await writeFile(target.absPath, downloaded.buffer);
+      cached = { buffer: downloaded.buffer, relPath: target.relPath };
+      asset.workspacePath = target.relPath;
       asset.mimeType = guessMimeFromExt(asset.name);
     }
 
+    const { buffer: buf, relPath } = cached;
     const mimeType = asset.mimeType ?? guessMimeFromExt(asset.name);
     const isText = mimeType.startsWith('text/') || mimeType === 'application/json' || TEXT_EXTENSIONS.has(path.extname(asset.name).toLowerCase());
     if (isText) {
@@ -2451,13 +2458,13 @@ export class ChatContextStore {
   async readImageForVision(scopeId: string, assetRef: string): Promise<{ readonly mimeType: string; readonly data: string }> {
     const asset = this.getArchive(scopeId).assetByRef.get(assetRef);
     if (!asset || asset.kind !== 'image') throw new Error('Image asset is unavailable');
-    if (asset.workspacePath && this.deps.sandbox) {
-      const abs = await this.deps.sandbox.resolveSafePath(scopeId, asset.workspacePath);
-      const buffer = await readFile(abs);
+    const cached = await this.readCachedAsset(scopeId, asset);
+    if (cached) {
+      const { buffer, relPath } = cached;
       if (!buffer.length || buffer.length > MAX_IMAGE_DOWNLOAD_BYTES) throw new Error('Image exceeds size limit');
-      return { mimeType: asset.mimeType ?? guessMimeFromExt(asset.workspacePath), data: buffer.toString('base64') };
+      return { mimeType: asset.mimeType ?? guessMimeFromExt(relPath), data: buffer.toString('base64') };
     }
-    const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES, true);
+    const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES);
     if (!downloaded.buffer.length) throw new Error('Image is empty');
     const bytes = downloaded.buffer;
     const mimeType = rasterImageMime(bytes)
@@ -2690,6 +2697,12 @@ export class ChatContextStore {
           if (quota.totalBytes + deltaBytes <= quota.maxBytes && quota.fileCount + (prevSt ? 0 : 1) <= quota.maxFiles) {
             await writeFile(target.absPath, fetched.buffer, { mode: 0o600 });
             workspacePath = target.relPath;
+            for (const ext of AVATAR_EXTS) {
+              if (ext === fetched.ext) continue;
+              const sibling = `inbox/${sanitizeFilenameSegment(`${cacheFilenameBase}${ext}`, 'avatar.jpg')}`;
+              const siblingPath = await this.deps.sandbox.resolveSafePath(scopeId, sibling).catch(() => undefined);
+              if (siblingPath) await rm(siblingPath, { force: true }).catch(() => {});
+            }
           }
         } catch {
           // Best-effort workspace cache; still return the avatar inline image.
@@ -2734,7 +2747,7 @@ export class ChatContextStore {
     let uid: number | undefined;
     if (opts.user_ref) {
       uid = mapper.resolveUserId(opts.user_ref);
-      if (!uid) throw new Error(`未知成员句柄: ${opts.user_ref}`);
+      if (!uid) throw new Error('未知成员句柄');
     } else if (opts.actorUserId && Number.isSafeInteger(opts.actorUserId) && opts.actorUserId > 0) {
       uid = opts.actorUserId;
     } else {
@@ -3017,7 +3030,7 @@ export class ChatContextStore {
     const folderRef = opts.folder_ref?.trim();
     const folderId = folderRef ? mapper.resolveFolderId(folderRef) : undefined;
     if (folderRef && !folderId) {
-      throw new Error(`未知群文件夹句柄: ${folderRef}`);
+      throw new Error('未知群文件夹句柄');
     }
 
     const signal = AbortSignal.timeout(8_000);
@@ -3067,8 +3080,18 @@ export class ChatContextStore {
 
     const files: ChatGroupFileDto[] = [];
     for (const file of listing.files) {
+      const assetKey = `file:id:${file.fileId}`;
+      const uploaderName = file.uploaderId !== undefined
+        ? sanitize(this.resolveName(scopeId, file.uploaderId, file.uploaderName))
+        : (file.uploaderName ? sanitize(file.uploaderName) : undefined);
+      const fileName = sanitize(file.fileName);
+      if (term) {
+        const ref = archive.assetByKey.get(assetKey)?.assetRef;
+        const hay = `${ref ?? ''} ${fileName} ${uploaderName ?? ''}`.toLowerCase();
+        if (!hay.includes(term)) continue;
+      }
       const registered = this.registerAsset(archive, {
-        assetKey: `file:id:${file.fileId}`,
+        assetKey,
         kind: 'file',
         name: file.fileName,
         senderUserId: file.uploaderId,
@@ -3077,14 +3100,6 @@ export class ChatContextStore {
         ...(file.busid !== undefined ? { busid: file.busid } : {}),
         ...(file.fileSize !== undefined ? { size: file.fileSize } : {}),
       });
-      const uploaderName = file.uploaderId !== undefined
-        ? sanitize(this.resolveName(scopeId, file.uploaderId, file.uploaderName))
-        : (file.uploaderName ? sanitize(file.uploaderName) : undefined);
-      const fileName = sanitize(file.fileName);
-      if (term) {
-        const hay = `${registered.assetRef} ${fileName} ${uploaderName ?? ''}`.toLowerCase();
-        if (!hay.includes(term)) continue;
-      }
       const uploadTime = formatEpochClock(file.uploadTimeMs);
       const modifyTime = formatEpochClock(file.modifyTimeMs);
       const deadTime = file.deadTimeMs !== undefined && file.deadTimeMs > 0 ? formatEpochClock(file.deadTimeMs) : undefined;
