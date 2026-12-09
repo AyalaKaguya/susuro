@@ -65,7 +65,7 @@ function mergeTraceEvents(
 export function AgentWorkbenchClient() {
   const searchParams = useSearchParams();
   const initialScopeParam = searchParams.get('scopeId') ?? '';
-  const { version } = useConnectionState();
+  const { authStatus, version } = useConnectionState();
 
   const [overview, setOverview] = useState<AgentWorkbenchOverviewResponse | null>(null);
   const [selectedScopeId, setSelectedScopeId] = useState(initialScopeParam);
@@ -109,6 +109,7 @@ export function AgentWorkbenchClient() {
   selectedScopeRef.current = selectedScopeId;
   const selectedSessionRef = useRef(selectedSessionId);
   selectedSessionRef.current = selectedSessionId;
+  const scopeRefreshTimerRef = useRef<number | null>(null);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -167,13 +168,14 @@ export function AgentWorkbenchClient() {
   }, [version]);
 
   const loadSessionHistory = useCallback(async (sessionId: string) => {
+    setParentHistory(null);
+    setCompareOpen(false);
+    setHistory(null);
+    setStreamEvents([]);
     if (!sessionId) {
-      setHistory(null);
-      setStreamEvents([]);
-      setParentHistory(null);
-      setCompareOpen(false);
       return;
     }
+    setErrorMsg(null);
     try {
       const data = await apiFetch<AgentSessionHistoryResponse>(
         `/api/agent/sessions/${encodeURIComponent(sessionId)}/history`,
@@ -181,7 +183,10 @@ export function AgentWorkbenchClient() {
       );
       if (selectedSessionRef.current !== sessionId || getConnectionSnapshot().version !== version) return;
       setHistory(data);
-      setStreamEvents([...data.events]);
+      setStreamEvents(prev => mergeTraceEvents(
+        data.events,
+        prev.filter(ev => ev.sessionId === sessionId),
+      ));
       setErrorMsg(null);
       if (data.session.role === 'admin' || data.session.role === 'member' || data.session.role === 'stranger') {
         setPromptRole(data.session.role);
@@ -212,16 +217,18 @@ export function AgentWorkbenchClient() {
   });
 
   useEffect(() => {
+    if (authStatus !== 'authenticated') return;
     void loadScopeSessionsAndRuntime(selectedScopeId, false);
-  }, [selectedScopeId, loadScopeSessionsAndRuntime]);
+  }, [authStatus, selectedScopeId, loadScopeSessionsAndRuntime]);
 
   useEffect(() => {
+    if (authStatus !== 'authenticated') return;
     void loadSessionHistory(selectedSessionId);
-  }, [selectedSessionId, loadSessionHistory]);
+  }, [authStatus, selectedSessionId, loadSessionHistory]);
 
   // Dedicated high-frequency SSE trace subscription
   useEffect(() => {
-    if (typeof EventSource === 'undefined') return;
+    if (typeof EventSource === 'undefined' || authStatus !== 'authenticated') return;
     if (!selectedSessionId && !selectedScopeId) return;
 
     const params = new URLSearchParams();
@@ -244,19 +251,32 @@ export function AgentWorkbenchClient() {
       } catch {
         return;
       }
+      if (selectedSessionId && parsed.sessionId !== selectedSessionId) {
+        return;
+      }
       if (selectedSessionRef.current && parsed.sessionId !== selectedSessionRef.current) {
         return;
       }
       setStreamEvents(prev => mergeTraceEvents(prev, [parsed]));
       if (parsed.kind === 'prompt_started' || parsed.kind === 'prompt_finished' || parsed.kind === 'session_lifecycle') {
-        void loadScopeSessionsAndRuntime(selectedScopeRef.current, false);
+        if (scopeRefreshTimerRef.current !== null) {
+          window.clearTimeout(scopeRefreshTimerRef.current);
+        }
+        scopeRefreshTimerRef.current = window.setTimeout(() => {
+          scopeRefreshTimerRef.current = null;
+          void loadScopeSessionsAndRuntime(selectedScopeRef.current, false);
+        }, 400);
       }
     });
 
     return () => {
+      if (scopeRefreshTimerRef.current !== null) {
+        window.clearTimeout(scopeRefreshTimerRef.current);
+        scopeRefreshTimerRef.current = null;
+      }
       es.close();
     };
-  }, [selectedSessionId, selectedScopeId, version, loadScopeSessionsAndRuntime]);
+  }, [authStatus, selectedSessionId, selectedScopeId, version, loadScopeSessionsAndRuntime]);
 
   // Load parent session history when compare mode is toggled
   useEffect(() => {
@@ -333,6 +353,8 @@ export function AgentWorkbenchClient() {
         }),
       });
       setNewChatOpen(false);
+      setHistory(null);
+      setStreamEvents([]);
       await loadOverview();
       setSelectedScopeId(res.session.scopeId);
       setSelectedSessionId(res.session.sessionId);
@@ -372,6 +394,8 @@ export function AgentWorkbenchClient() {
         },
       );
       setForkOpen(false);
+      setHistory(null);
+      setStreamEvents([]);
       await loadOverview();
       setSelectedScopeId(res.session.scopeId);
       setSelectedSessionId(res.session.sessionId);
@@ -434,8 +458,16 @@ export function AgentWorkbenchClient() {
 
   const handleCancelSession = async () => {
     if (!activeSession) return;
-    await apiFetch(`/api/agent/sessions/${encodeURIComponent(activeSession.sessionId)}/cancel`, { method: 'POST' });
-    await loadScopeSessionsAndRuntime(selectedScopeId, false);
+    setBusyAction(true);
+    try {
+      await apiFetch(`/api/agent/sessions/${encodeURIComponent(activeSession.sessionId)}/cancel`, { method: 'POST' });
+      await loadScopeSessionsAndRuntime(selectedScopeId, false);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleCloseSession = async () => {
@@ -444,6 +476,9 @@ export function AgentWorkbenchClient() {
     try {
       await apiFetch(`/api/agent/sessions/${encodeURIComponent(activeSession.sessionId)}/close`, { method: 'POST' });
       await loadScopeSessionsAndRuntime(selectedScopeId, false);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(false);
     }
@@ -455,6 +490,9 @@ export function AgentWorkbenchClient() {
     try {
       await apiFetch(`/api/agent/scopes/${encodeURIComponent(selectedScopeId)}/cancel`, { method: 'POST' });
       await loadScopeSessionsAndRuntime(selectedScopeId, false);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(false);
     }
@@ -467,6 +505,9 @@ export function AgentWorkbenchClient() {
       await apiFetch(`/api/agent/scopes/${encodeURIComponent(selectedScopeId)}/reset`, { method: 'POST' });
       await loadOverview();
       await loadScopeSessionsAndRuntime(selectedScopeId, false);
+      setErrorMsg(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(false);
     }
@@ -496,10 +537,22 @@ export function AgentWorkbenchClient() {
           sessions={sessions}
           discovering={discovering}
           onSelectScope={scopeId => {
+            if (scopeId !== selectedScopeId) {
+              setHistory(null);
+              setStreamEvents([]);
+              setParentHistory(null);
+              setCompareOpen(false);
+            }
             setSelectedScopeId(scopeId);
             setSelectedSessionId('');
           }}
           onSelectSession={sess => {
+            if (sess.sessionId !== selectedSessionId) {
+              setHistory(null);
+              setStreamEvents([]);
+              setParentHistory(null);
+              setCompareOpen(false);
+            }
             setSelectedSessionId(sess.sessionId);
           }}
           onNewDirectChat={() => openNewChatModal('console_direct')}

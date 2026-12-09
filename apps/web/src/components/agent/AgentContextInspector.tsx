@@ -15,6 +15,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { scrollToBottomAsync } from './scroll-utils';
 
 function formatClock(ts: number | null): string {
   if (!ts) return '-';
@@ -44,32 +45,47 @@ export function AgentContextInspector({
   const contentRef = useRef<HTMLDivElement>(null);
   const isFollowingRef = useRef(true);
   const programmaticScrollRef = useRef(false);
+  const scrollTokenRef = useRef(0);
+  const cancelPendingScrollRef = useRef<(() => void) | null>(null);
   const prevScopeRef = useRef<string | null>(null);
   const [isFollowing, setIsFollowing] = useState(true);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingScrollRef.current?.();
+      cancelPendingScrollRef.current = null;
+    };
+  }, []);
 
   const scopeId = runtime?.scopeId ?? '';
   const msgCount = runtime?.contextMessages.length ?? 0;
   const lastMsgSeq = msgCount > 0 ? runtime!.contextMessages[msgCount - 1]!.seq : 0;
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+  const scrollToBottom = useCallback(async (behavior: ScrollBehavior = 'auto'): Promise<boolean> => {
     const el = viewportRef.current;
-    if (!el) return;
+    if (!el) return false;
+    cancelPendingScrollRef.current?.();
+    const token = ++scrollTokenRef.current;
     programmaticScrollRef.current = true;
-    if (behavior === 'smooth') {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    } else {
-      el.scrollTop = el.scrollHeight;
+    const handle = scrollToBottomAsync(el, behavior);
+    cancelPendingScrollRef.current = handle.cancel;
+    await handle.promise;
+    if (scrollTokenRef.current !== token) {
+      return false;
     }
-    window.requestAnimationFrame(() => {
-      programmaticScrollRef.current = false;
-    });
+    programmaticScrollRef.current = false;
+    cancelPendingScrollRef.current = null;
+    return true;
   }, []);
 
   const jumpToLatest = useCallback(() => {
     isFollowingRef.current = true;
-    viewportRef.current?.focus({ preventScroll: true });
     setIsFollowing(true);
-    scrollToBottom('smooth');
+    void scrollToBottom('smooth').then(completed => {
+      if (completed && isFollowingRef.current) {
+        viewportRef.current?.focus({ preventScroll: true });
+      }
+    });
   }, [scrollToBottom]);
 
   const handleViewportScroll = useCallback(() => {
@@ -93,9 +109,9 @@ export function AgentContextInspector({
 
   useEffect(() => {
     if (msgCount === 0 || !isFollowingRef.current) return;
-    scrollToBottom('auto');
+    void scrollToBottom('auto');
     const raf = window.requestAnimationFrame(() => {
-      if (isFollowingRef.current) scrollToBottom('auto');
+      if (isFollowingRef.current) void scrollToBottom('auto');
     });
     return () => window.cancelAnimationFrame(raf);
   }, [scopeId, msgCount, lastMsgSeq, scrollToBottom]);
@@ -104,7 +120,7 @@ export function AgentContextInspector({
     const content = contentRef.current;
     if (!content || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
-      if (isFollowingRef.current) scrollToBottom('auto');
+      if (isFollowingRef.current) void scrollToBottom('auto');
     });
     observer.observe(content);
     return () => observer.disconnect();

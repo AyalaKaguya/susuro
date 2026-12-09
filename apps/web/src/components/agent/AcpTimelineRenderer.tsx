@@ -35,6 +35,7 @@ import {
   projectAcpTraceTimeline,
   type AcpTimelineItem,
 } from './acp-timeline-projection';
+import { scrollToBottomAsync } from './scroll-utils';
 
 function formatClock(ts: number): string {
   try {
@@ -218,8 +219,17 @@ export function AcpTimelineRenderer({
   const contentRef = useRef<HTMLDivElement>(null);
   const isFollowingRef = useRef(true);
   const programmaticScrollRef = useRef(false);
+  const scrollTokenRef = useRef(0);
+  const cancelPendingScrollRef = useRef<(() => void) | null>(null);
   const prevEventCountRef = useRef(0);
   const prevSessionKeyRef = useRef(effectiveSessionKey);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingScrollRef.current?.();
+      cancelPendingScrollRef.current = null;
+    };
+  }, []);
 
   const totalEvents = events.length;
   const visibleEvents = useMemo(() => {
@@ -240,26 +250,32 @@ export function AcpTimelineRenderer({
         'mcpDetail' in lastItem ? (lastItem.mcpDetail?.durationMs ?? '') : '',
       ].join(':');
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+  const scrollToBottom = useCallback(async (behavior: ScrollBehavior = 'auto'): Promise<boolean> => {
     const el = viewportRef.current;
-    if (!el) return;
+    if (!el) return false;
+    cancelPendingScrollRef.current?.();
+    const token = ++scrollTokenRef.current;
     programmaticScrollRef.current = true;
-    if (behavior === 'smooth') {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    } else {
-      el.scrollTop = el.scrollHeight;
+    const handle = scrollToBottomAsync(el, behavior);
+    cancelPendingScrollRef.current = handle.cancel;
+    await handle.promise;
+    if (scrollTokenRef.current !== token) {
+      return false;
     }
-    window.requestAnimationFrame(() => {
-      programmaticScrollRef.current = false;
-    });
+    programmaticScrollRef.current = false;
+    cancelPendingScrollRef.current = null;
+    return true;
   }, []);
 
   const jumpToLatest = useCallback((behavior: ScrollBehavior = 'smooth') => {
     isFollowingRef.current = true;
-    viewportRef.current?.focus({ preventScroll: true });
     setIsFollowing(true);
     setUnseenCount(0);
-    scrollToBottom(behavior);
+    void scrollToBottom(behavior).then(completed => {
+      if (completed && isFollowingRef.current) {
+        viewportRef.current?.focus({ preventScroll: true });
+      }
+    });
   }, [scrollToBottom]);
 
   const handleViewportScroll = useCallback(() => {
@@ -315,9 +331,9 @@ export function AcpTimelineRenderer({
     if (items.length === 0) return;
 
     if (isFollowingRef.current) {
-      scrollToBottom('auto');
+      void scrollToBottom('auto');
       const raf = window.requestAnimationFrame(() => {
-        if (isFollowingRef.current) scrollToBottom('auto');
+        if (isFollowingRef.current) void scrollToBottom('auto');
       });
       return () => window.cancelAnimationFrame(raf);
     }
@@ -332,7 +348,7 @@ export function AcpTimelineRenderer({
     if (!content || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(() => {
       if (isFollowingRef.current) {
-        scrollToBottom('auto');
+        void scrollToBottom('auto');
       }
     });
     observer.observe(content);
