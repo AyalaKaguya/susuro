@@ -82,6 +82,8 @@ export interface QQInbound {
 }
 
 export const ONEBOT_MAX_MESSAGE_SEGMENTS = 256;
+/** Short numbers are ambiguous in prose. Explicit ID fields can use any length. */
+export const MIN_BARE_ID_DIGITS = 5;
 const maxSegments = ONEBOT_MAX_MESSAGE_SEGMENTS;
 const maxText = 4000;
 

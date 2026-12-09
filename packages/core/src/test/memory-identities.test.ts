@@ -69,6 +69,7 @@ test('opaque handles persist across restart and ACP prompt sections, old workspa
   const firstMapper = new OpaqueIdMapper(scope, Number(bot), { persistence: firstStore });
   assert.equal(firstMapper.toUserRef(first), 'u1');
   assert.equal(firstMapper.toUserRef(second), 'u2');
+  assert.equal(firstMapper.toUserRef('20'), 'u3');
   firstStore.close();
   const store = new MemoryConsolidationStore(db);
   try {
@@ -77,11 +78,10 @@ test('opaque handles persist across restart and ACP prompt sections, old workspa
     assert.equal(mapper.toUserRef(second), 'u2');
     assert.equal(mapper.resolveUserId('u1'), Number(first));
     assert.equal(mapper.resolveUserId(first), undefined);
-    assert.equal(store.listOpaqueUsers(scope).length, 2);
+    assert.equal(store.listOpaqueUsers(scope).length, 3);
     assert.equal(mapper.sanitizeText(`何言(${first})(u1)`), '何言(u1)');
     assert.equal(mapper.sanitizeText(`16${first}0 ${numbers}`), `16${first}0 ${numbers}`);
-    // Short stray numeric IDs (<5 digits) must never corrupt timestamps or "20～40" prompt guidance
-    mapper.registerSensitiveUserIds(['20', '36']);
+    mapper.registerSensitiveUserIds(['36', '256', '2026', '4000']);
     assert.equal(mapper.sanitizeText('[03:44:20] 通常 20～40 字，戳一戳 0 次'), '[03:44:20] 通常 20～40 字，戳一戳 0 次');
     const archiveRef = mapper.toMsgRef('source-archive-msg');
     assert.equal(mapper.sanitizeText('原文 source-archive-msg.'), `原文 ${archiveRef}.`);
@@ -118,7 +118,21 @@ test('opaque handles persist across restart and ACP prompt sections, old workspa
     assert.ok(prompt.includes(numbers));
     assertHidden(context.formatAsyncContinuation({ taskId: 'T1', outputText: dirtyText, triggerInbound: inbound, toolCalls: [], missedSinceDetach: [] }, true));
 
-    const firewall = new FirewallEngine(config, undefined, undefined, undefined, () => sensitive);
+    const shortMessageRef = mapper.toMsgRef('-7');
+    assert.equal(mapper.resolveMessageId(shortMessageRef), '-7');
+    const firewall = new FirewallEngine(config, undefined, undefined, undefined,
+      () => [...mapper.sensitiveIdentityIds(), ...mapper.sensitiveMessageIds()]);
+    const dateAndPrice = '这批预计12月20日左右到货，256G售价13499元。18:20，端口4000，20～36字。';
+    const plain = firewall.inspectOutbound({
+      scopeId: scope, action: 'send_group_msg', text: dateAndPrice,
+      segments: [{ type: 'text', data: { text: dateAndPrice } }], dryRun: true,
+    });
+    assert.equal(plain.action, 'allow');
+    assert.equal(plain.segments?.[0]?.data.text, dateAndPrice);
+    const explicitIds = firewall.inspectOutbound({
+      scopeId: scope, action: 'send_group_msg', text: 'QQ:20、@36、[回复:-7]、{"msg_id":"-7"}', dryRun: true,
+    });
+    assert.equal(explicitIds.text, 'QQ:[已隐藏编号]、@[已隐藏编号]、[回复:[已隐藏编号]]、{"msg_id":"[已隐藏编号]"}');
     const result = firewall.inspectOutbound({ scopeId: scope, action: 'send_group_msg', text: dirtyText });
     assert.equal(result.action, 'redact');
     assertHidden(result.text);

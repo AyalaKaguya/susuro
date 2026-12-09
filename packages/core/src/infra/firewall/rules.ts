@@ -1,3 +1,4 @@
+import { MIN_BARE_ID_DIGITS } from '../../onebot/protocol.js';
 import type { FirewallRewriteRule } from '../config/schema.js';
 import type { FirewallMatch } from './types.js';
 
@@ -7,14 +8,21 @@ export interface NamedRegexRule {
 }
 
 export function redactKnownIdentities(text: string, ids: ReadonlySet<string>): string {
-  return text.replace(/(?<!\d)-?\d+(?!\d)|(?<![\w-])[a-zA-Z][\w:-]*(?![\w-])/gu, token => {
-    if (ids.has(token) || (token.startsWith('-') && ids.has(token.slice(1)))) return '[已隐藏编号]';
-    // A word token can contain a number after a prefix, e.g. QQ:123456.
+  const hidden = '[已隐藏编号]';
+  const isKnown = (id: string) => ids.has(id) || (id.startsWith('-') && ids.has(id.slice(1)));
+  // An ID marker disambiguates short numbers that could be dates, times, or counts in prose.
+  const explicitIds = text.replace(
+    /(@|(?:\[(?:回复|CQ:reply,id)|(?<![\w-])(?:QQ(?:号)?|群号|scope|private|(?:user|sender|person|bot|group|msg|message)_id|reply_to))["']?[ \t]*[:：=][ \t]*["']?)(-?\d+)(?![\w])/giu,
+    (token, prefix: string, id: string) => isKnown(id) ? prefix + hidden : token,
+  );
+  const redactBareNumber = (id: string) =>
+    id.replace(/^-/u, '').length >= MIN_BARE_ID_DIGITS && isKnown(id) ? hidden : id;
+
+  return explicitIds.replace(/(?<!\d)-?\d+(?!\d)|(?<![\w-])[a-zA-Z][\w:-]*(?![\w-])/gu, token => {
     if (/^[a-zA-Z]/u.test(token)) {
-      return token.replace(/(?<!\d)-?\d+(?!\d)/gu, digits =>
-        ids.has(digits) || (digits.startsWith('-') && ids.has(digits.slice(1))) ? '[已隐藏编号]' : digits);
+      return ids.has(token) ? hidden : token.replace(/(?<!\d)-?\d+(?!\d)/gu, redactBareNumber);
     }
-    return token;
+    return redactBareNumber(token);
   });
 }
 

@@ -286,7 +286,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       );
       assert.equal(resolveBridgeSystemPrompt(v3Legacy), DEFAULT_SYSTEM_PROMPT);
       assert.ok(capturedPrompt.includes('不得超过 100 字'));
-      assert.match(sendToolDescription ?? '', /20～40 字.*分别调用一次 send_message/u);
+      assert.match(sendToolDescription ?? '', /按完整意思拆成 2～3 条短消息.*分别调用一次 send_message/u);
       assert.match(sendToolDescription ?? '', /reply_to_msg_ref/u);
       assert.ok(capturedPrompt.includes('严禁使用任何 Markdown 符号'));
       assert.ok(capturedPrompt.includes('严禁主动发送链接'));
@@ -302,7 +302,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       assert.equal(longResult?.isError, true);
       const longErrText = longResult?.content?.[0]?.text ?? '';
       assert.ok(longErrText.includes('100 字上限'));
-      assert.match(longErrText, /20～40 字.*分别调用一次 send_message/u);
+      assert.match(longErrText, /按完整意思拆成 2～3 条短消息.*分别调用一次 send_message/u);
       assert.ok(longErrText.includes('send_forward_bundle'));
 
       // 2. Markdown auto-stripped & model notified
