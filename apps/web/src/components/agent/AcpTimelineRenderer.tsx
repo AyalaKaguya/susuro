@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentTraceEvent } from '@susuro/contracts';
 import {
+  ArrowDown,
   Bot,
   Brain,
   CheckCircle2,
@@ -185,8 +186,12 @@ function ThoughtBlock({
   );
 }
 
+const FOLLOW_THRESHOLD_PX = 80;
+
 export function AcpTimelineRenderer({
   events,
+  sessionKey,
+  scrollToBottomNonce = 0,
   userRefLabels = {},
   onForkAtCursor,
   canFork = false,
@@ -194,15 +199,27 @@ export function AcpTimelineRenderer({
   emptyText = '暂无 Trace 记录。选择左侧群聊或会话，即可实时观看或加载回放。',
 }: {
   readonly events: readonly AgentTraceEvent[];
+  readonly sessionKey?: string;
+  readonly scrollToBottomNonce?: number;
   readonly userRefLabels?: Readonly<Record<string, string>>;
   readonly onForkAtCursor?: (cursorId?: string) => void;
   readonly canFork?: boolean;
   readonly compact?: boolean;
   readonly emptyText?: string;
 }) {
+  const effectiveSessionKey = sessionKey ?? events[0]?.sessionId ?? '';
   const [mapRefs, setMapRefs] = useState(true);
   const [playbackIdx, setPlaybackIdx] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
+  const [isFollowing, setIsFollowing] = useState(true);
+  const [unseenCount, setUnseenCount] = useState(0);
+
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const isFollowingRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const prevEventCountRef = useRef(0);
+  const prevSessionKeyRef = useRef(effectiveSessionKey);
 
   const totalEvents = events.length;
   const visibleEvents = useMemo(() => {
@@ -211,6 +228,54 @@ export function AcpTimelineRenderer({
   }, [events, playbackIdx, totalEvents]);
 
   const items = useMemo(() => projectAcpTraceTimeline(visibleEvents), [visibleEvents]);
+
+  const lastItem = items[items.length - 1];
+  const latestFingerprint = !lastItem
+    ? 'empty'
+    : [
+        items.length,
+        lastItem.id,
+        'text' in lastItem && typeof lastItem.text === 'string' ? lastItem.text.length : 0,
+        'status' in lastItem ? lastItem.status : '',
+        'mcpDetail' in lastItem ? (lastItem.mcpDetail?.durationMs ?? '') : '',
+      ].join(':');
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const el = viewportRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    if (behavior === 'smooth') {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    window.requestAnimationFrame(() => {
+      programmaticScrollRef.current = false;
+    });
+  }, []);
+
+  const jumpToLatest = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    isFollowingRef.current = true;
+    viewportRef.current?.focus({ preventScroll: true });
+    setIsFollowing(true);
+    setUnseenCount(0);
+    scrollToBottom(behavior);
+  }, [scrollToBottom]);
+
+  const handleViewportScroll = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = distanceFromBottom <= FOLLOW_THRESHOLD_PX;
+    if (programmaticScrollRef.current && !atBottom) return;
+    if (isFollowingRef.current !== atBottom) {
+      isFollowingRef.current = atBottom;
+      setIsFollowing(atBottom);
+    }
+    if (atBottom) {
+      setUnseenCount(0);
+    }
+  }, []);
 
   useEffect(() => {
     if (!playing) return;
@@ -232,9 +297,53 @@ export function AcpTimelineRenderer({
   }, [playing, playbackIdx, totalEvents]);
 
   useEffect(() => {
+    if (prevSessionKeyRef.current === effectiveSessionKey) return;
+    prevSessionKeyRef.current = effectiveSessionKey;
     setPlaybackIdx(null);
     setPlaying(false);
-  }, [events[0]?.sessionId]);
+    isFollowingRef.current = true;
+    setIsFollowing(true);
+    setUnseenCount(0);
+    prevEventCountRef.current = 0;
+  }, [effectiveSessionKey]);
+
+  useEffect(() => {
+    const prevCount = prevEventCountRef.current;
+    prevEventCountRef.current = totalEvents;
+    const delta = Math.max(0, totalEvents - prevCount);
+
+    if (items.length === 0) return;
+
+    if (isFollowingRef.current) {
+      scrollToBottom('auto');
+      const raf = window.requestAnimationFrame(() => {
+        if (isFollowingRef.current) scrollToBottom('auto');
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+
+    if (delta > 0 && playbackIdx === null) {
+      setUnseenCount(cur => cur + delta);
+    }
+  }, [effectiveSessionKey, latestFingerprint, items.length, totalEvents, playbackIdx, scrollToBottom]);
+
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (isFollowingRef.current) {
+        scrollToBottom('auto');
+      }
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [scrollToBottom, items.length]);
+
+  useEffect(() => {
+    if (scrollToBottomNonce > 0) {
+      jumpToLatest('smooth');
+    }
+  }, [scrollToBottomNonce, jumpToLatest]);
 
   const mapText = (raw: string) => (mapRefs ? applyUserRefMapping(raw, userRefLabels) : raw);
 
@@ -258,9 +367,15 @@ export function AcpTimelineRenderer({
               if (playbackIdx === null) {
                 setPlaybackIdx(Math.min(1, totalEvents));
                 setPlaying(false);
+                isFollowingRef.current = true;
+                setIsFollowing(true);
+                setUnseenCount(0);
               } else {
                 setPlaybackIdx(null);
                 setPlaying(false);
+                isFollowingRef.current = true;
+                setIsFollowing(true);
+                setUnseenCount(0);
               }
             }}
           >
@@ -326,13 +441,23 @@ export function AcpTimelineRenderer({
                 onClick={() => {
                   setPlaying(false);
                   setPlaybackIdx(null);
+                  jumpToLatest('auto');
                 }}
               >
                 <RotateCcw className="size-3" />
               </Button>
             </div>
           ) : (
-            <span className="font-mono text-[11px] text-muted-foreground">{totalEvents} 条事件</span>
+            <div className="flex items-center gap-1.5">
+              <span className="font-mono text-[11px] text-muted-foreground">{totalEvents} 条事件</span>
+              {isFollowing ? (
+                <Badge variant="outline" className="text-[10px]">自动跟随最新</Badge>
+              ) : (
+                <Button type="button" size="xs" variant="secondary" onClick={() => jumpToLatest('smooth')}>
+                  <ArrowDown className="size-3" /> 回到最新
+                </Button>
+              )}
+            </div>
           )}
         </div>
 
@@ -343,8 +468,13 @@ export function AcpTimelineRenderer({
         </label>
       </div>
 
-      <ScrollArea className="min-h-0 flex-1">
-        <div className={compact ? 'space-y-2.5 p-3' : 'space-y-3 p-4'}>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <ScrollArea
+          viewportRef={viewportRef}
+          onViewportScroll={handleViewportScroll}
+          className="min-h-0 flex-1 overflow-hidden"
+        >
+          <div ref={contentRef} className={compact ? 'space-y-2.5 p-3 pb-12' : 'space-y-3 p-4 pb-12'}>
           {items.map(item => {
             if (item.kind === 'user') {
               return (
@@ -515,8 +645,22 @@ export function AcpTimelineRenderer({
               </div>
             );
           })}
-        </div>
-      </ScrollArea>
+          </div>
+        </ScrollArea>
+
+        {!isFollowing && items.length > 0 ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="secondary"
+            onClick={() => jumpToLatest('smooth')}
+            className="absolute right-4 bottom-3 z-10 border border-border/80 shadow-md"
+          >
+            <ArrowDown className="size-3.5" />
+            {unseenCount > 0 ? `${unseenCount} 条新消息 · 回到底部` : '回到最新'}
+          </Button>
+        ) : null}
+      </div>
     </div>
   );
 }

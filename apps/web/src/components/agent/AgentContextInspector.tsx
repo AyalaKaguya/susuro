@@ -1,8 +1,10 @@
 'use client';
 
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentScopeRuntimeSnapshot } from '@susuro/contracts';
 import {
   Activity,
+  ArrowDown,
   Bot,
   Cpu,
   RotateCcw,
@@ -23,6 +25,8 @@ function formatClock(ts: number | null): string {
   }
 }
 
+const CONTEXT_FOLLOW_THRESHOLD_PX = 64;
+
 export function AgentContextInspector({
   runtime,
   busyAction,
@@ -36,6 +40,76 @@ export function AgentContextInspector({
   readonly onResetPrimary: () => void;
   readonly onStartShadowChat: () => void;
 }) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const isFollowingRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const prevScopeRef = useRef<string | null>(null);
+  const [isFollowing, setIsFollowing] = useState(true);
+
+  const scopeId = runtime?.scopeId ?? '';
+  const msgCount = runtime?.contextMessages.length ?? 0;
+  const lastMsgSeq = msgCount > 0 ? runtime!.contextMessages[msgCount - 1]!.seq : 0;
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const el = viewportRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    if (behavior === 'smooth') {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    window.requestAnimationFrame(() => {
+      programmaticScrollRef.current = false;
+    });
+  }, []);
+
+  const jumpToLatest = useCallback(() => {
+    isFollowingRef.current = true;
+    viewportRef.current?.focus({ preventScroll: true });
+    setIsFollowing(true);
+    scrollToBottom('smooth');
+  }, [scrollToBottom]);
+
+  const handleViewportScroll = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const atBottom = distance <= CONTEXT_FOLLOW_THRESHOLD_PX;
+    if (programmaticScrollRef.current && !atBottom) return;
+    if (isFollowingRef.current !== atBottom) {
+      isFollowingRef.current = atBottom;
+      setIsFollowing(atBottom);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (prevScopeRef.current === scopeId) return;
+    prevScopeRef.current = scopeId;
+    isFollowingRef.current = true;
+    setIsFollowing(true);
+  }, [scopeId]);
+
+  useEffect(() => {
+    if (msgCount === 0 || !isFollowingRef.current) return;
+    scrollToBottom('auto');
+    const raf = window.requestAnimationFrame(() => {
+      if (isFollowingRef.current) scrollToBottom('auto');
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [scopeId, msgCount, lastMsgSeq, scrollToBottom]);
+
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (isFollowingRef.current) scrollToBottom('auto');
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [scrollToBottom, msgCount]);
+
   if (!runtime) {
     return (
       <Card className="flex min-h-0 flex-col @5xl/main:col-span-3 @5xl/main:h-full">
@@ -149,18 +223,29 @@ export function AgentContextInspector({
           </div>
         ) : null}
 
-        <div className="flex shrink-0 items-center justify-between text-[11px] text-muted-foreground">
+        <div className="flex shrink-0 items-center justify-between gap-2 text-[11px] text-muted-foreground">
           <span>ContextBuffer 窗口 ({runtime.contextMessages.length})</span>
-          <span>已送入游标 #{runtime.primaryDeliveredSeq}</span>
+          <div className="flex items-center gap-1.5">
+            <span>已送入游标 #{runtime.primaryDeliveredSeq}</span>
+            {!isFollowing && runtime.contextMessages.length > 0 ? (
+              <Button type="button" size="xs" variant="secondary" onClick={jumpToLatest}>
+                <ArrowDown className="size-3" /> 回到最新
+              </Button>
+            ) : null}
+          </div>
         </div>
 
-        <ScrollArea className="min-h-0 flex-1 rounded-lg border border-border/60 bg-muted/15 p-2">
+        <ScrollArea
+          viewportRef={viewportRef}
+          onViewportScroll={handleViewportScroll}
+          className="min-h-0 flex-1 overflow-hidden rounded-lg border border-border/60 bg-muted/15 p-2"
+        >
           {runtime.contextMessages.length === 0 ? (
             <div className="p-4 text-center text-xs text-muted-foreground">
               暂无内存上下文消息
             </div>
           ) : (
-            <div className="space-y-1.5">
+            <div ref={contentRef} className="space-y-1.5">
               {runtime.contextMessages.map(msg => (
                 <div
                   key={msg.seq}

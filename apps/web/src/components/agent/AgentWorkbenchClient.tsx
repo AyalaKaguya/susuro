@@ -76,6 +76,7 @@ export function AgentWorkbenchClient() {
   const [scopeRuntime, setScopeRuntime] = useState<AgentScopeRuntimeSnapshot | null>(null);
   const [parentHistory, setParentHistory] = useState<AgentSessionHistoryResponse | null>(null);
   const [compareOpen, setCompareOpen] = useState(false);
+  const [scrollToBottomNonce, setScrollToBottomNonce] = useState(0);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [discovering, setDiscovering] = useState(false);
@@ -388,6 +389,7 @@ export function AgentWorkbenchClient() {
     const text = promptText.trim();
     setPromptText('');
     setSendingPrompt(true);
+    setScrollToBottomNonce(n => n + 1);
     try {
       await apiFetch<PromptAgentSessionResponse>(
         `/api/agent/sessions/${encodeURIComponent(activeSession.sessionId)}/prompt`,
@@ -504,7 +506,7 @@ export function AgentWorkbenchClient() {
           onRefreshDiscovery={() => void handleRefreshDiscovery()}
         />
 
-        <Card className="flex min-h-0 flex-col @5xl/main:col-span-6 @5xl/main:h-full">
+        <Card className="flex min-h-[480px] max-h-[75vh] flex-col @5xl/main:col-span-6 @5xl/main:h-full @5xl/main:max-h-none">
           <CardHeader className="shrink-0 space-y-2 border-b border-border/70 pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0">
@@ -624,6 +626,7 @@ export function AgentWorkbenchClient() {
                     原会话 ({parentHistory.session.sessionId.slice(0, 12)})
                   </div>
                   <AcpTimelineRenderer
+                    sessionKey={parentHistory.session.sessionId}
                     events={parentHistory.events}
                     userRefLabels={parentHistory.userRefLabels}
                     compact
@@ -638,6 +641,8 @@ export function AgentWorkbenchClient() {
                   </div>
                 ) : null}
                 <AcpTimelineRenderer
+                  sessionKey={selectedSessionId}
+                  scrollToBottomNonce={scrollToBottomNonce}
                   events={streamEvents}
                   userRefLabels={userRefLabels}
                   canFork={canFork}
