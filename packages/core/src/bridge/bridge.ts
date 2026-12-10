@@ -17,6 +17,7 @@ import type { HumanlikeEngine } from '../infra/humanlike/engine.js';
 import type { HumanlikeTriggerMode } from '../infra/humanlike/types.js';
 import type { PermissionEngine } from '../infra/permission/engine.js';
 import type { ActorIdentity } from '../infra/permission/types.js';
+import type { MemberPersonaStore } from '../infra/personas/store.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
 import type { OneBotClient, QQAction, QQActionResult, QQObservedFileUpload } from '../onebot/client.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
@@ -26,6 +27,7 @@ import { ChatContextStore, type ChatIdentityHooks } from './chat-context-store.j
 import { ChatMcpServer, type GroupModePatchInput } from './chat-mcp-server.js';
 import type { PersonMemoryHooks } from './person-memory.js';
 import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
+import { parseScheduledScope } from './scheduled-cron.js';
 import type { ChatVideoHooks } from './video.js';
 import { countVisibleChars } from './reply-format.js';
 import {
@@ -128,6 +130,7 @@ export class AcpBridge {
     firewall?: FirewallEngine,
     private readonly waitBeforeTextSend = (ms: number, signal: AbortSignal) => wait(ms, undefined, { signal }),
     private readonly humanlike?: HumanlikeEngine,
+    personas?: MemberPersonaStore,
   ) {
     this.firewall = firewall ?? new FirewallEngine(configService, permission.audit);
     this.contextStore = new ChatContextStore({
@@ -135,6 +138,7 @@ export class AcpBridge {
       awareness,
       onebot,
       sandbox,
+      personas,
       getManagedGroupIds: () => this.configService.get().qq.groupIds,
     });
     this.firewall.setSensitiveIdentityProvider(scopeId => {
@@ -421,6 +425,7 @@ export class AcpBridge {
       const seenKeys = new Set<string>();
       const pushRef = (ref: ImageReferenceInput) => {
         const key = ref.type === 'workspace_path' ? `workspace_path:${ref.path}`
+          : ref.type === 'member_persona' ? `member_persona:${ref.userRef}`
           : ref.type === 'user_avatar' ? `user_avatar:${ref.userRef}`
           : `chat_asset:${ref.assetRef}`;
         if (!seenKeys.has(key)) {
@@ -455,8 +460,15 @@ export class AcpBridge {
       signal.throwIfAborted();
       if (!this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
 
-      const filteredPrompt = packed.promptNote
-        ? this.firewall.filterDerivedText(scopeId, `${request.prompt}\n${packed.promptNote}`)
+      const personaNoteLines = resolvedRefs
+        .filter(item => Boolean(item.personaNote?.trim()))
+        .map((item, idx) => `- ${item.label || `参考${idx + 1}`}: ${item.personaNote!.trim()}`);
+      const personaNotesBlock = personaNoteLines.length > 0
+        ? `【成员人设外观补充】\n${personaNoteLines.join('\n')}`
+        : undefined;
+      const combinedExtras = [personaNotesBlock, packed.promptNote].filter(Boolean).join('\n');
+      const filteredPrompt = combinedExtras
+        ? this.firewall.filterDerivedText(scopeId, `${request.prompt}\n${combinedExtras}`)
         : prompt;
       const finalPrompt = filteredPrompt && this.contextStore.sanitizeText(scopeId, filteredPrompt);
       if (!finalPrompt?.trim()) throw new ImageGenerationError('图片描述未通过会话防火墙');
@@ -602,19 +614,29 @@ export class AcpBridge {
 
   async wakeScheduledTask(event: ScheduledTaskWake, canDeliver: () => boolean = () => true): Promise<ScheduledTaskWakeResult> {
     const { scopeId, userId } = event;
-    const group = positiveId(scopeId);
-    if (!group || String(group) !== scopeId || !Number.isSafeInteger(userId) || userId <= 0) return 'unavailable';
+    const target = parseScheduledScope(scopeId);
+    if (!target || !Number.isSafeInteger(userId) || userId <= 0) return 'unavailable';
+    if (target.kind === 'private' && target.userId !== userId) return 'unavailable';
     const canRun = () => {
       const config = this.configService.get();
-      if (this.sendLifetime.signal.aborted || config.qq.botId === userId || !config.qq.groupIds.includes(group)
-          || this.configService.getEffectiveGroupConfig(scopeId).readOnly || !this.scheduledTaskHooks?.enabled(scopeId)
-          || (event.expiresAt !== undefined && Date.now() >= event.expiresAt) || !canDeliver()) return false;
-      const role = this.awareness.roster.getMember(scopeId, userId)?.role;
+      if (this.sendLifetime.signal.aborted || config.qq.botId === userId) return false;
+      if (target.kind === 'group') {
+        if (!config.qq.groupIds.includes(target.groupId)) return false;
+      } else {
+        if (!config.qq.privateEnabled) return false;
+        if (config.bridge.privateHighPrivOnly && !config.qq.highPrivilegeIds.includes(userId)) return false;
+      }
+      if (this.configService.getEffectiveGroupConfig(scopeId).readOnly
+          || !this.scheduledTaskHooks?.enabled(scopeId)
+          || (event.expiresAt !== undefined && Date.now() >= event.expiresAt)
+          || !canDeliver()) return false;
+      const role = target.kind === 'group' ? this.awareness.roster.getMember(scopeId, userId)?.role : undefined;
       const permissions = this.permission.resolvePermissions({ scopeId, userId, qqRole: role });
-      return !permissions.isBlocked && permissions.canTrigger;
+      return !permissions.isBlocked && permissions.canTrigger && permissions.chatCapabilities.scheduledTasks;
     };
     if (!canRun()) return 'unavailable';
-    return this.getOrCreateLoop(scopeId).enqueueScheduledTask(event, { scopeId, userId }, canRun);
+    const role = target.kind === 'group' ? this.awareness.roster.getMember(scopeId, userId)?.role : undefined;
+    return this.getOrCreateLoop(scopeId).enqueueScheduledTask(event, { scopeId, userId, qqRole: role }, canRun);
   }
 
   setSessionLifecycleListener(listener?: (info: LoopTrackedSessionInfo) => void): void {
@@ -710,6 +732,7 @@ export class AcpBridge {
           getSessionModelOverrides: scope => this.configService.get().groups[scope]?.acp,
           setPendingReaction: (scope, msgId, active) => this.setPendingReaction(scope, msgId, active),
           onSessionTracked: info => this.sessionLifecycleListener?.(info),
+          isScheduledTasksEnabled: () => Boolean(this.scheduledTaskHooks?.enabled(scopeId)),
         },
       );
       this.loops.set(scopeId, loop);
@@ -1144,6 +1167,7 @@ export class AcpBridge {
     readonly replyToText?: string;
     readonly targetUserId?: number;
     readonly canSend?: () => boolean;
+    readonly strictReminderPayload?: boolean;
   }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }> {
     const target = this.resolveOneBotTarget(params.scopeId);
     if (!target) return { sent: false, reason: 'invalid_scope' };
@@ -1233,11 +1257,15 @@ export class AcpBridge {
     if (!finalSegments?.some(segment => segment.type !== 'reply')) {
       return { sent: false, reason: 'empty_payload' };
     }
-    if (params.canSend && (!params.canSend()
-        || !finalSegments.some(segment => segment.type === 'at' && String(segment.data.qq) === String(params.targetUserId))
-        || finalSegments.some(segment => segment.type !== 'text'
-          && (segment.type !== 'at' || String(segment.data.qq) !== String(params.targetUserId)))
-        || !finalSegments.some(segment => segment.type === 'text' && String(segment.data.text ?? '').trim()))) {
+    if (params.canSend && !params.canSend()) {
+      return { sent: false, reason: 'scheduled_target_unavailable' };
+    }
+    if (params.strictReminderPayload && (
+      (!target.isPrivate && !finalSegments.some(segment => segment.type === 'at' && String(segment.data.qq) === String(params.targetUserId)))
+      || finalSegments.some(segment => segment.type !== 'text'
+        && (target.isPrivate || segment.type !== 'at' || String(segment.data.qq) !== String(params.targetUserId)))
+      || !finalSegments.some(segment => segment.type === 'text' && String(segment.data.text ?? '').trim())
+    )) {
       return { sent: false, reason: 'scheduled_target_unavailable' };
     }
 

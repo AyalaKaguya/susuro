@@ -27,6 +27,7 @@ import {
   FirewallEngine,
   GatewayModelTomlSchema,
   HumanlikeEngine,
+  MemberPersonaStore,
   OneBotClient,
   ONEBOT_MAX_MESSAGE_SEGMENTS,
   PermissionEngine,
@@ -106,6 +107,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   readonly awareness: AwarenessEngine;
   readonly humanlike: HumanlikeEngine;
   readonly directory: ContactDirectory;
+  readonly personas: MemberPersonaStore;
   readonly sandbox: SandboxManager;
   readonly acp: StdioAcpClient;
   readonly bridge: AcpBridge;
@@ -177,6 +179,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.awareness = core.awareness;
     this.humanlike = core.humanlike;
     this.directory = core.directory;
+    this.personas = core.personas;
     this.sandbox = core.sandbox;
     this.acp = core.acp;
     this.bridge = core.bridge;
@@ -308,6 +311,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     });
     await this.humanlike.flush().catch(() => {});
     await this.permission.audit.flush();
+    this.personas.close();
     this.traffic?.close();
     if (this.ownsConsoleEvents) {
       this.consoleEvents.onModuleDestroy();

@@ -3,6 +3,13 @@ import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import {
+  GLOBAL_PERSONA_SCOPE_KEY,
+  type MemberPersonaStore,
+  type PersonaImageSource,
+  type PersonaNoteSource,
+  type ResolvedMemberPersona,
+} from '../infra/personas/store.js';
+import {
   ImageGenerationError,
   MAX_GENERATED_IMAGE_BYTES,
   rasterImageMime,
@@ -192,6 +199,27 @@ export interface ChatMemberLocationDto {
   readonly hometown?: string;
 }
 
+export interface ChatMemberPersonaDto {
+  readonly scope_type: 'group' | 'private';
+  readonly user_ref: string;
+  readonly display_name: string;
+  readonly has_custom_image: boolean;
+  readonly has_appearance_note: boolean;
+  readonly image_source: PersonaImageSource;
+  readonly note_source: PersonaNoteSource;
+  readonly appearance_note?: string;
+  readonly mime_type?: string;
+  readonly bytes?: number;
+  readonly updated_at?: string;
+  readonly has_global_override: boolean;
+  readonly has_group_override: boolean;
+}
+
+export interface ChatMemberPersonaResult {
+  readonly persona: ChatMemberPersonaDto;
+  readonly personaImage?: { readonly data: string; readonly mimeType: string };
+}
+
 export interface ChatMemberProfileDto {
   readonly user_ref: string;
   readonly scope_type: 'group' | 'private';
@@ -214,6 +242,8 @@ export interface ChatMemberProfileDto {
   readonly recent_message_count: number;
   readonly location: ChatMemberLocationDto | null;
   readonly avatar?: ChatAvatarDto;
+  readonly returned_image_source?: 'custom_persona' | 'qq_avatar';
+  readonly persona?: ChatMemberPersonaDto;
 }
 
 export interface ChatMemberProfileResult {
@@ -536,9 +566,14 @@ export class ChatContextStore {
       readonly awareness?: AwarenessEngine;
       readonly onebot?: OneBotClient;
       readonly sandbox?: SandboxManager;
+      readonly personas?: MemberPersonaStore;
       readonly getManagedGroupIds?: () => readonly number[];
     },
   ) {}
+
+  hasPersonaStore(): boolean {
+    return Boolean(this.deps.personas);
+  }
 
   getMapper(scopeId: string): OpaqueIdMapper {
     const { mapper } = this.getArchive(scopeId);
@@ -2520,11 +2555,56 @@ export class ChatContextStore {
         return { image, ...(label ? { label } : {}) };
       }
 
+      case 'member_persona': {
+        const { uid, userRef } = this.resolveScopeMemberUid(scopeId, {
+          user_ref: ref.userRef,
+          actorUserId: opts?.actorUserId,
+        });
+        const sanitize = (text: string) => this.sanitizeText(scopeId, text);
+        const resolvedPersona = this.deps.personas?.resolveEffective(scopeId, uid);
+        const personaNote = resolvedPersona?.appearanceNote
+          ? sanitize(resolvedPersona.appearanceNote)
+          : undefined;
+        const customImg = resolvedPersona?.effectiveImageLayer && this.deps.personas
+          ? await this.deps.personas.readPersonaImage(resolvedPersona.effectiveImageLayer).catch(() => null)
+          : null;
+        if (customImg) {
+          const displayName = sanitize(this.resolveName(scopeId, uid));
+          const defaultLabel = `${displayName}(${userRef})人设`;
+          const label = ref.label ?? sanitize(defaultLabel);
+          return {
+            image: customImg,
+            ...(label ? { label } : {}),
+            ...(personaNote ? { personaNote } : {}),
+          };
+        }
+        const res = await this.getMemberProfile(scopeId, {
+          user_ref: ref.userRef,
+          actorUserId: opts?.actorUserId,
+          include_avatar: true,
+          image_source: 'avatar',
+          cache_in_workspace: Boolean(this.deps.sandbox),
+        }).catch(() => { throw new ImageGenerationError(`无法获取成员 ${ref.userRef} 的头像或人设`); });
+        if (!res.avatarImage?.data) {
+          throw new ImageGenerationError(`无法获取成员 ${ref.userRef} 的头像或人设`);
+        }
+        const bytes = Buffer.from(res.avatarImage.data, 'base64');
+        const image = await toRaster(bytes, `成员 ${ref.userRef} 头像格式不受支持或超过大小限制`);
+        const defaultLabel = `${res.profile.display_name}(${res.profile.user_ref})头像`;
+        const label = ref.label ?? sanitize(defaultLabel);
+        return {
+          image,
+          ...(label ? { label } : {}),
+          ...(personaNote ? { personaNote } : {}),
+        };
+      }
+
       case 'user_avatar': {
         const res = await this.getMemberProfile(scopeId, {
           user_ref: ref.userRef,
           actorUserId: opts?.actorUserId,
           include_avatar: true,
+          image_source: 'avatar',
           cache_in_workspace: Boolean(this.deps.sandbox),
         }).catch(() => { throw new ImageGenerationError(`无法获取成员 ${ref.userRef} 的头像`); });
         if (!res.avatarImage?.data) {
@@ -2730,18 +2810,16 @@ export class ChatContextStore {
     }
   }
 
-  async getMemberProfile(
+  private resolveScopeMemberUid(
     scopeId: string,
-    opts: {
-      readonly user_ref?: string;
-      readonly actorUserId?: number;
-      readonly include_avatar?: boolean;
-      readonly no_cache?: boolean;
-      readonly cache_in_workspace?: boolean;
-    } = {},
-  ): Promise<ChatMemberProfileResult> {
+    opts: { readonly user_ref?: string; readonly actorUserId?: number },
+  ): {
+    readonly uid: number;
+    readonly userRef: string;
+    readonly isGroupScope: boolean;
+    readonly scopeType: 'group' | 'private';
+  } {
     this.seedFromAwarenessIfNeeded(scopeId);
-    const archive = this.getArchive(scopeId);
     const mapper = this.getMapper(scopeId);
 
     let uid: number | undefined;
@@ -2762,11 +2840,273 @@ export class ChatContextStore {
         throw new Error('该成员不属于当前私聊会话');
       }
     } else if (!isGroupScope) {
-      throw new Error('当前会话不支持查询成员资料');
+      throw new Error('当前会话不支持成员资料与人设操作');
     }
 
     mapper.registerSensitiveUserIds([uid]);
-    const userRef = mapper.toUserRef(uid);
+    return {
+      uid,
+      userRef: mapper.toUserRef(uid),
+      isGroupScope,
+      scopeType: privMatch ? 'private' : 'group',
+    };
+  }
+
+  private assertCanModifyPersona(
+    targetUid: number,
+    opts: { readonly actorUserId?: number; readonly canModifyOthers?: boolean },
+  ): number {
+    if (!opts.actorUserId || !Number.isSafeInteger(opts.actorUserId) || opts.actorUserId <= 0) {
+      throw new Error('缺少当前发言者身份，无法修改人设');
+    }
+    if (!opts.canModifyOthers && (targetUid !== opts.actorUserId || (this.deps.botId > 0 && targetUid === this.deps.botId))) {
+      throw new Error('普通成员仅可修改或重置自己的人设，无法修改其他成员人设');
+    }
+    return opts.actorUserId;
+  }
+
+  private buildMemberPersonaDto(
+    scopeId: string,
+    scopeType: 'group' | 'private',
+    userRef: string,
+    displayName: string,
+    resolved: ResolvedMemberPersona,
+  ): ChatMemberPersonaDto {
+    const mapper = this.getMapper(scopeId);
+    const sanitize = (text: string) => mapper.sanitizeText(text, id => this.resolveName(scopeId, id));
+    const layer = resolved.effectiveImageLayer;
+    const updatedAtClock = resolved.updatedAt ? formatEpochClock(resolved.updatedAt) : undefined;
+    return {
+      scope_type: scopeType,
+      user_ref: userRef,
+      display_name: displayName || userRef,
+      has_custom_image: resolved.hasCustomImage,
+      has_appearance_note: resolved.hasAppearanceNote,
+      image_source: resolved.imageSource,
+      note_source: resolved.noteSource,
+      ...(resolved.appearanceNote ? { appearance_note: sanitize(resolved.appearanceNote) } : {}),
+      ...(layer?.imageMime ? { mime_type: layer.imageMime } : {}),
+      ...(layer?.imageBytes !== undefined ? { bytes: layer.imageBytes } : {}),
+      ...(updatedAtClock ? { updated_at: updatedAtClock } : {}),
+      has_global_override: Boolean(resolved.global),
+      has_group_override: Boolean(resolved.groupOverride),
+    };
+  }
+
+  async getMemberPersona(
+    scopeId: string,
+    opts: {
+      readonly user_ref?: string;
+      readonly actorUserId?: number;
+      readonly include_image?: boolean;
+    } = {},
+  ): Promise<ChatMemberPersonaResult> {
+    if (!this.deps.personas) {
+      throw new Error('人设存储未启用');
+    }
+    const { uid, userRef, isGroupScope, scopeType } = this.resolveScopeMemberUid(scopeId, opts);
+    if (isGroupScope && this.deps.awareness && !this.deps.awareness.roster.getMember(scopeId, uid)) {
+      await this.deps.awareness.roster.ensureFresh(scopeId, false).catch(() => {});
+    }
+    const mapper = this.getMapper(scopeId);
+    const displayName = mapper.sanitizeText(this.resolveName(scopeId, uid), id => this.resolveName(scopeId, id));
+    const resolved = this.deps.personas.resolveEffective(scopeId, uid);
+    const persona = this.buildMemberPersonaDto(scopeId, scopeType, userRef, displayName, resolved);
+    let personaImage: { readonly data: string; readonly mimeType: string } | undefined;
+    if (opts.include_image !== false && resolved.effectiveImageLayer) {
+      const img = await this.deps.personas.readPersonaImage(resolved.effectiveImageLayer).catch(() => null);
+      if (img) {
+        personaImage = {
+          data: img.bytes.toString('base64'),
+          mimeType: img.mimeType,
+        };
+      }
+    }
+    return {
+      persona,
+      ...(personaImage ? { personaImage } : {}),
+    };
+  }
+
+  async setMemberPersona(
+    scopeId: string,
+    opts: {
+      readonly user_ref?: string;
+      readonly actorUserId?: number;
+      readonly canModifyOthers?: boolean;
+      readonly scope?: 'global' | 'group';
+      readonly asset_ref?: string;
+      readonly workspace_path?: string;
+      readonly appearance_note?: string | null;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<ChatMemberPersonaResult & { readonly saved_scope: 'global' | 'group' }> {
+    if (!this.deps.personas) {
+      throw new Error('人设存储未启用');
+    }
+    const { uid, userRef, isGroupScope } = this.resolveScopeMemberUid(scopeId, opts);
+    const actorUserId = this.assertCanModifyPersona(uid, opts);
+
+    const targetScope = opts.scope ?? 'global';
+    if (targetScope !== 'global' && targetScope !== 'group') {
+      throw new Error('scope 必须是 global 或 group');
+    }
+    if (targetScope === 'group' && !isGroupScope) {
+      throw new Error('仅群聊支持设置单群人设覆写');
+    }
+    if (opts.asset_ref && opts.workspace_path) {
+      throw new Error('不能同时传入 asset_ref 与 workspace_path');
+    }
+
+    let imageBytes: Buffer | undefined;
+    if (opts.asset_ref) {
+      const archive = this.getArchive(scopeId);
+      const asset = archive.assetByRef.get(opts.asset_ref.trim());
+      if (!asset || asset.kind !== 'image') {
+        throw new Error(`图片资源 ${opts.asset_ref} 不存在或不是图片`);
+      }
+      if (asset.msgRef) {
+        const msg = archive.messageByRef.get(asset.msgRef);
+        if (msg?.rawMessageId && this.isMessageRecalled(scopeId, msg.rawMessageId)) {
+          throw new Error(`图片资源 ${opts.asset_ref} 所在消息已撤回`);
+        }
+      }
+      const read = await this.readImageForVision(scopeId, asset.assetRef);
+      imageBytes = Buffer.from(read.data, 'base64');
+    } else if (opts.workspace_path) {
+      if (!this.deps.sandbox) {
+        throw new Error('当前会话工作区不可用');
+      }
+      const absPath = await this.deps.sandbox.resolveSafePath(scopeId, opts.workspace_path);
+      const st = await stat(absPath);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_GENERATED_IMAGE_BYTES) {
+        throw new Error('工作区人设图片不存在或超过大小限制');
+      }
+      imageBytes = await readFile(absPath);
+    }
+
+    if (imageBytes === undefined && opts.appearance_note === undefined) {
+      throw new Error('请至少提供 asset_ref / workspace_path 或 appearance_note');
+    }
+
+    const sanitizedNote = opts.appearance_note === undefined || opts.appearance_note === null
+      ? opts.appearance_note
+      : this.sanitizeText(scopeId, opts.appearance_note);
+
+    await this.deps.personas.upsertPersona({
+      scopeKey: targetScope === 'group' ? scopeId : GLOBAL_PERSONA_SCOPE_KEY,
+      userId: uid,
+      imageBytes,
+      appearanceNote: sanitizedNote,
+      updatedByUserId: actorUserId,
+      updatedBySource: 'chat',
+      signal: opts.signal,
+    });
+
+    const result = await this.getMemberPersona(scopeId, {
+      user_ref: userRef,
+      actorUserId,
+      include_image: Boolean(imageBytes),
+    });
+    return {
+      saved_scope: targetScope,
+      ...result,
+    };
+  }
+
+  async clearMemberPersona(
+    scopeId: string,
+    opts: {
+      readonly user_ref?: string;
+      readonly actorUserId?: number;
+      readonly canModifyOthers?: boolean;
+      readonly scope?: 'auto' | 'group' | 'global' | 'all';
+      readonly clear_image?: boolean;
+      readonly clear_note?: boolean;
+    },
+  ): Promise<{
+    readonly cleared_scopes: readonly ('group' | 'global')[];
+    readonly persona: ChatMemberPersonaDto;
+  }> {
+    if (!this.deps.personas) {
+      throw new Error('人设存储未启用');
+    }
+    const { uid, userRef, isGroupScope } = this.resolveScopeMemberUid(scopeId, opts);
+    const actorUserId = this.assertCanModifyPersona(uid, opts);
+
+    const clearImage = opts.clear_image !== false;
+    const clearNote = opts.clear_note !== false;
+    if (!clearImage && !clearNote) {
+      throw new Error('clear_image 与 clear_note 不能同时为 false');
+    }
+
+    const scopeMode = opts.scope ?? 'auto';
+    if (scopeMode !== 'auto' && scopeMode !== 'group' && scopeMode !== 'global' && scopeMode !== 'all') {
+      throw new Error('scope 必须是 auto、group、global 或 all');
+    }
+    if (scopeMode === 'group' && !isGroupScope) {
+      throw new Error('仅群聊支持清除单群人设覆写');
+    }
+
+    const clearOpts = {
+      clearImage,
+      clearNote,
+      updatedByUserId: actorUserId,
+      updatedBySource: 'chat' as const,
+    };
+    const clearedScopes: Array<'group' | 'global'> = [];
+
+    if (scopeMode === 'auto') {
+      const current = this.deps.personas.resolveEffective(scopeId, uid);
+      if (isGroupScope && current.groupOverride) {
+        if (await this.deps.personas.clearPersona(scopeId, uid, clearOpts)) {
+          clearedScopes.push('group');
+        }
+      } else if (await this.deps.personas.clearPersona(GLOBAL_PERSONA_SCOPE_KEY, uid, clearOpts)) {
+        clearedScopes.push('global');
+      }
+    } else if (scopeMode === 'group') {
+      if (await this.deps.personas.clearPersona(scopeId, uid, clearOpts)) {
+        clearedScopes.push('group');
+      }
+    } else if (scopeMode === 'global') {
+      if (await this.deps.personas.clearPersona(GLOBAL_PERSONA_SCOPE_KEY, uid, clearOpts)) {
+        clearedScopes.push('global');
+      }
+    } else {
+      if (isGroupScope && await this.deps.personas.clearPersona(scopeId, uid, clearOpts)) {
+        clearedScopes.push('group');
+      }
+      if (await this.deps.personas.clearPersona(GLOBAL_PERSONA_SCOPE_KEY, uid, clearOpts)) {
+        clearedScopes.push('global');
+      }
+    }
+
+    const latest = await this.getMemberPersona(scopeId, {
+      user_ref: userRef,
+      actorUserId,
+      include_image: false,
+    });
+    return {
+      cleared_scopes: clearedScopes,
+      persona: latest.persona,
+    };
+  }
+
+  async getMemberProfile(
+    scopeId: string,
+    opts: {
+      readonly user_ref?: string;
+      readonly actorUserId?: number;
+      readonly include_avatar?: boolean;
+      readonly image_source?: 'persona' | 'avatar';
+      readonly no_cache?: boolean;
+      readonly cache_in_workspace?: boolean;
+    } = {},
+  ): Promise<ChatMemberProfileResult> {
+    const { uid, userRef, isGroupScope, scopeType } = this.resolveScopeMemberUid(scopeId, opts);
+    const archive = this.getArchive(scopeId);
+    const mapper = this.getMapper(scopeId);
     const noCache = opts.no_cache === true;
     const includeAvatar = opts.include_avatar !== false;
     const cacheInWorkspace = opts.cache_in_workspace !== false;
@@ -2827,12 +3167,39 @@ export class ChatContextStore {
         }
       : null;
 
-    const avatarOutcome = includeAvatar
-      ? await this.materializeQqAvatar(scopeId, `avatar_${userRef}`, buildUserAvatarUrls(uid, normalized.avatarUrl), {
+    const resolvedPersona = this.deps.personas?.resolveEffective(scopeId, uid);
+    const personaDto = resolvedPersona
+      ? this.buildMemberPersonaDto(scopeId, scopeType, userRef, displayName, resolvedPersona)
+      : undefined;
+
+    let avatarOutcome: {
+      readonly avatar: ChatAvatarDto;
+      readonly avatarImage?: { readonly data: string; readonly mimeType: string };
+    } | undefined;
+    let customPersonaImage: { readonly data: string; readonly mimeType: string } | undefined;
+    let returnedImageSource: 'custom_persona' | 'qq_avatar' | undefined;
+
+    if (includeAvatar) {
+      if (opts.image_source !== 'avatar' && resolvedPersona?.effectiveImageLayer && this.deps.personas) {
+        const customImg = await this.deps.personas.readPersonaImage(resolvedPersona.effectiveImageLayer).catch(() => null);
+        if (customImg) {
+          customPersonaImage = {
+            data: customImg.bytes.toString('base64'),
+            mimeType: customImg.mimeType,
+          };
+          returnedImageSource = 'custom_persona';
+        }
+      }
+      if (!customPersonaImage) {
+        avatarOutcome = await this.materializeQqAvatar(scopeId, `avatar_${userRef}`, buildUserAvatarUrls(uid, normalized.avatarUrl), {
           cacheInWorkspace,
           noCache,
-        })
-      : undefined;
+        });
+        if (avatarOutcome.avatarImage) {
+          returnedImageSource = 'qq_avatar';
+        }
+      }
+    }
 
     const joinTime = formatEpochClock(normalized.joinTimeMs);
     const lastSentTime = formatEpochClock(normalized.lastSentTimeMs);
@@ -2841,7 +3208,7 @@ export class ChatContextStore {
 
     const profile: ChatMemberProfileDto = {
       user_ref: userRef,
-      scope_type: privMatch ? 'private' : 'group',
+      scope_type: scopeType,
       display_name: displayName || userRef,
       ...(normalized.nickname ? { nickname: sanitize(normalized.nickname) } : {}),
       ...(normalized.card ? { card: sanitize(normalized.card) } : {}),
@@ -2861,11 +3228,13 @@ export class ChatContextStore {
       recent_message_count: statItem?.messageCount ?? 0,
       location,
       ...(avatarOutcome ? { avatar: avatarOutcome.avatar } : {}),
+      ...(returnedImageSource ? { returned_image_source: returnedImageSource } : {}),
+      ...(personaDto ? { persona: personaDto } : {}),
     };
 
     return {
       profile,
-      ...(avatarOutcome?.avatarImage ? { avatarImage: avatarOutcome.avatarImage } : {}),
+      ...((customPersonaImage ?? avatarOutcome?.avatarImage) ? { avatarImage: customPersonaImage ?? avatarOutcome?.avatarImage } : {}),
     };
   }
 

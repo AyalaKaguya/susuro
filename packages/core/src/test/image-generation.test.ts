@@ -679,9 +679,9 @@ test('resolveBridgeSystemPrompt upgrades legacy V5 prompt and includes avatar-pe
 
   const upgradedV6 = resolveBridgeSystemPrompt(v6Prompt);
   assert.equal(upgradedV6, DEFAULT_SYSTEM_PROMPT);
-  assert.match(upgradedV6, /默认角色人设与外观参考（包含外貌、发型与服饰特征，但不包含头像中当下的情绪或表情）/u);
-  assert.match(upgradedV6, /generate_image\.reference_images（type="user_avatar"/u);
-  assert.match(upgradedV6, /严禁跳过查头像、严禁编造“原创角色 \/ 不使用真实头像”去替代群友/u);
+  assert.match(upgradedV6, /默认人设与外观参考（包含外貌、发型与服饰特征，但不包含头像中当下的情绪或表情）/u);
+  assert.match(upgradedV6, /generate_image\.reference_images（优先传 type="member_persona"/u);
+  assert.match(upgradedV6, /严禁跳过查询或编造“原创角色\/不使用头像”去替代群友/u);
   assert.equal(resolveBridgeSystemPrompt('自定义群人设'), '自定义群人设');
 });
 

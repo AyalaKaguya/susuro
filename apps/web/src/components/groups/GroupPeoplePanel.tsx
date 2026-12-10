@@ -3,37 +3,67 @@
 import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type { GroupMemberItem } from '@susuro/contracts';
 import { DataTable } from '@/components/DataTable';
+import { MemberPersonaSheet } from '@/components/personas/MemberPersonaSheet';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 
-type MemberFilterMode = 'all' | 'active' | 'staff';
+type MemberFilterMode = 'all' | 'active' | 'staff' | 'persona';
 const PEOPLE_PAGE_SIZE = 50;
 
+function personaStatusBadge(persona: GroupMemberItem['persona']) {
+  if (!persona || (!persona.hasCustomImage && !persona.hasAppearanceNote)) {
+    return { label: '默认头像', className: '', variant: 'outline' as const };
+  }
+  if (persona.imageSource === 'group_override') {
+    return { label: '本群覆写', className: 'status-badge-ok', variant: 'default' as const };
+  }
+  if (persona.imageSource === 'global') {
+    return { label: '全局人设', className: 'status-badge-ok', variant: 'default' as const };
+  }
+  return {
+    label: persona.noteSource === 'group_override' ? '本群文字' : '全局文字',
+    className: '',
+    variant: 'secondary' as const,
+  };
+}
+
 export function GroupPeoplePanel({
+  scopeId,
   members,
   onFilterByMember,
+  onPersonaUpdated,
 }: {
+  readonly scopeId?: string;
   readonly members: readonly GroupMemberItem[];
   readonly onFilterByMember: (userId: number) => void;
+  readonly onPersonaUpdated?: () => void;
 }) {
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const [mode, setMode] = useState<MemberFilterMode>('all');
   const [page, setPage] = useState(1);
+  const [editingMember, setEditingMember] = useState<{ userId: number; displayName: string } | null>(null);
+
+  const customPersonaCount = useMemo(
+    () => members.filter(m => m.persona?.hasCustomImage || m.persona?.hasAppearanceNote).length,
+    [members],
+  );
 
   const filtered = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
     return members.filter(m => {
       if (mode === 'active' && !m.isActive5m && m.messageCountRecent === 0) return false;
       if (mode === 'staff' && m.role !== 'owner' && m.role !== 'admin' && !m.isBot) return false;
+      if (mode === 'persona' && !m.persona?.hasCustomImage && !m.persona?.hasAppearanceNote) return false;
       if (!q) return true;
       return (
         m.displayName.toLowerCase().includes(q) ||
         String(m.userId).includes(q) ||
         m.permissionRole.toLowerCase().includes(q) ||
-        (m.lastMessagePreview?.toLowerCase().includes(q) ?? false)
+        (m.lastMessagePreview?.toLowerCase().includes(q) ?? false) ||
+        (m.persona?.appearanceNote?.toLowerCase().includes(q) ?? false)
       );
     });
   }, [members, deferredQuery, mode]);
@@ -59,7 +89,7 @@ export function GroupPeoplePanel({
             aria-label="筛选成员"
             value={query}
             onChange={e => setQuery(e.target.value)}
-            placeholder="搜索称呼 / QQ / 权限"
+            placeholder="搜索称呼 / QQ / 权限 / 人设"
           />
         </search>
 
@@ -76,6 +106,7 @@ export function GroupPeoplePanel({
           <ToggleGroupItem value="all">全部 ({members.length})</ToggleGroupItem>
           <ToggleGroupItem value="active">活跃</ToggleGroupItem>
           <ToggleGroupItem value="staff">管理</ToggleGroupItem>
+          <ToggleGroupItem value="persona">已设人设 ({customPersonaCount})</ToggleGroupItem>
         </ToggleGroup>
       </div>
 
@@ -107,6 +138,34 @@ export function GroupPeoplePanel({
             key: 'permissionRole',
             label: '权限',
             render: m => <Badge variant="outline">{m.permissionRole}</Badge>,
+          },
+          {
+            key: 'persona',
+            label: '人设 Alt',
+            render: m => {
+              const status = personaStatusBadge(m.persona);
+              return (
+                <div className="flex max-w-[200px] items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="h-auto px-1.5 py-0.5"
+                    aria-label={`${status.label}：管理 ${m.displayName} 的人设`}
+                    onClick={() => setEditingMember({ userId: m.userId, displayName: m.displayName })}
+                  >
+                    <Badge variant={status.variant} className={`${status.className} text-[10px]`}>
+                      {status.label}
+                    </Badge>
+                  </Button>
+                  {m.persona?.appearanceNote ? (
+                    <span className="truncate text-[11px] text-muted-foreground">
+                      {m.persona.appearanceNote}
+                    </span>
+                  ) : null}
+                </div>
+              );
+            },
           },
           {
             key: 'count',
@@ -172,6 +231,17 @@ export function GroupPeoplePanel({
           </Button>
         </div>
       </div>
+
+      <MemberPersonaSheet
+        open={editingMember !== null}
+        onOpenChange={open => {
+          if (!open) setEditingMember(null);
+        }}
+        userId={editingMember?.userId ?? null}
+        displayName={editingMember?.displayName}
+        scopeId={scopeId}
+        onUpdated={onPersonaUpdated}
+      />
     </div>
   );
 }

@@ -186,6 +186,8 @@ export {
   type ChatGroupNoticeDto,
   type ChatMemberDto,
   type ChatMemberLocationDto,
+  type ChatMemberPersonaDto,
+  type ChatMemberPersonaResult,
   type ChatMemberProfileDto,
   type ChatMemberProfileResult,
   type ChatMessageDto,
@@ -246,10 +248,23 @@ export type {
   AdminScheduledTaskSummary,
   ScheduleTaskInput,
   ScheduledTaskHooks,
+  ScheduledTaskMode,
   ScheduledTaskSummary,
   ScheduledTaskWake,
   ScheduledTaskWakeResult,
 } from './bridge/scheduled-tasks.js';
+export {
+  DEFAULT_SCHEDULED_TIMEZONE,
+  MIN_CRON_INTERVAL_MS,
+  computeNextCronRun,
+  isValidTimeZone,
+  normalizeCronExpression,
+  parseCronExpression,
+  parseScheduledScope,
+  validateCronSchedule,
+  type ParsedCronExpression,
+  type ScheduledScopeTarget,
+} from './bridge/scheduled-cron.js';
 export {
   QQ_SINGLE_MESSAGE_MAX_CHARS,
   countGroupPromptMentions,
@@ -314,6 +329,22 @@ export {
   type NamedRasterReference,
   type PackedReferenceImages,
 } from './infra/gateway/image-compose.js';
+export {
+  MemberPersonaStore,
+  GLOBAL_PERSONA_SCOPE_KEY,
+  MAX_PERSONA_IMAGE_BYTES,
+  MAX_PERSONA_NOTE_CHARS,
+  assertValidPersonaUserId,
+  normalizeAppearanceNote,
+  normalizePersonaScopeKey,
+  type PersonaImageSource,
+  type PersonaNoteSource,
+  type PersonaScopeKind,
+  type PersonaUpdatedSource,
+  type ResolvedMemberPersona,
+  type StoredPersonaLayer,
+  type UpsertMemberPersonaInput,
+} from './infra/personas/store.js';
 export {
   DomainEventBus,
   type CoreDomainEvent,

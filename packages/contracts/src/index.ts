@@ -326,6 +326,59 @@ export interface GroupSummary {
   readonly sessionBusy: boolean;
 }
 
+export type MemberPersonaScopeKind = 'global' | 'group';
+export type MemberPersonaSource = 'group_override' | 'global' | 'avatar_fallback';
+export type MemberPersonaNoteSource = 'group_override' | 'global' | 'none';
+
+export interface MemberPersonaLayer {
+  readonly scopeKey: string;
+  readonly scopeKind: MemberPersonaScopeKind;
+  readonly hasImage: boolean;
+  readonly imageMimeType?: string;
+  readonly imageBytes?: number;
+  readonly imageSha256?: string;
+  readonly appearanceNote?: string;
+  readonly updatedAt: number;
+  readonly updatedByUserId?: number;
+  readonly updatedBySource: 'chat' | 'console';
+  readonly imageEndpoint?: string;
+}
+
+export interface MemberPersonaSummary {
+  readonly hasCustomImage: boolean;
+  readonly hasAppearanceNote: boolean;
+  readonly imageSource: MemberPersonaSource;
+  readonly noteSource: MemberPersonaNoteSource;
+  readonly appearanceNote?: string;
+  readonly updatedAt?: number;
+  readonly imageEndpoint?: string;
+}
+
+export interface MemberPersonaDetailResponse {
+  readonly scopeId?: string;
+  readonly userId: number;
+  readonly displayName: string;
+  readonly avatarEndpoint: string;
+  readonly effective: MemberPersonaSummary;
+  readonly global: MemberPersonaLayer | null;
+  readonly groupOverride: MemberPersonaLayer | null;
+}
+
+export interface MemberPersonaListItem {
+  readonly userId: number;
+  readonly displayName: string;
+  readonly scopeKey: string;
+  readonly scopeKind: MemberPersonaScopeKind;
+  readonly hasImage: boolean;
+  readonly imageMimeType?: string;
+  readonly imageBytes?: number;
+  readonly appearanceNote?: string;
+  readonly updatedAt: number;
+  readonly updatedBySource: 'chat' | 'console';
+  readonly imageEndpoint?: string;
+  readonly avatarEndpoint: string;
+}
+
 export interface GroupMemberItem {
   readonly userId: number;
   readonly displayName: string;
@@ -338,6 +391,7 @@ export interface GroupMemberItem {
   readonly lastMessagePreview: string | null;
   readonly isBot: boolean;
   readonly isActive5m: boolean;
+  readonly persona?: MemberPersonaSummary;
 }
 
 export interface GroupDetail extends GroupSummary {
@@ -398,6 +452,7 @@ export interface GroupMemberProfileDetail {
   readonly messageCountRecent: number;
   readonly location: GroupMemberLocation | null;
   readonly avatarEndpoint: string;
+  readonly persona?: MemberPersonaSummary;
 }
 
 export interface GroupNoticeItem {
@@ -849,23 +904,50 @@ export interface TokenUsageResponse {
 }
 
 export type ScheduledTaskStatus = 'pending' | 'running' | 'sent' | 'cancelled' | 'expired' | 'failed';
+export type ScheduledTaskMode = 'reminder' | 'agent_turn';
 
 export interface ScheduledTask {
   readonly id: string;
   readonly scopeId: string;
   readonly userId: number;
   readonly title: string;
+  readonly mode: ScheduledTaskMode;
+  readonly prompt: string | null;
+  readonly cronExpr: string | null;
+  readonly timezone: string;
   readonly dueAt: number;
   readonly expiresAt: number | null;
   readonly status: ScheduledTaskStatus;
+  readonly runCount: number;
+  readonly maxRuns: number | null;
+  readonly lastRunAt: number | null;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly result: string | null;
 }
 
+export interface ScheduledTaskScopeSetting {
+  readonly scopeId: string;
+  readonly scopeType: 'global' | 'group' | 'private';
+  readonly label: string;
+  readonly enabled: boolean;
+  readonly hasOverride: boolean;
+  readonly readOnly: boolean;
+  readonly available: boolean;
+  readonly unavailableReason?: string;
+}
+
+export interface ScheduledTaskSettingsResponse {
+  readonly asOf: number;
+  readonly globalEnabled: boolean;
+  readonly privateEnabled: boolean;
+  readonly scopes: readonly ScheduledTaskScopeSetting[];
+}
+
 export interface ScheduledTasksResponse {
   readonly asOf: number;
   readonly tasks: readonly ScheduledTask[];
+  readonly settings?: ScheduledTaskSettingsResponse;
 }
 
 export interface HumanlikeBypassCounts {

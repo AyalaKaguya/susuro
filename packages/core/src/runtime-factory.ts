@@ -9,6 +9,7 @@ import { DomainEventBus } from './infra/events/domain-event-bus.js';
 import { FirewallEngine, type FirewallMessageBlock } from './infra/firewall/engine.js';
 import { HumanlikeEngine } from './infra/humanlike/engine.js';
 import { PermissionEngine } from './infra/permission/engine.js';
+import { MemberPersonaStore } from './infra/personas/store.js';
 import { SandboxManager } from './infra/sandbox/manager.js';
 import { OneBotClient } from './onebot/client.js';
 
@@ -16,6 +17,7 @@ export interface CoreRuntimeOptions {
   readonly baseDir: string;
   readonly awarenessStorageDir?: string;
   readonly directoryStorageDir?: string;
+  readonly personaStorageDir?: string;
   readonly onFirewallBlock?: (event: FirewallMessageBlock) => void;
   readonly onAcpRuntimeStateChange?: (status: {
     readonly state: 'idle' | 'starting' | 'ready' | 'error';
@@ -34,6 +36,7 @@ export interface CoreRuntimeBundle {
   readonly awareness: AwarenessEngine;
   readonly humanlike: HumanlikeEngine;
   readonly directory: ContactDirectory;
+  readonly personas: MemberPersonaStore;
   readonly sandbox: SandboxManager;
   readonly acp: StdioAcpClient;
   readonly bridge: AcpBridge;
@@ -70,6 +73,7 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
     botId: initial.qq.botId,
   });
   directory.seedFromConfig(initial);
+  const personas = new MemberPersonaStore(options.personaStorageDir ?? path.join(rootDir, '.run', 'personas'));
   permission.setMembershipResolver((userId, managedGroupIds) =>
     directory.isUserInGroups(userId, managedGroupIds)
     || awareness.roster.hasMemberInGroups(userId, managedGroupIds),
@@ -96,6 +100,7 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
     firewall,
     undefined,
     humanlike,
+    personas,
   );
 
   return {
@@ -108,6 +113,7 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
     awareness,
     humanlike,
     directory,
+    personas,
     sandbox,
     acp,
     bridge,

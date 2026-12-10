@@ -1,8 +1,17 @@
+export type ScheduledTaskMode = 'reminder' | 'agent_turn';
+
 export interface ScheduledTaskSummary {
   readonly id: string;
   readonly title: string;
   readonly dueAt: number | null;
   readonly status: string;
+  readonly mode?: ScheduledTaskMode;
+  readonly prompt?: string | null;
+  readonly cronExpr?: string | null;
+  readonly timezone?: string;
+  readonly runCount?: number;
+  readonly maxRuns?: number | null;
+  readonly lastRunAt?: number | null;
 }
 
 export interface AdminScheduledTaskSummary extends ScheduledTaskSummary {
@@ -13,6 +22,11 @@ export interface ScheduleTaskInput {
   readonly id?: string;
   readonly title: string;
   readonly dueAt: number;
+  readonly mode?: ScheduledTaskMode;
+  readonly prompt?: string | null;
+  readonly cronExpr?: string | null;
+  readonly timezone?: string;
+  readonly maxRuns?: number | null;
 }
 
 export interface ScheduledTaskHooks {
@@ -31,6 +45,11 @@ export interface ScheduledTaskWake {
   readonly title: string;
   readonly dueAt: number | null;
   readonly expiresAt?: number;
+  readonly mode?: ScheduledTaskMode;
+  readonly prompt?: string | null;
+  readonly cronExpr?: string | null;
+  readonly timezone?: string;
+  readonly runCount?: number;
 }
 
 export type ScheduledTaskWakeResult = 'sent' | 'skipped' | 'unavailable' | 'uncertain';

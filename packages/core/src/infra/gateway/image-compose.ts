@@ -17,6 +17,7 @@ const FFMPEG_TIMEOUT_MS = 10_000;
 export interface NamedRasterReference {
   readonly image: WorkspaceRasterImage;
   readonly label?: string;
+  readonly personaNote?: string;
 }
 
 export type CollageCompositor = (

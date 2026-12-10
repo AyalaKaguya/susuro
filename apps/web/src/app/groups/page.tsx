@@ -308,10 +308,14 @@ function GroupsContent() {
                   <TabsContent value="people" className="mt-0 flex min-h-0 flex-1 flex-col">
                     <ScrollArea className="min-h-0 flex-1">
                       <GroupPeoplePanel
+                        scopeId={detail.scopeId}
                         members={detail.members}
                         onFilterByMember={userId => {
                           setSelectedUserId(userId);
                           setActiveTab('timeline');
+                        }}
+                        onPersonaUpdated={() => {
+                          void syncDetail();
                         }}
                       />
                     </ScrollArea>

@@ -12,6 +12,7 @@ import { MemoryController } from './controllers/memory.controller.js';
 import { ModelsController } from './controllers/models.controller.js';
 import { OverviewController } from './controllers/overview.controller.js';
 import { PermissionsController } from './controllers/permissions.controller.js';
+import { PersonasController } from './controllers/personas.controller.js';
 import { SandboxesController } from './controllers/sandboxes.controller.js';
 import { TokensController } from './controllers/tokens.controller.js';
 import { ScheduledTasksController } from './controllers/scheduled-tasks.controller.js';
@@ -21,6 +22,7 @@ import { GroupConsoleService } from './runtime/group-console.service.js';
 import { GroupMessageMediaService } from './runtime/group-message-media.js';
 import { HumanlikeConsoleService } from './runtime/humanlike-console.service.js';
 import { MemoryLabService } from './runtime/memory-lab.service.js';
+import { PersonaConsoleService } from './runtime/persona-console.service.js';
 import { SandboxAuditService } from './runtime/sandbox-audit.service.js';
 import { ScheduledTaskService } from './runtime/scheduled-task.service.js';
 import { SusuroRuntimeService } from './runtime/susuro-runtime.service.js';
@@ -40,6 +42,7 @@ import { AgentWorkbenchService } from './runtime/agent-workbench.service.js';
     HumanlikeController,
     FirewallController,
     PermissionsController,
+    PersonasController,
     SandboxesController,
     AuditController,
     TokensController,
@@ -54,6 +57,7 @@ import { AgentWorkbenchService } from './runtime/agent-workbench.service.js';
     SandboxAuditService,
     ScheduledTaskService,
     MemoryLabService,
+    PersonaConsoleService,
     TokenUsageService,
     AgentWorkbenchService,
     ConsoleTokenGuard,

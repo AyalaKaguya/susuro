@@ -450,7 +450,7 @@ export function FirewallStageEditor({
             onChange={v => onUpdateField('memory_recall_enabled', v, true)}
           />
           <SwitchField
-            label="允许用户请求的定时提醒"
+            label="允许用户请求的定时任务"
             checked={asBool(fw.scheduled_task_agent_enabled, false)}
             onChange={v => onUpdateField('scheduled_task_agent_enabled', v, true)}
           />

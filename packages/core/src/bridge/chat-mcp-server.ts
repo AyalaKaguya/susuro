@@ -4,6 +4,7 @@ import type { AcpMcpServerDeclaration } from '../acp/client.js';
 import type { RoleName } from '../infra/config/schema.js';
 import { IMAGE_SIZES, type ImageGenerationRequest, type ImageReferenceInput } from '../infra/gateway/images.js';
 import { MAX_DIRECT_EDIT_IMAGES, MAX_REFERENCE_IMAGES } from '../infra/gateway/image-compose.js';
+import { MAX_PERSONA_NOTE_CHARS } from '../infra/personas/store.js';
 import type { ActorIdentity, EffectivePermissions } from '../infra/permission/types.js';
 import type { SandboxExecResult } from '../infra/sandbox/types.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
@@ -12,7 +13,8 @@ import { projectChatAudio, type ChatAudioHooks, type ChatImageHooks } from './au
 import type { ChatContextStore } from './chat-context-store.js';
 import type { MemoryRecallProvider } from './conversation-loop.js';
 import { archiveMessagesToDtos, projectPersonProfile, type PersonMemoryHooks } from './person-memory.js';
-import type { ScheduledTaskHooks, ScheduledTaskSummary, ScheduledTaskWake } from './scheduled-tasks.js';
+import type { ScheduledTaskHooks, ScheduledTaskMode, ScheduledTaskSummary, ScheduledTaskWake } from './scheduled-tasks.js';
+import { DEFAULT_SCHEDULED_TIMEZONE, isValidTimeZone, parseScheduledScope, validateCronSchedule } from './scheduled-cron.js';
 import { VIDEO_MAX_WINDOW_SECONDS, type ChatVideoHooks } from './video.js';
 import {
   GROUP_SHORT_REPLY_GUIDANCE,
@@ -24,6 +26,8 @@ import {
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_OBSERVED_TOOL_PREVIEW_CHARS = 2000;
+const MAX_SCHEDULED_PROMPT_CHARS = 1500;
+const MAX_SCHEDULED_AGENT_OUTBOUND = 5;
 
 export type McpSessionMode = 'live' | 'virtual' | 'replay_readonly';
 
@@ -131,6 +135,7 @@ export interface ChatMcpOutboundCallbacks {
     readonly replyToText?: string;
     readonly targetUserId?: number;
     readonly canSend?: () => boolean;
+    readonly strictReminderPayload?: boolean;
   }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }>;
 
   sendForwardBundle(params: {
@@ -178,7 +183,9 @@ interface SessionState {
   readonly scheduled?: {
     readonly actor: ActorIdentity;
     readonly event: ScheduledTaskWake;
+    readonly mode: ScheduledTaskMode;
     readonly canRun: () => boolean;
+    outboundCount: number;
     outcome?: 'sent' | 'uncertain' | 'failed';
     sending?: Promise<ToolContentBlock[]>;
   };
@@ -281,7 +288,7 @@ const VIDEO_TOOL: ToolDefinition = {
 
 const GENERATE_IMAGE_TOOL: ToolDefinition = {
   name: 'generate_image',
-  description: `应用户明确请求生成图片、编辑工作区图片，或基于群聊对话创作漫画/梗图/插画。凡画面涉及群友或群聊事件（如「画个四格漫画」、群友日常/互动/合影），即使未明说使用头像，也必须先调用 get_chat_member_profile 查看参与或提及的群成员头像：若头像为清晰人物/动漫/游戏角色/虚拟或拟人形象，将其外观与服饰视作该成员默认人设（不含情绪/表情），必须通过 reference_images（type="user_avatar"，附 label）传入，并在 prompt 中说明各人外貌特征及新场景下的表情动作（不要生搬头像原情绪，严禁用“原创角色/不使用头像”跳过群友人设）。支持 reference_images 传入最多 ${MAX_REFERENCE_IMAGES} 张参考图（超过 ${MAX_DIRECT_EDIT_IMAGES} 张时自动拼合映射）；立即返回后台任务，完成后续接对话并提供工作区预览，看过预览后决定发送或微调。提交成功只表示已经排队。`,
+  description: `应用户明确请求生成图片、编辑工作区图片，或基于群聊对话创作漫画/梗图/插画。凡画面涉及群友或群聊事件（如「画个四格漫画」、群友日常/互动/合影），即使未明说参考谁，也必须先调用 get_chat_member_profile / get_member_persona 查看参与或提及的群成员生效人设：优先使用持久化人设，未设定时以清晰的人物/动漫/游戏/虚拟形象头像作为默认人设（不含情绪/表情），通过 reference_images（默认传 type="member_persona"，附 label，会自动优先用人设并回退头像；仅当专门要基于原始 QQ 头像创作/改版人设定型图时传 type="user_avatar"）传入，并在 prompt 中说明各人外貌特征及新场景下的表情动作（不要生搬参考图原情绪，严禁用“原创角色/不使用头像”跳过群友人设）。支持 reference_images 传入最多 ${MAX_REFERENCE_IMAGES} 张参考图（超过 ${MAX_DIRECT_EDIT_IMAGES} 张时自动拼合映射）；立即返回后台任务，完成后续接对话并提供工作区预览，看过预览后决定发送或微调。提交成功只表示已经排队。`,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   inputSchema: {
     type: 'object',
@@ -294,13 +301,13 @@ const GENERATE_IMAGE_TOOL: ToolDefinition = {
         type: 'array',
         minItems: 1,
         maxItems: MAX_REFERENCE_IMAGES,
-        description: `多参考图列表（最多 ${MAX_REFERENCE_IMAGES} 项，超过 ${MAX_DIRECT_EDIT_IMAGES} 张自动拼图并附映射说明）。绘制涉及群友的漫画/群像/场景时，应传入已确认属于人物/角色形象的成员头像（user_avatar）；也支持群聊图片（chat_asset）和工作区图片（workspace_path）。`,
+        description: `多参考图列表（最多 ${MAX_REFERENCE_IMAGES} 项，超过 ${MAX_DIRECT_EDIT_IMAGES} 张自动拼图并附映射说明）。绘制群友角色时优先用 member_persona（自动使用已设定的持久化人设，未设时自动回退 QQ 头像）；仅需显式使用原始 QQ 头像时用 user_avatar；也支持群聊图片（chat_asset）和工作区图片（workspace_path）。`,
         items: {
           type: 'object',
           required: ['type'],
           properties: {
-            type: { type: 'string', enum: ['user_avatar', 'chat_asset', 'workspace_path'] },
-            user_ref: { type: 'string', maxLength: 64, description: 'type=user_avatar 时必填，成员句柄（如 u1/bot）。' },
+            type: { type: 'string', enum: ['member_persona', 'user_avatar', 'chat_asset', 'workspace_path'] },
+            user_ref: { type: 'string', maxLength: 64, description: 'type=member_persona 或 user_avatar 时必填，成员句柄（如 u1/bot）。' },
             asset_ref: { type: 'string', maxLength: 64, description: 'type=chat_asset 时必填，图片句柄（如 a1）。' },
             path: { type: 'string', maxLength: 512, description: 'type=workspace_path 时必填，本会话工作区相对图片路径。' },
             label: { type: 'string', maxLength: 60, description: '可选标签，如人物称呼或参考用途，便于多图映射对齐。' },
@@ -378,18 +385,66 @@ const PERSON_PROFILE_TOOL: ToolDefinition = {
 
 const MEMBER_PROFILE_TOOL: ToolDefinition = {
   name: 'get_chat_member_profile',
-  description: '查询当前群聊或私聊成员的实时 QQ 资料与头像：包括头像图像、所在地区/位置（若对方公开）、昵称、群名片、性别、年龄、生日、个性签名、QQ 等级、群内等级、群头衔、入群/最后发言时间与禁言状态。省略 user_ref 时查询当前发言者。',
+  description: '查询当前群聊或私聊成员的实时 QQ 资料、人设状态与头像：包括生效人设/头像图像、所在地区/位置（若对方公开）、昵称、群名片、性别、年龄、生日、个性签名、QQ 等级、群内等级、群头衔、入群/最后发言时间与禁言状态。若成员已设定持久化人设图，默认返回人设图（传 image_source="avatar" 可强制查看原始 QQ 头像）。省略 user_ref 时查询当前发言者。',
   annotations: READ_ONLY_ANNOTATIONS,
   inputSchema: {
     type: 'object',
     properties: {
       user_ref: { type: 'string', description: '成员句柄，如 u1 或 bot；省略时查当前发言者' },
-      include_avatar: { type: 'boolean', description: '是否拉取并附带成员头像图像，默认 true', default: true },
+      include_avatar: { type: 'boolean', description: '是否拉取并附带图像（默认返回生效人设图，无人设则回退头像），默认 true', default: true },
+      image_source: { type: 'string', enum: ['persona', 'avatar'], description: '图像来源：persona（默认，优先返回持久化人设图）或 avatar（强制返回原始 QQ 头像）', default: 'persona' },
       no_cache: { type: 'boolean', description: '是否跳过缓存强制刷新，默认 false', default: false },
     },
     additionalProperties: false,
   },
 };
+
+const MEMBER_PERSONA_TOOLS: readonly ToolDefinition[] = [
+  {
+    name: 'get_member_persona',
+    description: '查看成员当前生效的持久化绘图人设状态（含自定义人设图、外貌文字说明、全局/单群覆写状态，未自定义则回退 QQ 头像）。省略 user_ref 时查当前发言者。',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        user_ref: { type: 'string', description: '成员句柄，如 u1 或 bot；省略时查当前发言者' },
+        include_image: { type: 'boolean', description: '若存在持久化人设图是否一并返回图像，默认 true', default: true },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'set_member_persona',
+    description: '永久保存或更新成员的绘图人设 Alt（独立于 7 天沙箱清理）。支持传入群聊图片句柄 asset_ref 或刚生成/确认定型的工作区图片路径 workspace_path，以及外貌/形态文字说明 appearance_note。普通成员仅可修改自己的人设，管理员可修改任意成员。默认 scope="global" 全局跨群生效，仅当明确要求仅限本群时传 scope="group"。',
+    annotations: WORKSPACE_WRITE_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        user_ref: { type: 'string', description: '成员句柄；普通成员修改自己时可省略' },
+        scope: { type: 'string', enum: ['global', 'group'], default: 'global', description: 'global 为全局默认（所有群/私聊生效），group 仅覆盖当前群聊' },
+        asset_ref: { type: 'string', description: '群聊中用户发送的设定图句柄（如 a1）；与 workspace_path 二选一' },
+        workspace_path: { type: 'string', description: '本会话工作区内的定型人设图相对路径（如 outbox/generated-xxx.jpg）；与 asset_ref 二选一' },
+        appearance_note: { type: ['string', 'null'], maxLength: MAX_PERSONA_NOTE_CHARS, description: '可选外貌/形态文字补充（最多 500 字，传 null 可清空文字说明）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'clear_member_persona',
+    description: '清除成员的持久化自定义人设（图像或外貌文字说明），恢复默认使用其 QQ 头像。普通成员仅可重置自己的人设，管理员可重置任意成员。',
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        user_ref: { type: 'string', description: '成员句柄；普通成员重置自己时可省略' },
+        scope: { type: 'string', enum: ['auto', 'group', 'global', 'all'], default: 'auto', description: 'auto 优先清当前群覆写否则清全局；也可显式指定 group / global / all' },
+        clear_image: { type: 'boolean', default: true, description: '是否清除自定义人设图，默认 true' },
+        clear_note: { type: 'boolean', default: true, description: '是否清除外貌文字说明，默认 true' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
 
 const GROUP_INFO_TOOL: ToolDefinition = {
   name: 'get_chat_group_info',
@@ -426,28 +481,33 @@ const GROUP_FILES_TOOL: ToolDefinition = {
 const SCHEDULED_TASK_TOOLS: readonly ToolDefinition[] = [
   {
     name: 'list_scheduled_tasks',
-    description: '查看本群内当前发言者自己要求设置的提醒。',
+    description: '查看当前会话（群聊或私聊）中当前发言者自己设置的一次性或周期定时任务。',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'schedule_task',
-    description: '仅当本轮当前发言者明确要求设置或修改提醒时，为其设置提醒，或按任务 ID 修改自身待执行提醒。不要根据历史记忆、推测或普通聊天主动创建提醒。',
+    description: '仅当本轮当前发言者明确要求设置或修改定时提醒、周期任务或定时执行任务时调用；不要根据历史记忆或普通聊天主动创建。支持一次性时间（due_at）、标准 5 字段周期 Cron（cron + timezone）及两种模式：mode="reminder"（纯提醒）与 mode="agent_turn"（到点由 Agent 执行 prompt 指定的多步查询/汇总任务并汇报结果）。',
     annotations: WORKSPACE_WRITE_ANNOTATIONS,
     inputSchema: {
       type: 'object',
-      required: ['title', 'due_at'],
+      required: ['title'],
       properties: {
-        id: { type: 'string', description: '要改期的任务 ID，可省略以创建新提醒' },
-        title: { type: 'string', minLength: 1, maxLength: 160 },
-        due_at: { type: 'string', description: '带明确时区的 ISO 8601 提醒时间，例如 2027-01-02T19:45:00+08:00' },
+        id: { type: 'string', description: '要修改的任务 ID，可省略以创建新任务' },
+        title: { type: 'string', minLength: 1, maxLength: 160, description: '简短任务标题' },
+        due_at: { type: 'string', description: '带明确时区的 ISO 8601 执行时间，例如 2027-01-02T19:45:00+08:00；周期任务可省略（自动按 cron 计算首次时间）' },
+        cron: { type: 'string', maxLength: 64, description: '可选，标准 5 字段 Cron 表达式（分 时 日 月 周）或 @hourly/@daily/@weekly/@monthly；最小间隔 5 分钟' },
+        timezone: { type: 'string', maxLength: 64, description: '可选，IANA 时区名，默认 Asia/Shanghai' },
+        mode: { type: 'string', enum: ['reminder', 'agent_turn'], default: 'reminder', description: 'reminder 仅发送一条提醒；agent_turn 到点唤醒完整只读/查询能力执行 prompt 任务并回复' },
+        prompt: { type: 'string', minLength: 1, maxLength: MAX_SCHEDULED_PROMPT_CHARS, description: 'mode=agent_turn 时的任务指令；省略时沿用 title' },
+        max_runs: { type: 'integer', minimum: 1, maximum: 1000, description: '可选，仅周期任务支持，限制最多触发次数' },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'cancel_scheduled_task',
-    description: '取消本群内当前发言者自己的提醒。',
+    description: '取消当前会话（群聊或私聊）中当前发言者自己的待执行或周期定时任务。',
     annotations: { ...WORKSPACE_WRITE_ANNOTATIONS, idempotentHint: true },
     inputSchema: {
       type: 'object',
@@ -518,7 +578,7 @@ const ADMIN_TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: 'manage_scheduled_tasks_admin',
-    description: '【管理员】查看或取消当前群内所有成员的待执行定时提醒（成员以不透明 user_ref 展示）。',
+    description: '【管理员】查看或取消当前会话内所有成员的待执行或周期定时任务（成员以不透明 user_ref 展示）。',
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -559,6 +619,20 @@ const MEMORY_CHAT_TOOL_NAMES = new Set([
 ]);
 
 const ADMIN_TOOL_NAMES = new Set(ADMIN_TOOLS.map(tool => tool.name));
+const SCHEDULED_TASK_TOOL_NAMES = new Set(SCHEDULED_TASK_TOOLS.map(tool => tool.name));
+const SCHEDULED_AGENT_BLOCKED_TOOL_NAMES = new Set([
+  ...SCHEDULED_TASK_TOOL_NAMES,
+  ...ADMIN_TOOL_NAMES,
+  'generate_image',
+  'set_member_persona',
+  'clear_member_persona',
+]);
+const SCHEDULED_OUTBOUND_TOOL_NAMES = new Set([
+  'send_message',
+  'send_forward_bundle',
+  'send_file',
+  'send_voice_reply',
+]);
 
 const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   {
@@ -1042,14 +1116,15 @@ export class ChatMcpServer {
 
   registerScheduledSession(actor: ActorIdentity, event: ScheduledTaskWake, canRun: () => boolean): string {
     const token = randomBytes(20).toString('hex');
+    const mode: ScheduledTaskMode = event.mode === 'agent_turn' ? 'agent_turn' : 'reminder';
     this.sessions.set(token, {
       token,
       scopeId: actor.scopeId,
       mode: 'live',
-      allowWorkspaceWrite: false,
+      allowWorkspaceWrite: mode === 'agent_turn',
       actor,
       turnDelivery: { sentCount: 0 },
-      scheduled: { actor, event, canRun },
+      scheduled: { actor, event, mode, canRun, outboundCount: 0 },
     });
     return token;
   }
@@ -1554,7 +1629,16 @@ export class ChatMcpServer {
   }
 
   private listTools(session: SessionState): readonly ToolDefinition[] {
-    if (session.scheduled) return TOOL_DEFINITIONS.filter(tool => tool.name === 'send_message');
+    if (session.scheduled) {
+      if (session.scheduled.mode !== 'agent_turn') {
+        return TOOL_DEFINITIONS.filter(tool => tool.name === 'send_message');
+      }
+      return this.buildStandardToolList(session).filter(tool => !SCHEDULED_AGENT_BLOCKED_TOOL_NAMES.has(tool.name));
+    }
+    return this.buildStandardToolList(session);
+  }
+
+  private buildStandardToolList(session: SessionState): readonly ToolDefinition[] {
     const allowReadWs = this.canReadWorkspace(session);
     const allowWriteWs = this.canWriteWorkspace(session);
     const allowRichOutbound = this.canUseRichOutbound(session);
@@ -1584,6 +1668,7 @@ export class ChatMcpServer {
         })
       : [];
     const allowMemberInfo = this.canUseMemberInfoTools(session);
+    const hasPersonaStore = this.contextStore.hasPersonaStore();
     const isGroupScope = /^[1-9]\d*$/u.test(session.scopeId);
     return [
       ...baseTools,
@@ -1595,6 +1680,7 @@ export class ChatMcpServer {
       ...(allowMemory && this.canRecallMemory(session.scopeId) ? [RECALL_MEMORY_TOOL] : []),
       ...(allowMemory && this.personMemoryHooks(session.scopeId) ? [PERSON_PROFILE_TOOL] : []),
       ...(allowMemberInfo ? [MEMBER_PROFILE_TOOL] : []),
+      ...(allowMemberInfo && hasPersonaStore ? MEMBER_PERSONA_TOOLS : []),
       ...(allowMemberInfo && isGroupScope ? [GROUP_INFO_TOOL, GROUP_FILES_TOOL] : []),
       ...scheduled,
       ...admin,
@@ -1608,17 +1694,26 @@ export class ChatMcpServer {
   }
 
   private scheduledTaskHooks(scopeId: string): ScheduledTaskHooks | undefined {
-    if (!/^[1-9]\d*$/u.test(scopeId)) return undefined;
+    if (!parseScheduledScope(scopeId)) return undefined;
     const hooks = this.callbacks.getScheduledTaskHooks?.();
     return hooks?.enabled(scopeId) ? hooks : undefined;
   }
 
   private projectScheduledTask(scopeId: string, task: ScheduledTaskSummary | null): ScheduledTaskSummary | null {
-    return task && {
+    if (!task) return null;
+    const mapper = this.contextStore.getMapper(scopeId);
+    return {
       id: task.id,
-      title: this.contextStore.getMapper(scopeId).sanitizeText(task.title),
+      title: mapper.sanitizeText(task.title),
+      mode: task.mode ?? 'reminder',
+      ...(task.prompt !== undefined ? { prompt: task.prompt === null ? null : mapper.sanitizeText(task.prompt) } : {}),
+      ...(task.cronExpr !== undefined ? { cronExpr: task.cronExpr } : {}),
+      ...(task.timezone !== undefined ? { timezone: task.timezone } : {}),
       dueAt: task.dueAt,
       status: task.status,
+      ...(task.runCount !== undefined ? { runCount: task.runCount } : {}),
+      ...(task.maxRuns !== undefined ? { maxRuns: task.maxRuns } : {}),
+      ...(task.lastRunAt !== undefined ? { lastRunAt: task.lastRunAt } : {}),
     };
   }
 
@@ -1626,7 +1721,7 @@ export class ChatMcpServer {
     const { scopeId, actor } = session;
     const hooks = this.scheduledTaskHooks(scopeId);
     if (!hooks || !actor || actor.scopeId !== scopeId || !Number.isSafeInteger(actor.userId) || actor.userId <= 0) {
-      throw new Error('当前群聊或发言者未启用定时任务');
+      throw new Error('当前会话或发言者未启用定时任务');
     }
     const id = asStr(args.id);
     let result: unknown;
@@ -1641,22 +1736,119 @@ export class ChatMcpServer {
     } else {
       if (!session.triggerInbound || session.triggerInbound.kind !== 'message'
           || session.triggerInbound.groupId !== scopeId || session.triggerInbound.userId !== actor.userId) {
-        throw new Error('只能在当前发言者的聊天轮次设置提醒');
+        throw new Error('只能在当前发言者的聊天轮次设置任务');
+      }
+      const allowedKeys = new Set(['id', 'title', 'due_at', 'cron', 'timezone', 'mode', 'prompt', 'max_runs']);
+      if (('id' in args && !id) || Object.keys(args).some(key => !allowedKeys.has(key))) {
+        throw new Error('schedule_task 包含不支持或无效的参数');
       }
       const title = asStr(args.title);
-      const date = asStr(args.due_at);
-      const dueAt = parseScheduledTime(date);
-      if (!title || countVisibleChars(title) > 160 || !Number.isFinite(dueAt)
-          || dueAt <= Date.now() || ('id' in args && !id)
-          || Object.keys(args).some(key => key !== 'title' && key !== 'due_at' && key !== 'id')) {
-        throw new Error('须给出 1 到 160 字标题和带时区的未来 ISO 8601 提醒时间');
+      if (!title || countVisibleChars(title) > 160) {
+        throw new Error('须给出 1 到 160 字的任务标题');
       }
+
+      const modeRaw = args.mode === undefined ? 'reminder' : asStr(args.mode);
+      if (modeRaw !== 'reminder' && modeRaw !== 'agent_turn') {
+        throw new Error('mode 必须是 reminder 或 agent_turn');
+      }
+      const mode: ScheduledTaskMode = modeRaw;
+
+      let prompt: string | undefined;
+      if (args.prompt !== undefined) {
+        const rawPrompt = asStr(args.prompt);
+        if (!rawPrompt || countVisibleChars(rawPrompt) > MAX_SCHEDULED_PROMPT_CHARS) {
+          throw new Error(`prompt 须为 1 到 ${MAX_SCHEDULED_PROMPT_CHARS} 字的任务指令`);
+        }
+        if (mode !== 'agent_turn') {
+          throw new Error('reminder 模式不支持 prompt 参数；如需到点执行任务请设 mode="agent_turn"');
+        }
+        prompt = rawPrompt;
+      } else if (mode === 'agent_turn') {
+        prompt = title;
+      }
+
+      const cronRaw = args.cron === undefined ? undefined : asStr(args.cron);
+      if ('cron' in args && !cronRaw) {
+        throw new Error('cron 表达式不能为空');
+      }
+      const tzRaw = args.timezone === undefined ? undefined : asStr(args.timezone);
+      if ('timezone' in args && !tzRaw) {
+        throw new Error('timezone 不能为空');
+      }
+      if (tzRaw && !isValidTimeZone(tzRaw)) {
+        throw new Error(`无效时区：${tzRaw}`);
+      }
+      const maxRuns = integerOption(args.max_runs, 'max_runs', 1, 1000);
+      if (maxRuns !== undefined && !cronRaw) {
+        throw new Error('max_runs 仅支持周期任务（须同时提供 cron）');
+      }
+
+      let cronExpr: string | undefined;
+      let timezone: string | undefined;
+      let cronNextDueAt: number | undefined;
+      if (cronRaw) {
+        const checked = validateCronSchedule(cronRaw, tzRaw ?? DEFAULT_SCHEDULED_TIMEZONE, Date.now());
+        if (!checked.ok) {
+          throw new Error(checked.error);
+        }
+        cronExpr = checked.cronExpr;
+        timezone = checked.timezone;
+        cronNextDueAt = checked.nextRunAt;
+      } else if (tzRaw) {
+        timezone = tzRaw;
+      }
+
+      let dueAt: number;
+      if (args.due_at !== undefined) {
+        const date = asStr(args.due_at);
+        const parsed = parseScheduledTime(date);
+        if (!Number.isFinite(parsed) || parsed <= Date.now()) {
+          throw new Error('due_at 须为带明确时区的未来 ISO 8601 时间');
+        }
+        dueAt = parsed;
+      } else if (cronNextDueAt !== undefined) {
+        dueAt = cronNextDueAt;
+      } else {
+        throw new Error('须提供带时区的未来 ISO 8601 时间 due_at，或周期表达式 cron');
+      }
+
       result = this.projectScheduledTask(scopeId, await hooks.schedule(scopeId, actor.userId, {
-        id, title, dueAt,
+        id,
+        title,
+        dueAt,
+        mode,
+        ...(prompt !== undefined ? { prompt } : {}),
+        ...(cronExpr ? { cronExpr, timezone } : {}),
+        ...(maxRuns !== undefined ? { maxRuns } : {}),
       }));
     }
-    if (result === null) throw new Error('任务不存在，或当前状态不支持此操作');
+    if (result === null) throw new Error('任务不存在、已超出配额，或当前状态不支持此操作');
     return [{ type: 'text', text: JSON.stringify(result) }];
+  }
+
+  private assertScheduledOutboundAllowed(session: SessionState): (() => boolean) | undefined {
+    const scheduled = session.scheduled;
+    if (!scheduled) return undefined;
+    if (!scheduled.canRun()) {
+      throw new Error('此定时任务当前已不可发送');
+    }
+    if (scheduled.mode === 'agent_turn' && scheduled.outboundCount >= MAX_SCHEDULED_AGENT_OUTBOUND) {
+      throw new Error('定时任务单次执行外发消息数量已达上限');
+    }
+    return () => this.sessions.get(session.token) === session && scheduled.canRun();
+  }
+
+  private recordScheduledOutboundOutcome(session: SessionState, sent: boolean, reason?: string): void {
+    const scheduled = session.scheduled;
+    if (!scheduled) return;
+    if (sent) {
+      scheduled.outboundCount += 1;
+      scheduled.outcome = 'sent';
+      return;
+    }
+    if (scheduled.outcome !== 'sent') {
+      scheduled.outcome = reason === 'onebot_unknown' ? 'uncertain' : 'failed';
+    }
   }
 
   private async sendScheduledMessage(session: SessionState, args: Record<string, unknown>): Promise<ToolContentBlock[]> {
@@ -1668,9 +1860,10 @@ export class ChatMcpServer {
     if (Object.keys(args).some(key => key !== 'segments') || !Array.isArray(args.segments)
         || !args.segments.length || args.segments.length > 30
         || args.segments.some(item => asPlainObj(item).type !== 'text')) {
-      throw new Error('定时提醒仅接受文字 segments，系统会自动 @ 任务创建者');
+      throw new Error('定时提醒仅接受文字 segments，系统会自动处理发送目标');
     }
     const userId = scheduled.actor.userId;
+    const isPrivate = scopeId.startsWith('private:');
     scheduled.sending = (async () => {
       const { segments, summaryText, plainTextChars } = await this.resolveInputSegments(scopeId, args.segments);
       if (!plainTextChars || plainTextChars > QQ_SINGLE_MESSAGE_MAX_CHARS) {
@@ -1682,9 +1875,10 @@ export class ChatMcpServer {
       const result = await this.callbacks.sendSegments({
         scopeId,
         targetUserId: userId,
-        segments: [{ type: 'at', data: { qq: String(userId) } }, ...segments],
+        segments: isPrivate ? segments : [{ type: 'at', data: { qq: String(userId) } }, ...segments],
         summaryText,
         canSend,
+        strictReminderPayload: true,
       });
       if (!result.sent) {
         if (result.reason === 'onebot_unknown') scheduled.outcome = 'uncertain';
@@ -1970,8 +2164,19 @@ export class ChatMcpServer {
     args: Record<string, unknown>,
   ): Promise<ToolContentBlock[]> {
     if (session.scheduled) {
-      if (name !== 'send_message') throw new Error('定时提醒轮次仅允许发送一条提醒');
-      return this.sendScheduledMessage(session, args);
+      if (!session.scheduled.canRun()) {
+        throw new Error('此定时任务当前已不可执行');
+      }
+      if (session.scheduled.mode !== 'agent_turn') {
+        if (name !== 'send_message') throw new Error('定时提醒轮次仅允许发送一条提醒');
+        return this.sendScheduledMessage(session, args);
+      }
+      if (SCHEDULED_AGENT_BLOCKED_TOOL_NAMES.has(name)) {
+        throw new Error(`定时执行轮次不允许调用工具: ${name}`);
+      }
+      if (SCHEDULED_OUTBOUND_TOOL_NAMES.has(name) && session.scheduled.outboundCount >= MAX_SCHEDULED_AGENT_OUTBOUND) {
+        throw new Error('定时任务单次执行外发消息数量已达上限');
+      }
     }
     if (ADMIN_TOOL_NAMES.has(name)) {
       return this.executeAdminTool(session, name, args);
@@ -2036,19 +2241,19 @@ export class ChatMcpServer {
               throw new Error('reference_images.label 必须是非空且不超过 60 字的字符串');
             }
             const label = rawLabel ? this.contextStore.sanitizeText(scopeId, rawLabel).trim() : undefined;
-            if (type === 'user_avatar') {
+            if (type === 'member_persona' || type === 'user_avatar') {
               if (!this.canUseMemberInfoTools(session)) {
-                throw new Error('当前权限等级未开放群成员头像参考');
+                throw new Error('当前权限等级未开放群成员人设或头像参考');
               }
               const userRef = asStr(item.user_ref);
               if (!userRef || userRef.length > 64 || item.asset_ref !== undefined || item.path !== undefined
                 || this.contextStore.sanitizeText(scopeId, userRef) !== userRef) {
-                throw new Error('user_avatar 参考项需提供有效的 user_ref');
+                throw new Error(`${type} 参考项需提供有效的 user_ref`);
               }
-              const key = `user_avatar:${userRef}`;
+              const key = `${type}:${userRef}`;
               if (!seen.has(key)) {
                 seen.add(key);
-                parsedRefs.push({ type: 'user_avatar', userRef, ...(label ? { label } : {}) });
+                parsedRefs.push({ type, userRef, ...(label ? { label } : {}) });
               }
             } else if (type === 'chat_asset') {
               if (!this.canUseMemoryTools(session)) {
@@ -2076,7 +2281,7 @@ export class ChatMcpServer {
                 parsedRefs.push({ type: 'workspace_path', path: refPath, ...(label ? { label } : {}) });
               }
             } else {
-              throw new Error('reference_images.type 必须是 user_avatar、chat_asset 或 workspace_path');
+              throw new Error('reference_images.type 必须是 member_persona、user_avatar、chat_asset 或 workspace_path');
             }
           }
           if ((sourcePath ? 1 : 0) + parsedRefs.length > MAX_REFERENCE_IMAGES) {
@@ -2162,12 +2367,16 @@ export class ChatMcpServer {
         if (!this.callbacks.sendVoice || !this.callbacks.canSendVoice?.(scopeId)) {
           throw new Error('当前会话未启用语音合成');
         }
+        const scheduledCanSend = this.assertScheduledOutboundAllowed(session);
         const result = await this.callbacks.sendVoice({
           scopeId,
           text,
           targetUserId: session.triggerInbound?.userId ?? session.actor?.userId,
-          canSend: () => this.sessions.get(session.token) === session && Boolean(this.callbacks.canSendVoice?.(scopeId)),
+          canSend: () => this.sessions.get(session.token) === session
+            && Boolean(this.callbacks.canSendVoice?.(scopeId))
+            && (!scheduledCanSend || scheduledCanSend()),
         });
+        this.recordScheduledOutboundOutcome(session, result.sent, result.reason);
         if (!result.sent) throw new Error(result.reason ?? '语音回复发送失败');
         this.recordTurnDelivery(turnDelivery);
         return [{ type: 'text', text: JSON.stringify({
@@ -2376,7 +2585,7 @@ export class ChatMcpServer {
         if (!this.canUseMemberInfoTools(session)) {
           throw new Error('当前权限等级未开放群聊成员资料查询');
         }
-        if (Object.keys(args).some(key => !['user_ref', 'include_avatar', 'no_cache'].includes(key))) {
+        if (Object.keys(args).some(key => !['user_ref', 'include_avatar', 'image_source', 'no_cache'].includes(key))) {
           throw new Error('get_chat_member_profile 参数包含未支持字段');
         }
         if (args.include_avatar !== undefined && typeof args.include_avatar !== 'boolean') {
@@ -2384,6 +2593,9 @@ export class ChatMcpServer {
         }
         if (args.no_cache !== undefined && typeof args.no_cache !== 'boolean') {
           throw new Error('no_cache 须为布尔值');
+        }
+        if (args.image_source !== undefined && args.image_source !== 'persona' && args.image_source !== 'avatar') {
+          throw new Error('image_source 必须是 persona 或 avatar');
         }
         const userRef = asStr(args.user_ref);
         if ('user_ref' in args && args.user_ref !== undefined && !userRef) {
@@ -2393,6 +2605,7 @@ export class ChatMcpServer {
           user_ref: userRef,
           actorUserId: session.actor?.userId,
           include_avatar: args.include_avatar !== false,
+          image_source: args.image_source === 'avatar' ? 'avatar' : 'persona',
           no_cache: args.no_cache === true,
           cache_in_workspace: this.canReadWorkspace(session) && !this.isWorkspaceWriteBlocked(session),
         });
@@ -2401,6 +2614,175 @@ export class ChatMcpServer {
           blocks.push({ type: 'image', data: res.avatarImage.data, mimeType: res.avatarImage.mimeType });
         }
         return blocks;
+      }
+
+      case 'get_member_persona': {
+        if (!this.canUseMemberInfoTools(session)) {
+          throw new Error('当前权限等级未开放群聊成员人设查询');
+        }
+        if (Object.keys(args).some(key => !['user_ref', 'include_image'].includes(key))) {
+          throw new Error('get_member_persona 参数包含未支持字段');
+        }
+        if (args.include_image !== undefined && typeof args.include_image !== 'boolean') {
+          throw new Error('include_image 须为布尔值');
+        }
+        const userRef = asStr(args.user_ref);
+        if ('user_ref' in args && args.user_ref !== undefined && !userRef) {
+          throw new Error('user_ref 须为非空字符串');
+        }
+        const res = await this.contextStore.getMemberPersona(scopeId, {
+          user_ref: userRef,
+          actorUserId: session.actor?.userId,
+          include_image: args.include_image !== false,
+        });
+        const blocks: ToolContentBlock[] = [{ type: 'text', text: JSON.stringify(res.persona, null, 2) }];
+        if (res.personaImage) {
+          blocks.push({ type: 'image', data: res.personaImage.data, mimeType: res.personaImage.mimeType });
+        }
+        return blocks;
+      }
+
+      case 'set_member_persona': {
+        if (!this.canUseMemberInfoTools(session)) {
+          throw new Error('当前权限等级未开放群聊成员人设设置');
+        }
+        if (session.mode !== 'live') {
+          return this.emitVirtualBlocked(session, name, 'virtual_session_side_effect_disabled');
+        }
+        if (Object.keys(args).some(key => !['user_ref', 'scope', 'asset_ref', 'workspace_path', 'appearance_note'].includes(key))) {
+          throw new Error('set_member_persona 参数包含未支持字段');
+        }
+        const userRef = asStr(args.user_ref);
+        if ('user_ref' in args && args.user_ref !== undefined && !userRef) {
+          throw new Error('user_ref 须为非空字符串');
+        }
+        if (args.scope !== undefined && args.scope !== 'global' && args.scope !== 'group') {
+          throw new Error('scope 必须是 global 或 group');
+        }
+        const assetRef = asStr(args.asset_ref);
+        if ('asset_ref' in args && args.asset_ref !== undefined && !assetRef) {
+          throw new Error('asset_ref 须为非空字符串');
+        }
+        const workspacePath = asStr(args.workspace_path);
+        if ('workspace_path' in args && args.workspace_path !== undefined && !workspacePath) {
+          throw new Error('workspace_path 须为非空字符串');
+        }
+        let appearanceNote: string | null | undefined;
+        if ('appearance_note' in args && args.appearance_note !== undefined) {
+          if (args.appearance_note !== null && typeof args.appearance_note !== 'string') {
+            throw new Error('appearance_note 必须是字符串或 null');
+          }
+          appearanceNote = args.appearance_note;
+        }
+        const canModifyOthers = Boolean(perms && perms.role === 'admin');
+        try {
+          const res = await this.contextStore.setMemberPersona(scopeId, {
+            user_ref: userRef,
+            actorUserId: session.actor?.userId,
+            canModifyOthers,
+            scope: args.scope === 'group' ? 'group' : 'global',
+            asset_ref: assetRef,
+            workspace_path: workspacePath,
+            appearance_note: appearanceNote,
+            signal: session.turnSignal,
+          });
+          this.callbacks.recordWorkspaceAudit?.({
+            kind: 'workspace_write',
+            scopeId,
+            actor: session.actor,
+            action: name,
+            allowed: true,
+            reason: 'ok',
+            meta: {
+              targetUserRef: res.persona.user_ref,
+              savedScope: res.saved_scope,
+              hasImage: res.persona.has_custom_image,
+              hasNote: res.persona.has_appearance_note,
+            },
+          });
+          const blocks: ToolContentBlock[] = [{
+            type: 'text',
+            text: JSON.stringify({ saved: true, saved_scope: res.saved_scope, persona: res.persona }, null, 2),
+          }];
+          if (res.personaImage) {
+            blocks.push({ type: 'image', data: res.personaImage.data, mimeType: res.personaImage.mimeType });
+          }
+          return blocks;
+        } catch (err) {
+          this.callbacks.recordWorkspaceAudit?.({
+            kind: 'workspace_write',
+            scopeId,
+            actor: session.actor,
+            action: name,
+            allowed: false,
+            reason: err instanceof Error ? err.message : String(err),
+            meta: { targetUserRef: userRef ?? 'self', scope: args.scope ?? 'global' },
+          });
+          throw err;
+        }
+      }
+
+      case 'clear_member_persona': {
+        if (!this.canUseMemberInfoTools(session)) {
+          throw new Error('当前权限等级未开放群聊成员人设重置');
+        }
+        if (session.mode !== 'live') {
+          return this.emitVirtualBlocked(session, name, 'virtual_session_side_effect_disabled');
+        }
+        if (Object.keys(args).some(key => !['user_ref', 'scope', 'clear_image', 'clear_note'].includes(key))) {
+          throw new Error('clear_member_persona 参数包含未支持字段');
+        }
+        const userRef = asStr(args.user_ref);
+        if ('user_ref' in args && args.user_ref !== undefined && !userRef) {
+          throw new Error('user_ref 须为非空字符串');
+        }
+        if (args.scope !== undefined && args.scope !== 'auto' && args.scope !== 'group' && args.scope !== 'global' && args.scope !== 'all') {
+          throw new Error('scope 必须是 auto、group、global 或 all');
+        }
+        if (args.clear_image !== undefined && typeof args.clear_image !== 'boolean') {
+          throw new Error('clear_image 须为布尔值');
+        }
+        if (args.clear_note !== undefined && typeof args.clear_note !== 'boolean') {
+          throw new Error('clear_note 须为布尔值');
+        }
+        const canModifyOthers = Boolean(perms && perms.role === 'admin');
+        try {
+          const res = await this.contextStore.clearMemberPersona(scopeId, {
+            user_ref: userRef,
+            actorUserId: session.actor?.userId,
+            canModifyOthers,
+            scope: (args.scope as 'auto' | 'group' | 'global' | 'all' | undefined) ?? 'auto',
+            clear_image: args.clear_image !== false,
+            clear_note: args.clear_note !== false,
+          });
+          this.callbacks.recordWorkspaceAudit?.({
+            kind: 'workspace_write',
+            scopeId,
+            actor: session.actor,
+            action: name,
+            allowed: true,
+            reason: 'ok',
+            meta: {
+              targetUserRef: res.persona.user_ref,
+              clearedScopes: res.cleared_scopes,
+            },
+          });
+          return [{
+            type: 'text',
+            text: JSON.stringify({ cleared: res.cleared_scopes.length > 0, ...res }, null, 2),
+          }];
+        } catch (err) {
+          this.callbacks.recordWorkspaceAudit?.({
+            kind: 'workspace_write',
+            scopeId,
+            actor: session.actor,
+            action: name,
+            allowed: false,
+            reason: err instanceof Error ? err.message : String(err),
+            meta: { targetUserRef: userRef ?? 'self', scope: args.scope ?? 'auto' },
+          });
+          throw err;
+        }
       }
 
       case 'get_chat_group_info': {
@@ -2715,6 +3097,7 @@ export class ChatMcpServer {
             }),
           }];
         }
+        const scheduledCanSend = this.assertScheduledOutboundAllowed(session);
         const sendRes = await this.callbacks.sendSegments({
           scopeId,
           segments: resolved.segments,
@@ -2722,7 +3105,9 @@ export class ChatMcpServer {
           replyToMsgId,
           replyToText,
           targetUserId,
+          ...(scheduledCanSend ? { canSend: scheduledCanSend } : {}),
         });
+        this.recordScheduledOutboundOutcome(session, sendRes.sent, sendRes.reason);
         if (!sendRes.sent) {
           throw new Error(sendRes.reason ?? 'Message send failed or was blocked');
         }
@@ -2809,6 +3194,10 @@ export class ChatMcpServer {
             }),
           }];
         }
+        const scheduledCanSend = this.assertScheduledOutboundAllowed(session);
+        if (scheduledCanSend && !scheduledCanSend()) {
+          throw new Error('此定时任务当前已不可发送');
+        }
         const sendRes = await this.callbacks.sendForwardBundle({
           scopeId,
           nodes,
@@ -2816,6 +3205,7 @@ export class ChatMcpServer {
           forwardReferenceTexts: Object.fromEntries(referenceTexts),
           targetUserId,
         });
+        this.recordScheduledOutboundOutcome(session, sendRes.sent, sendRes.reason);
         if (!sendRes.sent) {
           throw new Error(sendRes.reason ?? 'Forward bundle send failed or was blocked');
         }
@@ -2854,6 +3244,10 @@ export class ChatMcpServer {
             text: JSON.stringify({ sent: true, virtual: true, file_name: resolved.fileName, bytes: resolved.bytes }),
           }];
         }
+        const scheduledCanSend = this.assertScheduledOutboundAllowed(session);
+        if (scheduledCanSend && !scheduledCanSend()) {
+          throw new Error('此定时任务当前已不可发送');
+        }
         const sendRes = await this.callbacks.sendFile({
           scopeId,
           fileDataUri: resolved.base64DataUri,
@@ -2861,6 +3255,7 @@ export class ChatMcpServer {
           bytes: resolved.bytes,
           targetUserId,
         });
+        this.recordScheduledOutboundOutcome(session, sendRes.sent, sendRes.reason);
         if (!sendRes.sent) {
           throw new Error(sendRes.reason ?? 'File send failed or was blocked');
         }

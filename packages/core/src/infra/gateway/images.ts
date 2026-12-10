@@ -10,6 +10,7 @@ export const IMAGE_SIZES = ['1024x1024', '1536x1024', '1024x1536'] as const;
 export class ImageGenerationError extends Error {}
 
 export type ImageReferenceInput =
+  | { readonly type: 'member_persona'; readonly userRef: string; readonly label?: string }
   | { readonly type: 'user_avatar'; readonly userRef: string; readonly label?: string }
   | { readonly type: 'chat_asset'; readonly assetRef: string; readonly label?: string }
   | { readonly type: 'workspace_path'; readonly path: string; readonly label?: string };

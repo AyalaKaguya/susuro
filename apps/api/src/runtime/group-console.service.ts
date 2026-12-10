@@ -16,6 +16,7 @@ import {
   sanitizeFilenameSegment,
   type NormalizedGroupHonorMember,
   type QQSendSegment,
+  type ResolvedMemberPersona,
 } from '@susuro/core';
 import type {
   GroupExtensionSlot,
@@ -23,6 +24,7 @@ import type {
   GroupHonorMember,
   GroupInfoDetail,
   GroupMemberProfileDetail,
+  MemberPersonaSummary,
 } from '@susuro/contracts';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
 
@@ -56,6 +58,24 @@ function guessDownloadMime(fileName: string): string {
     default:
       return 'application/octet-stream';
   }
+}
+
+function toPersonaSummary(scopeId: string, resolved: ResolvedMemberPersona): MemberPersonaSummary {
+  const layer = resolved.effectiveImageLayer;
+  const cacheBust = layer?.imageSha256?.slice(0, 12) ?? String(resolved.updatedAt ?? 1);
+  return {
+    hasCustomImage: resolved.hasCustomImage,
+    hasAppearanceNote: resolved.hasAppearanceNote,
+    imageSource: resolved.imageSource,
+    noteSource: resolved.noteSource,
+    ...(resolved.appearanceNote ? { appearanceNote: resolved.appearanceNote } : {}),
+    ...(resolved.updatedAt !== undefined ? { updatedAt: resolved.updatedAt } : {}),
+    ...(resolved.hasCustomImage
+      ? {
+          imageEndpoint: `/api/personas/${resolved.userId}/image?scope=effective&scopeId=${encodeURIComponent(scopeId)}&v=${cacheBust}`,
+        }
+      : {}),
+  };
 }
 
 @Injectable()
@@ -124,6 +144,7 @@ export class GroupConsoleService {
       ...(roster ? [...roster.members.keys()] : []),
       ...speakerStats.map(s => s.userId),
     ]);
+    const personaMap = this.runtime.personas?.resolveEffectiveBatch(scopeId, [...mergedIds]);
 
     const members = [...mergedIds]
       .map(userId => {
@@ -135,6 +156,7 @@ export class GroupConsoleService {
           m?.lastActiveAt !== undefined && stat?.lastActiveAt !== undefined
             ? Math.max(m.lastActiveAt, stat.lastActiveAt)
             : (stat?.lastActiveAt ?? m?.lastActiveAt ?? null);
+        const resolvedPersona = personaMap?.get(userId);
         return {
           userId,
           displayName: isBot
@@ -149,6 +171,7 @@ export class GroupConsoleService {
           lastMessagePreview: stat?.lastMessagePreview ?? null,
           isBot,
           isActive5m: lastActiveAt !== null && lastActiveAt >= cutoff5m,
+          ...(resolvedPersona ? { persona: toPersonaSummary(scopeId, resolvedPersona) } : {}),
         };
       })
       .sort((a, b) => a.userId - b.userId);
@@ -534,6 +557,9 @@ export class GroupConsoleService {
       messageCountRecent: statItem?.messageCount ?? 0,
       location: normalized.location,
       avatarEndpoint: `/api/groups/${encodeURIComponent(scopeId)}/members/${userId}/avatar`,
+      ...(this.runtime.personas
+        ? { persona: toPersonaSummary(scopeId, this.runtime.personas.resolveEffective(scopeId, userId)) }
+        : {}),
     };
   }
 
