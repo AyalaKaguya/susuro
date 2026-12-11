@@ -1,12 +1,14 @@
 import path from 'node:path';
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import {
+  GroupFilePageError,
+  GroupFilePageInputError,
+  MAX_GROUP_FILE_PAGE_SIZE,
   asRecord,
   buildGroupAvatarUrls,
   buildUserAvatarUrls,
   downloadQqBoundedBytes,
   fetchQqAvatarBytes,
-  normalizeRawGroupFilesListing,
   normalizeRawGroupFileSystemInfo,
   normalizeRawGroupHonors,
   normalizeRawGroupInfo,
@@ -603,29 +605,42 @@ export class GroupConsoleService {
 
   async listGroupFiles(
     scopeId: string,
-    opts: { readonly folderId?: string; readonly includeSystemInfo?: boolean } = {},
+    opts: {
+      readonly folderId?: string;
+      readonly includeSystemInfo?: boolean;
+      readonly query?: string;
+      readonly cursor?: string;
+      readonly limit?: number;
+    } = {},
   ): Promise<GroupFilesResponse> {
     const groupId = this.assertManagedGroupScope(scopeId);
     if (!this.runtime.isOneBotConnected()) {
       throw new BadRequestException('OneBot gateway is not connected');
     }
     const folderId = opts.folderId?.trim() || undefined;
-    const includeSystemInfo = opts.includeSystemInfo !== false;
-    const signal = AbortSignal.timeout(8_000);
-    const [rawListing, rawSysInfo] = await Promise.all([
-      folderId
-        ? this.runtime.onebot.query('get_group_files_by_folder', { group_id: groupId, folder_id: folderId }, signal)
-        : this.runtime.onebot.query('get_group_root_files', { group_id: groupId }, signal),
-      includeSystemInfo
-        ? this.runtime.onebot.query('get_group_file_system_info', { group_id: groupId }, signal).catch(() => undefined)
-        : Promise.resolve(undefined),
-    ]);
-
-    const listing = normalizeRawGroupFilesListing(rawListing);
-    const sysInfo = includeSystemInfo ? normalizeRawGroupFileSystemInfo(rawSysInfo) : undefined;
+    const query = opts.query?.trim() || undefined;
+    const cursor = opts.cursor;
+    const limit = opts.limit;
+    if ((folderId && (folderId.length > 256 || query)) || (query && query.length > 120)
+      || (cursor !== undefined && !/^gfc_[a-f0-9]{32}$/u.test(cursor))
+      || (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > MAX_GROUP_FILE_PAGE_SIZE))) {
+      throw new BadRequestException('群文件查询参数无效');
+    }
+    const listing = await this.runtime.bridge.contextStore.listGroupFilePage(scopeId, { folderId, query, cursor, limit }).catch((error: unknown) => {
+      if (error instanceof GroupFilePageInputError) throw new BadRequestException(error.message);
+      if (error instanceof GroupFilePageError) throw new ServiceUnavailableException(error.message);
+      throw error;
+    });
+    const rawSysInfo = opts.includeSystemInfo === true
+      ? await this.runtime.onebot.query('get_group_file_system_info', { group_id: groupId }, AbortSignal.timeout(3000)).catch(() => undefined)
+      : undefined;
+    const sysInfo = normalizeRawGroupFileSystemInfo(rawSysInfo);
     return {
       scopeId,
-      folderId: folderId ?? null,
+      folderId: listing.folderId ?? null,
+      hasMore: Boolean(listing.nextCursor),
+      ...(listing.nextCursor ? { nextCursor: listing.nextCursor } : {}),
+      ...(listing.matchCount !== undefined ? { totalMatches: listing.matchCount } : {}),
       ...(sysInfo ? { systemInfo: sysInfo } : {}),
       folders: listing.folders.map(f => ({
         folderId: f.folderId,
@@ -652,21 +667,6 @@ export class GroupConsoleService {
           : {}),
       })),
     };
-  }
-
-  private async isListedGroupFile(groupId: number, fileId: string, signal: AbortSignal): Promise<boolean> {
-    const folders = new Set<string | undefined>([undefined]);
-    for (const folderId of folders) {
-      if (signal.aborted) return false;
-      const rawListing = await (folderId === undefined
-        ? this.runtime.onebot.query('get_group_root_files', { group_id: groupId }, signal)
-        : this.runtime.onebot.query('get_group_files_by_folder', { group_id: groupId, folder_id: folderId }, signal)
-      ).catch(() => undefined);
-      const listing = normalizeRawGroupFilesListing(rawListing);
-      if (listing.files.some(file => file.fileId === fileId)) return true;
-      for (const folder of listing.folders) folders.add(folder.folderId);
-    }
-    return false;
   }
 
   async downloadGroupFile(
@@ -696,8 +696,8 @@ export class GroupConsoleService {
     let fallbackName = opts.name;
 
     if (!url) {
-      if (!await this.isListedGroupFile(groupId, fileId, signal)) {
-        throw new NotFoundException('未在当前群聊中找到该文件');
+      if (!this.runtime.bridge.contextStore.hasObservedGroupFile(scopeId, fileId)) {
+        throw new NotFoundException('群文件链接不可用，请重新查询该文件后下载');
       }
       const fileRes = asRecord(
         await this.runtime.onebot.query('get_file', { file_id: fileId }, signal).catch(() => undefined),

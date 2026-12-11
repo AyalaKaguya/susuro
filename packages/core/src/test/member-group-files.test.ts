@@ -48,7 +48,7 @@ test('member profile, group info, and group files MCP tools work cleanly without
   let server: ChatMcpServer | undefined;
 
   const visitedUrls: string[] = [];
-  globalThis.fetch = (async input => {
+  globalThis.fetch = (async (input, init) => {
     const url = String(input);
     visitedUrls.push(url);
     if (url.includes('p.qlogo.cn/gh/100000001')) {
@@ -59,6 +59,30 @@ test('member profile, group info, and group files MCP tools work cleanly without
     }
     if (url.startsWith('https://dl.qq.com/sub-spec.md')) {
       return new Response('# 设计规范\n群文件正文内容\n', { status: 200, headers: { 'content-type': 'text/markdown' } });
+    }
+    if (url.startsWith('https://pan.qun.qq.com/cgi-bin/group_file/')) {
+      const { pathname, searchParams } = new URL(url);
+      assert.equal(new Headers(init?.headers).get('cookie'), 'uin=o100000005; skey=test-key');
+      assert.equal(init?.redirect, 'error');
+      assert.equal(searchParams.get('gc'), '100000001');
+      if (pathname.endsWith('/search_file')) {
+        assert.equal(searchParams.get('key_word'), 'spec');
+        return Response.json({ ec: 0, total: 1, is_end: 1, file_list: [
+          { gc: 100000001, id: 'file-sub-002', name: 'sub-spec.md', bus_id: 102, size: 28, owner_uin: 20002, download_times: 3 },
+        ] });
+      }
+      assert.equal(pathname, '/cgi-bin/group_file/get_file_list');
+      assert.equal(searchParams.get('cnt'), '20');
+      const folder = searchParams.get('folder_id');
+      const next = searchParams.get('start_index') === '20';
+      return Response.json({ ec: 0, next_index: folder === '/' && !next ? 20 : 0, file_list: folder === '/' ? (next ? [
+        { type: 1, id: 'file-history-003', name: 'history.txt' },
+      ] : [
+        { type: 2, id: 'fld-arch-001', name: '架构文档', owner_uin: 20002, size: 2 },
+        { type: 1, id: 'file-root-001', name: 'README.txt', bus_id: 102, size: 120, owner_uin: 20001 },
+      ]) : [
+        { type: 1, id: 'file-sub-002', name: 'sub-spec.md', bus_id: 102, size: 28, owner_uin: 20002, download_times: 3 },
+      ] });
     }
     return new Response('not found', { status: 404 });
   }) as typeof fetch;
@@ -79,6 +103,7 @@ test('member profile, group info, and group files MCP tools work cleanly without
 
     const tSec = Math.floor(Date.UTC(2026, 11, 8, 12, 0, 0) / 1000);
     const onebot = {
+      async getGroupFileWebCookies() { return 'uin=o100000005; skey=test-key; unrelated=discarded'; },
       async query(action: OneBotQueryAction, params: RecordData = {}) {
         switch (action) {
           case 'get_group_info':
@@ -189,47 +214,6 @@ test('member profile, group info, and group files MCP tools work cleanly without
               limit_count: 1000,
               used_space: 4096,
               total_space: 10_485_760,
-            };
-          case 'get_group_root_files':
-            return {
-              folders: [
-                {
-                  folder_id: 'fld-arch-001',
-                  folder_name: '架构文档',
-                  create_time: tSec - 7200,
-                  creator: 20002,
-                  creator_name: '李四',
-                  total_file_count: 2,
-                },
-              ],
-              files: [
-                {
-                  file_id: 'file-root-001',
-                  file_name: 'README.txt',
-                  busid: 102,
-                  file_size: 120,
-                  upload_time: tSec - 600,
-                  uploader: 20001,
-                  uploader_name: '张三',
-                },
-              ],
-            };
-          case 'get_group_files_by_folder':
-            assert.equal(params.folder_id, 'fld-arch-001');
-            return {
-              folders: [],
-              files: [
-                {
-                  file_id: 'file-sub-002',
-                  file_name: 'sub-spec.md',
-                  busid: 102,
-                  file_size: 28,
-                  upload_time: tSec - 300,
-                  download_times: 3,
-                  uploader: 20002,
-                  uploader_name: '李四',
-                },
-              ],
             };
           case 'get_group_file_url':
             if (params.file_id === 'file-sub-002') {
@@ -356,23 +340,31 @@ test('member profile, group info, and group files MCP tools work cleanly without
     // 3. Group files root -> subfolder via opaque folder_ref -> read_chat_asset(asset_ref)
     const rootFilesRes = (await callMcp(server, memberToken, 'tools/call', {
       name: 'list_group_files',
-      arguments: {},
+      arguments: { include_system_info: true },
     })).result as { isError: boolean; content: Array<{ text: string }> };
     assert.equal(rootFilesRes.isError, false);
     assert.doesNotMatch(rootFilesRes.content[0]!.text, /fld-arch-001|20001|20002|100000001/u);
     const rootFilesJson = JSON.parse(rootFilesRes.content[0]!.text) as {
       system_info?: { file_count?: number; total_space_bytes?: number };
+      has_more: boolean;
+      next_cursor?: string;
       folders: Array<{ folder_ref: string; folder_name: string }>;
       files: Array<{ asset_ref: string; name: string }>;
     };
     assert.equal(rootFilesJson.system_info?.file_count, 14);
+    assert.ok(rootFilesJson.has_more && rootFilesJson.next_cursor);
+    const history = (await callMcp(server, memberToken, 'tools/call', {
+      name: 'list_group_files', arguments: { cursor: rootFilesJson.next_cursor },
+    })).result as { isError: boolean; content: Array<{ text: string }> };
+    assert.equal(history.isError, false);
+    assert.equal(JSON.parse(history.content[0]!.text).files[0].name, 'history.txt');
     assert.equal(rootFilesJson.folders[0]?.folder_name, '架构文档');
     const folderRef = rootFilesJson.folders[0]!.folder_ref;
     assert.match(folderRef, /^f\d+$/u);
 
     const subFilesRes = (await callMcp(server, memberToken, 'tools/call', {
       name: 'list_group_files',
-      arguments: { folder_ref: folderRef, query: 'spec' },
+      arguments: { folder_ref: folderRef },
     })).result as { isError: boolean; content: Array<{ text: string }> };
     assert.equal(subFilesRes.isError, false);
     const subFilesJson = JSON.parse(subFilesRes.content[0]!.text) as {
@@ -382,6 +374,12 @@ test('member profile, group info, and group files MCP tools work cleanly without
     assert.equal(subFilesJson.folder_ref, folderRef);
     assert.equal(subFilesJson.files[0]?.name, 'sub-spec.md');
     assert.equal(subFilesJson.files[0]?.download_times, 3);
+
+    const searchResult = (await callMcp(server, memberToken, 'tools/call', {
+      name: 'list_group_files', arguments: { query: 'spec' },
+    })).result as { isError: boolean; content: Array<{ text: string }> };
+    assert.equal(searchResult.isError, false);
+    assert.deepEqual(JSON.parse(searchResult.content[0]!.text).files, subFilesJson.files);
 
     const readSubFile = (await callMcp(server, memberToken, 'tools/call', {
       name: 'read_chat_asset',
@@ -582,23 +580,76 @@ test('media downloads validate the initial origin and at most two manual redirec
   assert.equal(requests.length, beforeAsset);
 });
 
-test('group file search leaves active chat assets and earlier matches in the archive', async () => {
-  const files = [
-    { file_id: 'match-first', file_name: 'target-report.txt' },
-    ...Array.from({ length: 305 }, (_, index) => ({ file_id: `skip-${index}`, file_name: `unrelated-${index}.txt` })),
-    { file_id: 'match-second', file_name: 'notes.txt', uploader_name: 'Target Author' },
-    { file_id: 'match-over-limit', file_name: 'target-summary.txt' },
-  ];
-  const onebot = { async query(action: OneBotQueryAction) { return action === 'get_group_root_files' ? { files } : undefined; } };
+test('group file pages and filename search leave history unloaded until their scoped cursor is used', async t => {
+  const onebot = {
+    async getGroupFileWebCookies() { return 'skey=unit-test; uin=o100001'; },
+    async query(action: OneBotQueryAction) {
+      assert.equal(action, 'get_group_msg_history');
+      return undefined;
+    },
+  };
   const store = new ChatContextStore({ botId: testBot, onebot: onebot as unknown as OneBotClient });
   const inbound = recordMedia(store, [{ type: 'image', data: { file: 'active-image.png' } }]);
+  const requests: URL[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0]) => {
+    const url = new URL(String(input));
+    requests.push(url);
+    const args = url.searchParams;
+    if (url.pathname.endsWith('/get_file_list')) {
+      if (args.get('cnt') === '50') {
+        const offset = Number(args.get('start_index'));
+        return Response.json({ ec: 0, next_index: offset < 300 ? offset + 50 : 0, file_list:
+          Array.from({ length: 50 }, (_, i) => ({ type: 1, id: `long-${offset + i}`, name: `history-${offset + i}.txt` })),
+        });
+      }
+      const startIndex = args.get('start_index');
+      assert.ok(startIndex === '0' || startIndex === '20');
+      assert.equal(args.get('cnt'), '20');
+      return Response.json({ ec: 0, next_index: startIndex === '0' ? 20 : 0, file_list: [{
+        type: 1, id: `directory-${startIndex}`, name: startIndex === '0' ? 'latest.txt' : 'historical.txt',
+      }] });
+    }
+    assert.ok(url.pathname.endsWith('/search_file'));
+    assert.equal(args.get('key_word'), 'target');
+    assert.equal(args.get('count'), '2');
+    const next = args.has('cookie');
+    if (next) assert.equal(args.get('cookie'), 'native-search-cookie');
+    return Response.json({ ec: 0, is_end: Number(next), total: 2, cookie: 'native-search-cookie', file_list: [{
+      gc: testGroup, id: next ? 'search-2' : 'search-1', name: next ? 'target-older.txt' : 'target-report.txt',
+    }] });
+  });
+  assert.deepEqual((await store.listAssets(testScope)).map(asset => asset.asset_ref), inbound.assetRefs);
+  assert.equal(requests.length, 0);
+
+  const latest = await store.listGroupFiles(testScope);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(latest.files.map(f => f.name), ['latest.txt']);
+  assert.ok(latest.has_more && latest.next_cursor);
+  await assert.rejects(store.listGroupFiles('4', { cursor: latest.next_cursor }), /游标/u);
+  await assert.rejects(store.listGroupFiles(testScope, { cursor: latest.next_cursor, limit: 10 }), /页大小/u);
+  assert.equal(requests.length, 1);
+  const historical = await store.listGroupFiles(testScope, { cursor: latest.next_cursor });
+  assert.deepEqual(historical.files.map(f => f.name), ['historical.txt']);
+  assert.equal(historical.has_more, false);
+
   const result = await store.listGroupFiles(testScope, { query: 'target', limit: 2 });
-  assert.deepEqual(result.files.map(file => file.name), ['target-report.txt', 'notes.txt']);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(result.files.map(file => file.name), ['target-report.txt']);
+  assert.ok(result.has_more && result.next_cursor);
+  assert.equal(result.total_matches, 2);
+  assert.doesNotMatch(JSON.stringify(result), /native-search-cookie|search-1|unit-test/u);
+  const more = await store.listGroupFiles(testScope, { cursor: result.next_cursor });
+  assert.deepEqual(more.files.map(file => file.name), ['target-older.txt']);
+  assert.equal(more.has_more, false);
+  let page = await store.listGroupFiles(testScope, { limit: 50 });
+  for (let i = 0; i < 6; i += 1) {
+    assert.ok(page.next_cursor);
+    page = await store.listGroupFiles(testScope, { cursor: page.next_cursor });
+  }
+  assert.equal(page.has_more, false);
+  assert.equal(store.hasObservedGroupFile(testScope, 'long-0'), true);
   const active = await store.listAssets(testScope, { kind: 'image' });
   assert.deepEqual(active.map(asset => asset.asset_ref), inbound.assetRefs);
-
-  const byRef = await store.listGroupFiles(testScope, { query: result.files[0]!.asset_ref });
-  assert.deepEqual(byRef.files, result.files.slice(0, 1));
 });
 
 test('pruned file and image caches redownload, including vision reads through a missing cache path', async t => {
@@ -638,6 +689,86 @@ test('pruned file and image caches redownload, including vision reads through a 
   assert.equal(fetches.mock.callCount(), 5);
   assert.equal((await store.listAssets(testScope, { kind: 'image' }))[0]?.cached_workspace_path, undefined);
   await assert.rejects(stat(imagePath), { code: 'ENOENT' });
+});
+
+test('video file references use scoped downloads, recognize listed files, and respect recalls', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-video-files-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sandbox = makeMediaSandbox(dir);
+  const mp4 = Buffer.from('0000ftypisomvideo');
+  const queries: string[] = [];
+  const onebot = {
+    async getGroupFileWebCookies() { return 'skey=unit-test; uin=o100001'; },
+    async query(action: OneBotQueryAction, params: RecordData) {
+      queries.push(action);
+      if (action === 'get_group_file_url' && params.file_id === 'directory-video') {
+        return { url: 'https://dl.qq.com/movie.mp4' };
+      }
+      if (action === 'get_group_file_url') return { url: 'https://dl.qq.com/expired.mp4' };
+      if (action === 'get_file') return { base64: mp4.toString('base64') };
+      if (action === 'get_forward_msg') return { messages: [{
+        user_id: testMember, content: [{ type: 'file', data: { name: 'movie.mp4', file_id: 'message-video' } }],
+      }] };
+      return undefined;
+    },
+  };
+  const store = new ChatContextStore({ botId: testBot, sandbox, onebot: onebot as unknown as OneBotClient });
+  const fetches = t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0]) => {
+    if (String(input).startsWith('https://pan.qun.qq.com/')) return Response.json({
+      ec: 0, next_index: 0, file_list: [{ type: 1, id: 'directory-video', name: 'movie.mp4', size: mp4.length }],
+    });
+    if (String(input).endsWith('/expired.mp4')) return new Response(null, { status: 403 });
+    return new Response(mp4, { headers: { 'content-type': 'application/octet-stream' } });
+  });
+  const make = (id: string, segments: QQSegment[]) => store.recordInbound({
+    ...parseMessageContent(segments, testBot), messageId: id, kind: 'message',
+    groupId: testScope, userId: testMember, botId: testBot, ts: Date.now(), trust: 'NORMAL',
+  });
+  const direct = make('540001', [
+    { type: 'text', data: { text: '视频文件' } },
+    { type: 'file', data: { name: 'movie.mp4', file_id: 'message-video', url: 'https://dl.qq.com/expired.mp4' } },
+  ]);
+  const ref = direct.assetRefs[0]!;
+  const source = store.getVideoAsset(testScope, ref);
+  assert.equal(source?.kind, 'file');
+  assert.equal(source?.evidence?.messageId, '540001');
+  assert.equal(source?.evidence?.segmentIndex, 1);
+  assert.deepEqual(store.getVideoRefs(testScope, '540001'), [ref]);
+  assert.equal(store.getVideoAsset('other', ref), undefined);
+  const signal = AbortSignal.timeout(3000);
+  assert.deepEqual(await store.readVideoFile(testScope, ref, signal), { bytes: mp4, mimeType: 'video/mp4' });
+  assert.ok(queries.includes('get_group_file_url') && queries.includes('get_file'));
+  assert.equal(fetches.mock.callCount(), 1);
+  assert.deepEqual((await store.readVideoFile(testScope, ref, signal)).bytes, mp4);
+  assert.equal(fetches.mock.callCount(), 1);
+
+  const directory = await store.listGroupFiles(testScope);
+  const directoryRef = directory.files[0]!.asset_ref;
+  assert.equal(directory.files[0]?.video_inspectable, true);
+  assert.deepEqual(store.getVideoAsset(testScope, directoryRef), { kind: 'file', assetRef: directoryRef });
+  assert.deepEqual((await store.readVideoFile(testScope, directoryRef, signal)).bytes, mp4);
+  const read = await store.readAsset(testScope, directoryRef);
+  assert.equal(read.kind, 'file');
+  assert.ok(read.kind === 'file' && read.mime_type === 'video/mp4' && read.video_inspectable);
+  assert.equal((await store.readWorkspaceVideo(testScope, read.workspace_path)).evidence, undefined);
+  const received = await store.readAsset(testScope, ref);
+  assert.equal(received.kind, 'file');
+  assert.ok(received.kind === 'file');
+  const local = await store.readWorkspaceVideo(testScope, received.workspace_path);
+  assert.deepEqual(local.bytes, mp4);
+  assert.equal(local.evidence?.messageId, '540001');
+
+  const forward = make('540002', [{ type: 'forward', data: { id: 'sample-forward' } }]);
+  const nested = await store.readAsset(testScope, forward.assetRefs[0]!);
+  assert.ok(nested.kind === 'forward');
+  assert.equal(store.getVideoAsset(testScope, nested.messages[0]!.assets[0]!.asset_ref), undefined);
+  store.forgetDirectVideo(testScope, '540001');
+  assert.equal(store.getVideoAsset(testScope, ref), undefined);
+  await assert.rejects(store.readVideoFile(testScope, ref, signal), /已撤回/u);
+  await assert.rejects(store.readWorkspaceVideo(testScope, received.workspace_path), /撤回|不存在/u);
+  const listed = await store.listAssets(testScope, { kind: 'video' });
+  assert.ok(listed.some(item => item.asset_ref === directoryRef));
+  assert.ok(!listed.some(item => item.asset_ref === ref));
 });
 
 test('member and group avatars stay inline in read-only sessions and a live refresh replaces the old format', async t => {

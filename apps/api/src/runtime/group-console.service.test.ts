@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { AwarenessEngine, ConfigService, PermissionEngine } from '@susuro/core';
+import { AwarenessEngine, ChatContextStore, ConfigService, PermissionEngine } from '@susuro/core';
 import type { OneBotClient, OneBotQueryAction, RecordData } from '@susuro/core';
 import { GroupConsoleService } from './group-console.service.js';
 import type { SusuroRuntimeService } from './susuro-runtime.service.js';
@@ -28,6 +28,20 @@ test('GroupConsoleService serves group info, member profile, avatars, and group 
     if (url === 'https://dl.qq.com/report.txt') {
       return new Response('group file body', { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });
     }
+    if (url.startsWith('https://pan.qun.qq.com/cgi-bin/group_file/get_file_list?')) {
+      const args = new URL(url).searchParams;
+      assert.equal(args.get('cnt'), '20');
+      if (args.get('folder_id') === 'f-root') return Response.json({
+        ec: 0, next_index: 0, file_list: [{ type: 1, id: 'file-sub-1', name: 'week1.txt', owner_uin: 20003, size: 100 }],
+      });
+      if (args.get('start_index') === '20') return Response.json({ ec: 0, next_index: 0, file_list: [
+        { type: 1, id: 'older', name: 'older.txt' },
+      ] });
+      return Response.json({ ec: 0, next_index: 20, file_list: [
+        { type: 2, id: 'f-root', name: '周报' },
+        { type: 1, id: 'file-1', name: 'report.txt', bus_id: 102, size: 15, owner_uin: 20001 },
+      ] });
+    }
     return new Response('not found', { status: 404 });
   }) as typeof fetch;
 
@@ -44,6 +58,7 @@ test('GroupConsoleService serves group info, member profile, avatars, and group 
     });
     const tSec = Math.floor(Date.UTC(2026, 11, 8, 12, 0, 0) / 1000);
     const onebot = {
+      async getGroupFileWebCookies() { return 'skey=unit-test; uin=o100000005'; },
       async query(action: OneBotQueryAction, params: RecordData = {}) {
         switch (action) {
           case 'get_group_info':
@@ -71,17 +86,6 @@ test('GroupConsoleService serves group info, member profile, avatars, and group 
             return undefined;
           case 'get_group_file_system_info':
             return { file_count: 6, limit_count: 100, used_space: 2048, total_space: 1024 * 1024 };
-          case 'get_group_root_files':
-            return {
-              folders: [{ folder_id: 'f-root', folder_name: '周报' }],
-              files: [{ file_id: 'file-1', file_name: 'report.txt', busid: 102, file_size: 15, uploader: 20001 }],
-            };
-          case 'get_group_files_by_folder':
-            assert.equal(params.folder_id, 'f-root');
-            return {
-              folders: [],
-              files: [{ file_id: 'file-sub-1', file_name: 'week1.txt', busid: 102, file_size: 100, uploader: 20003 }],
-            };
           case 'get_group_file_url':
             if (params.file_id === 'file-1') return { url: 'https://dl.qq.com/report.txt' };
             return undefined;
@@ -97,6 +101,7 @@ test('GroupConsoleService serves group info, member profile, avatars, and group 
       awareness,
       permission,
       onebot,
+      bridge: { contextStore: new ChatContextStore({ botId: 100000005, onebot: onebot as unknown as OneBotClient }) },
       isOneBotConnected: () => connected,
     } as unknown as SusuroRuntimeService;
     const service = new GroupConsoleService(runtime);
@@ -122,10 +127,14 @@ test('GroupConsoleService serves group info, member profile, avatars, and group 
     assert.equal(memberAvatar.mimeType, 'image/jpeg');
     assert.deepEqual(memberAvatar.bytes, TINY_JPEG);
 
-    const rootFiles = await service.listGroupFiles('100000001');
+    const rootFiles = await service.listGroupFiles('100000001', { includeSystemInfo: true });
     assert.equal(rootFiles.systemInfo?.fileCount, 6);
     assert.equal(rootFiles.folders[0]?.folderId, 'f-root');
     assert.equal(rootFiles.files[0]?.uploaderName, '张三Dev');
+    assert.ok(rootFiles.hasMore && rootFiles.nextCursor);
+    const older = await service.listGroupFiles('100000001', { cursor: rootFiles.nextCursor });
+    assert.equal(older.files[0]?.fileName, 'older.txt');
+    assert.equal(older.hasMore, false);
 
     const subFiles = await service.listGroupFiles('100000001', { folderId: 'f-root' });
     assert.equal(subFiles.files[0]?.fileName, 'week1.txt');
@@ -170,6 +179,9 @@ test('group file fallbacks require a scoped listing and media URLs stay on trust
     configService: { get: () => ({ qq: { groupIds: [group], botId: 4 } }) },
     awareness: { roster: { getMember: () => undefined }, getSpeakerStats: () => [] },
     isOneBotConnected: () => true,
+    bridge: { contextStore: {
+      hasObservedGroupFile: (queryScope: string, fileId: string) => queryScope === scope && fileId === 'listed',
+    } },
     onebot: {
       async query(action: OneBotQueryAction, params: RecordData) {
         switch (action) {
@@ -178,11 +190,8 @@ test('group file fallbacks require a scoped listing and media URLs stay on trust
           case 'get_group_file_url':
             return { url: destinations.get(String(params.file_id)) };
           case 'get_group_root_files':
-            if (params.group_id !== group) return undefined;
-            return { folders: [{ folder_id: 'reports', folder_name: 'Reports' }], files: [] };
           case 'get_group_files_by_folder':
-            if (params.group_id !== group || params.folder_id !== 'reports') return undefined;
-            return { files: [{ file_id: 'listed', file_name: 'report.txt' }] };
+            assert.fail('下载时不应遍历文件目录');
           case 'get_file':
             fallbacks.push(params.file_id);
             return { file_name: 'report.txt', base64: Buffer.from('verified group file').toString('base64') };

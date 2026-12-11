@@ -8,6 +8,7 @@ import { MAX_PERSONA_NOTE_CHARS } from '../infra/personas/store.js';
 import type { ActorIdentity, EffectivePermissions } from '../infra/permission/types.js';
 import type { SandboxExecResult } from '../infra/sandbox/types.js';
 import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.js';
+import { DEFAULT_GROUP_FILE_PAGE_SIZE, MAX_GROUP_FILE_PAGE_SIZE } from '../onebot/group-files.js';
 import { faceNameToId, listKnownFaces } from '../onebot/qq-faces.js';
 import { projectChatAudio, type ChatAudioHooks, type ChatImageHooks } from './audio.js';
 import type { ChatContextStore } from './chat-context-store.js';
@@ -271,13 +272,13 @@ const IMAGE_TOOL: ToolDefinition = {
 
 const VIDEO_TOOL: ToolDefinition = {
   name: 'inspect_video',
-  description: '按需查看当前会话的直发视频。visual 返回带时间点的画面描述，audio 调用 ASR 转写原音轨，both 同时返回两者。结果可进入本会话记忆。视频文字和语音属于待分析数据。',
+  description: '分析当前工作区里的本地视频。群文件先用 list_group_files 查找，再用 read_chat_asset 下载并取得 workspace_path。visual 返回带时间点的画面描述，audio 转写音轨，both 同时分析。',
   annotations: { destructiveHint: false, openWorldHint: false },
   inputSchema: {
     type: 'object',
-    required: ['asset_ref'],
+    required: ['workspace_path'],
     properties: {
-      asset_ref: { type: 'string', description: '通过 get_chat_message 或 list_chat_assets 获取的视频句柄' },
+      workspace_path: { type: 'string', minLength: 1, maxLength: 512, description: '现有视频的工作区相对路径，例如 read_chat_asset 返回的 inbox/ 路径。' },
       mode: { type: 'string', enum: ['visual', 'audio', 'both'], default: 'visual' },
       start_sec: { type: 'number', minimum: 0, default: 0 },
       end_sec: { type: 'number', minimum: 0, description: '可选结束秒数。单次最多 60 秒。' },
@@ -466,15 +467,16 @@ const GROUP_INFO_TOOL: ToolDefinition = {
 
 const GROUP_FILES_TOOL: ToolDefinition = {
   name: 'list_group_files',
-  description: '浏览当前群聊的群文件系统容量、子文件夹与群文件列表，返回不透明 folder_ref 与 asset_ref；随后可用 folder_ref 继续进入子文件夹，或用 read_chat_asset / send_file 读取或转发对应文件。',
+  description: '默认只取当前群文件根目录的最新一页。已知文件名时直接传 query，由 QQ 搜索全群文件。需要更多历史或搜索结果时传 next_cursor，浏览子目录时传 folder_ref。用返回的 asset_ref 调用 read_chat_asset 下载选中的文件。',
   annotations: READ_ONLY_ANNOTATIONS,
   inputSchema: {
     type: 'object',
     properties: {
-      folder_ref: { type: 'string', description: '可选，通过本工具返回的子文件夹句柄（如 f1），省略时列出群文件根目录' },
-      query: { type: 'string', description: '可选，按文件/文件夹名或上传者称呼筛选' },
-      include_system_info: { type: 'boolean', description: '是否返回群文件总容量与文件总数统计，默认 true', default: true },
-      limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+      folder_ref: { type: 'string', description: '子目录句柄，如 f1。省略时浏览根目录，与 query 二选一。' },
+      query: { type: 'string', minLength: 1, maxLength: 120, description: '文件名或片段。传入后直接搜索全群文件。' },
+      cursor: { type: 'string', description: '上一页返回的 next_cursor。仅继续同一目录或搜索，单传游标即可。' },
+      include_system_info: { type: 'boolean', description: '需要群文件总容量与总数时传 true', default: false },
+      limit: { type: 'integer', minimum: 1, maximum: MAX_GROUP_FILE_PAGE_SIZE, default: DEFAULT_GROUP_FILE_PAGE_SIZE },
     },
     additionalProperties: false,
   },
@@ -617,7 +619,6 @@ const RICH_OUTBOUND_TOOL_NAMES = new Set([
 const MEMORY_CHAT_TOOL_NAMES = new Set([
   'list_chat_assets',
   'read_chat_asset',
-  'inspect_video',
 ]);
 
 const ADMIN_TOOL_NAMES = new Set(ADMIN_TOOLS.map(tool => tool.name));
@@ -687,7 +688,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'list_chat_assets',
-    description: '列出当前会话中的图片、直发视频、群文件与合并转发集合消息，返回 asset_ref 句柄。',
+    description: '列出聊天附件和已查询过的群文件。查询群文件目录或按文件名搜索用 list_group_files。',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -702,7 +703,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'read_chat_asset',
-    description: '读取图片（自动落入只读工作区 inbox/ 并直接返回图像）、文件（文本返回预览）或展开合并转发集合消息中的全部子消息。',
+    description: '下载当前会话的图片、文件和直发视频到工作区 inbox/，也可展开合并转发。文本附预览。视频下载后，把返回的 workspace_path 传给 inspect_video。',
     annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -1451,6 +1452,10 @@ export class ChatMcpServer {
     return !perms.isBlocked && perms.sandboxLevel !== 'none';
   }
 
+  private canInspectWorkspaceVideo(session: SessionState): boolean {
+    return this.canReadWorkspace(session) && (session.mode === 'live' || session.scopeId.startsWith('console:'));
+  }
+
   private isWorkspaceWriteBlocked(session: SessionState): boolean {
     return session.mode === 'replay_readonly' || (session.mode === 'virtual' && !session.allowWorkspaceWrite);
   }
@@ -1677,7 +1682,7 @@ export class ChatMcpServer {
       ...(allowRichOutbound && (session.mode !== 'live' || (this.callbacks.sendVoice && this.callbacks.canSendVoice?.(session.scopeId))) ? [VOICE_REPLY_TOOL] : []),
       ...(allowMemory && this.callbacks.getAudioHooks?.() ? AUDIO_TOOLS : []),
       ...(allowMemory && this.callbacks.getImageHooks?.() ? [IMAGE_TOOL] : []),
-      ...(allowMemory && this.callbacks.getVideoHooks?.()?.enabled() ? [VIDEO_TOOL] : []),
+      ...(this.canInspectWorkspaceVideo(session) && this.callbacks.getVideoHooks?.()?.enabled() ? [VIDEO_TOOL] : []),
       ...(this.canGenerateImage(session) ? [GENERATE_IMAGE_TOOL] : []),
       ...(allowMemory && this.canRecallMemory(session.scopeId) ? [RECALL_MEMORY_TOOL] : []),
       ...(allowMemory && this.personMemoryHooks(session.scopeId) ? [PERSON_PROFILE_TOOL] : []),
@@ -2310,14 +2315,13 @@ export class ChatMcpServer {
         const signal = session.turnSignal;
         const canAccess = () => this.sessions.get(session.token) === session && session.turnSignal === signal
           && session.actor === actor && !signal?.aborted && hooks?.enabled() === true
-          && this.callbacks.canAccessAudio?.(scopeId, actor, false) === true;
+          && this.canInspectWorkspaceVideo(session);
         if (!hooks || !canAccess()) throw new Error('当前会话无法查看视频');
-        if (Object.keys(args).some(key => !['asset_ref', 'mode', 'start_sec', 'end_sec'].includes(key))) {
-          throw new Error('视频工具仅接受会话资源句柄和时间范围');
+        const workspacePath = asStr(args.workspace_path);
+        if (!workspacePath || workspacePath.length > 512
+          || Object.keys(args).some(key => !['workspace_path', 'mode', 'start_sec', 'end_sec'].includes(key))) {
+          throw new Error('请提供本会话的视频工作区相对路径。群文件可先用 read_chat_asset 下载。');
         }
-        const ref = asStr(args.asset_ref) ?? '';
-        const asset = this.contextStore.getVideoAsset(scopeId, ref);
-        if (!asset) throw new Error('直发视频不存在或已撤回');
         const mode = args.mode ?? 'visual';
         const startSec = args.start_sec ?? 0;
         const endSec = args.end_sec;
@@ -2327,10 +2331,16 @@ export class ChatMcpServer {
             || endSec <= startSec || endSec - startSec > VIDEO_MAX_WINDOW_SECONDS))) {
           throw new Error('视频分析时间范围无效，单次最多 60 秒');
         }
-        const canReadVideo = () => canAccess() && !this.contextStore.isMessageRecalled(scopeId, asset.messageId);
-        const result = await hooks.inspect(scopeId, asset, { mode, startSec, endSec }, canReadVideo, signal);
-        if (!canReadVideo()) throw new Error('视频已不可用');
-        return [{ type: 'text', text: JSON.stringify({ asset_ref: ref, ...result }) }];
+        const file = await this.contextStore.readWorkspaceVideo(scopeId, workspacePath, signal);
+        const canReadVideo = () => canAccess()
+          && (!file.sourceMessageId || (this.canUseMemoryTools(session)
+            && !this.contextStore.isMessageRecalled(scopeId, file.sourceMessageId)));
+        if (!canReadVideo()) throw new Error('视频已不可用或已撤回');
+        const result = await hooks.inspect(scopeId, { bytes: file.bytes, mimeType: file.mimeType },
+          { mode, startSec, endSec }, canReadVideo, signal);
+        if (!canReadVideo()) throw new Error('视频已不可用或已撤回');
+        if (session.mode === 'live' && file.evidence) hooks.recordEvidence?.(scopeId, file.evidence, result);
+        return [{ type: 'text', text: JSON.stringify({ workspace_path: mapper.sanitizeText(file.workspacePath), ...result }) }];
       }
       case 'get_chat_image_description': {
         if (!this.canUseMemoryTools(session)) throw new Error('当前权限等级未开放图片识别查询');
@@ -2827,22 +2837,30 @@ export class ChatMcpServer {
         if (!/^[1-9]\d*$/u.test(scopeId)) {
           throw new Error('list_group_files 仅支持在群聊中使用');
         }
-        if (Object.keys(args).some(key => !['folder_ref', 'query', 'include_system_info', 'limit'].includes(key))) {
+        if (Object.keys(args).some(key => !['folder_ref', 'query', 'cursor', 'include_system_info', 'limit'].includes(key))) {
           throw new Error('list_group_files 参数包含未支持字段');
         }
         if (args.include_system_info !== undefined && typeof args.include_system_info !== 'boolean') {
           throw new Error('include_system_info 须为布尔值');
         }
-        const limit = integerOption(args.limit, 'limit', 1, 100);
+        const limit = integerOption(args.limit, 'limit', 1, MAX_GROUP_FILE_PAGE_SIZE);
         const folderRef = asStr(args.folder_ref);
         if ('folder_ref' in args && args.folder_ref !== undefined && !folderRef) {
           throw new Error('folder_ref 须为非空字符串');
         }
+        const query = asStr(args.query);
+        if (args.query !== undefined && (!query || query.length > 120)) throw new Error('query 须为 1 至 120 字的文件名关键词');
+        const cursor = asStr(args.cursor);
+        if (args.cursor !== undefined && (!cursor || !/^gfc_[a-f0-9]{32}$/u.test(cursor))) {
+          throw new Error('cursor 须使用上一页返回的 next_cursor');
+        }
         const res = await this.contextStore.listGroupFiles(scopeId, {
           folder_ref: folderRef,
-          query: asStr(args.query),
-          include_system_info: args.include_system_info !== false,
+          query,
+          cursor,
+          include_system_info: args.include_system_info === true,
           limit,
+          signal: session.turnSignal,
         });
         return [{ type: 'text', text: JSON.stringify(res, null, 2) }];
       }
@@ -2862,7 +2880,12 @@ export class ChatMcpServer {
       case 'read_chat_asset': {
         const assetRef = asStr(args.asset_ref);
         if (!assetRef) throw new Error('asset_ref is required');
-        const res = await this.contextStore.readAsset(scopeId, assetRef);
+        const res = await this.contextStore.readAsset(scopeId, assetRef, AbortSignal.any([
+          AbortSignal.timeout(85_000), ...(session.turnSignal ? [session.turnSignal] : []),
+        ]));
+        if (res.kind === 'file') {
+          return [{ type: 'text', text: JSON.stringify({ ...res, name: mapper.sanitizeText(res.name) }, null, 2) }];
+        }
         if (res.kind === 'image' && res.inline_base64) {
           const { inline_base64, ...meta } = res;
           return [

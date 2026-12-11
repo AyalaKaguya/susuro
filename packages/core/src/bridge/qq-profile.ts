@@ -234,9 +234,11 @@ export async function downloadQqBoundedBytes(
   maxBytes: number,
   timeoutMs: number,
   qqOnly = true,
+  cancellation?: AbortSignal,
 ): Promise<{ buffer: Buffer; contentType?: string }> {
   let currentUrl = URL.parse(url);
-  const signal = AbortSignal.timeout(timeoutMs);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
   let res: Response | undefined;
   for (let hop = 0; hop < 3; hop += 1) {
     if (!currentUrl || (currentUrl.protocol !== 'http:' && currentUrl.protocol !== 'https:')) {
@@ -282,17 +284,18 @@ export async function downloadQqBoundedBytes(
 
   const chunks: Buffer[] = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Media exceeds ${maxBytes} byte limit`);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) throw new Error(`Media exceeds ${maxBytes} byte limit`);
+        chunks.push(Buffer.from(value));
       }
-      chunks.push(Buffer.from(value));
     }
+  } finally {
+    await reader.cancel().catch(() => {});
   }
   return {
     buffer: Buffer.concat(chunks, total),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -216,7 +216,7 @@ async function callMcpHttp(
   }
 }
 
-test('direct conversation video can be delegated by opaque handle and forward nodes stay outside video inspection', async () => {
+test('video download is explicit and analysis takes any local video in the conversation workspace', async t => {
   const baseDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-video-'));
   const cfg = new ConfigService({ baseDir, env: {
     ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005', QQ_GROUP_IDS: '100000001',
@@ -243,15 +243,22 @@ test('direct conversation video can be delegated by opaque handle and forward no
     async stop() {},
   }, awareness, permission, sandbox);
   let calls = 0;
+  const evidenceMessages: string[] = [];
+  const mp4 = Buffer.from('0000ftypisomvideo');
+  const fetches = t.mock.method(globalThis, 'fetch', async () => new Response(mp4));
   bridge.setVideoHooks({
     enabled: () => true,
-    inspect: async (scope, asset, options) => {
+    inspect: async (scope, file, options) => {
       calls += 1;
       assert.equal(scope, scopeId);
-      assert.equal(asset.messageId, '542030124');
-      assert.equal(asset.segmentIndex, 1);
+      assert.equal(file.mimeType, 'video/mp4');
+      assert.deepEqual(file.bytes, mp4);
       assert.deepEqual(options, { mode: 'both', startSec: 1, endSec: 3 });
       return { start_sec: 1, end_sec: 3, duration_sec: 4, summary: '画面内容', audio: { status: 'ready', text: '20001 在说话' } };
+    },
+    recordEvidence: (_scope, evidence) => {
+      assert.equal(evidence.segmentIndex, 1);
+      evidenceMessages.push(evidence.messageId);
     },
   });
   const makeInbound = (messageId: string, segments: unknown): QQInbound => ({
@@ -263,13 +270,17 @@ test('direct conversation video can be delegated by opaque handle and forward no
     bridge.start();
     onebot.forwardPayload = { messages: [{ user_id: 20001, content: [{ type: 'video', data: { url: 'https://media.qq.com/forward.mp4' } }] }] };
     const forwarded = bridge.contextStore.recordInbound(makeInbound('542030123', [{ type: 'forward', data: { id: 'forward' } }]));
+    const videoFile = bridge.contextStore.recordInbound(makeInbound('542030125', [
+      { type: 'text', data: { text: '视频文件' } },
+      { type: 'file', data: { name: 'movie.mp4', file_id: 'sample-upload', url: 'https://media.qq.com/file.mp4' } },
+    ]));
     onebot.emit('inbound', makeInbound('542030124', [
       { type: 'at', data: { qq: '100000005' } }, { type: 'video', data: { url: 'https://media.qq.com/direct.mp4' } },
       { type: 'text', data: { text: '看看视频里说了什么' } },
     ]));
     const timeout = setTimeout(() => resolvePrompt(''), 3000);
     const prompt = await capturedPrompt.finally(() => clearTimeout(timeout));
-    assert.match(prompt, /把 asset_ref 和问题交给一个子代理/u);
+    assert.match(prompt, /把返回的 workspace_path 和问题交给/u);
     assert.match(prompt, /inspect_video/u);
     assert.doesNotMatch(prompt, /542030124|media\.qq\.com/u);
     assert.ok(mcp);
@@ -284,15 +295,40 @@ test('direct conversation video can be delegated by opaque handle and forward no
     assert.match(JSON.stringify(forward.body), /\[视频\]/u);
     assert.doesNotMatch(JSON.stringify(forward.body), /forward\.mp4|kind\\?":\\?"video/u);
     const ref = assetRefs[0]!;
-    const result = await invoke('inspect_video', { asset_ref: ref, mode: 'both', start_sec: 1, end_sec: 3 });
-    assert.match(JSON.stringify(result.body), /画面内容/u);
-    assert.doesNotMatch(JSON.stringify(result.body), /20001|542030124/u);
-    assert.match(JSON.stringify((await invoke('inspect_video', { asset_ref: ref, url: 'https://media.qq.com/other.mp4' })).body), /"isError":true/u);
+    const paths: string[] = [];
+    const videoArgs = { mode: 'both', start_sec: 1, end_sec: 3 };
+    for (const asset_ref of [ref, videoFile.assetRefs[0]!]) {
+      const downloaded = await invoke('read_chat_asset', { asset_ref });
+      const output = (downloaded.body as { result: { isError: boolean; content: { text: string }[] } }).result;
+      assert.equal(output.isError, false);
+      const download = JSON.parse(output.content[0]!.text) as { workspace_path: string; mime_type: string };
+      assert.equal(download.mime_type, 'video/mp4');
+      assert.match(download.workspace_path, /^inbox\/video-.*\.mp4$/u);
+      paths.push(download.workspace_path);
+      const result = await invoke('inspect_video', { workspace_path: download.workspace_path, ...videoArgs });
+      assert.match(JSON.stringify(result.body), /画面内容/u);
+      assert.doesNotMatch(JSON.stringify(result.body), /54203012[45]|sample-upload|media\.qq\.com/u);
+    }
+    const ws = await sandbox.workspaces.ensureWorkspace(scopeId);
+    await writeFile(path.join(ws.workspaceDir, 'outbox', 'local.bin'), mp4);
+    const localResult = await invoke('inspect_video', { workspace_path: 'outbox/local.bin', ...videoArgs });
+    assert.match(JSON.stringify(localResult.body), /画面内容/u);
+    assert.deepEqual(evidenceMessages, ['542030124', '542030125']);
+    assert.equal(fetches.mock.calls.filter(call => String(call.arguments[0]).startsWith('https://media.qq.com/')).length, 2);
+    for (const args of [{ asset_ref: ref }, { workspace_path: paths[0], url: 'https://media.qq.com/other.mp4' },
+      { workspace_path: '../outside.mp4' }, { workspace_path: '/tmp/host.mp4' }]) {
+      assert.match(JSON.stringify((await invoke('inspect_video', { ...args, ...videoArgs })).body), /"isError":true/u);
+    }
+    const otherScope = await sandbox.workspaces.ensureWorkspace('100000002');
+    const otherPath = path.join(otherScope.workspaceDir, 'foreign.mp4');
+    await writeFile(otherPath, mp4);
+    await symlink(otherPath, path.join(ws.workspaceDir, 'outbox', 'foreign.mp4'));
+    assert.match(JSON.stringify((await invoke('inspect_video', { workspace_path: 'outbox/foreign.mp4', ...videoArgs })).body), /"isError":true/u);
     bridge.contextStore.forgetDirectVideo(scopeId, '542030124');
-    assert.match(JSON.stringify((await invoke('inspect_video', { asset_ref: ref })).body), /已撤回/u);
+    assert.match(JSON.stringify((await invoke('inspect_video', { workspace_path: paths[0], ...videoArgs })).body), /撤回|不存在/u);
     const foreign = bridge.chatMcp.registerSession('100000002', { scopeId: '100000002', userId: 20001, qqRole: 'member' });
-    assert.match(JSON.stringify((await invoke('inspect_video', { asset_ref: ref }, { ...headers, 'X-Susuro-Session': foreign })).body), /"isError":true/u);
-    assert.equal(calls, 1);
+    assert.match(JSON.stringify((await invoke('inspect_video', { workspace_path: paths[1], ...videoArgs }, { ...headers, 'X-Susuro-Session': foreign })).body), /"isError":true/u);
+    assert.equal(calls, 3);
     bridge.chatMcp.unregisterSession(token);
     bridge.chatMcp.unregisterSession(foreign);
   } finally {

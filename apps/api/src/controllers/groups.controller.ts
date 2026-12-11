@@ -82,10 +82,16 @@ export class GroupsController {
     @Param('scopeId') scopeId: string,
     @Query('folderId') folderId?: string,
     @Query('includeSystemInfo') includeSystemInfo?: string,
+    @Query('query') query?: string,
+    @Query('cursor') cursor?: string,
+    @Query('limit') limit?: string,
   ) {
     return await this.groups.listGroupFiles(scopeId, {
       folderId,
-      includeSystemInfo: includeSystemInfo !== '0' && includeSystemInfo !== 'false',
+      includeSystemInfo: includeSystemInfo === '1' || includeSystemInfo === 'true',
+      query,
+      cursor,
+      limit: limit === undefined ? undefined : Number(limit),
     });
   }
 

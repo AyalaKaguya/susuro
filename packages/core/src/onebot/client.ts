@@ -9,6 +9,8 @@ export type { QQAction, QQInbound, QQSendSegment, QQSenderInfo, QQSenderRole } f
 
 type Role = 'universal' | 'api' | 'event';
 
+export const ONEBOT_GROUP_FILE_LIST_TIMEOUT_MS = 20_000;
+
 export type OneBotQueryAction =
   | 'get_group_info'
   | 'get_group_detail_info'
@@ -96,6 +98,7 @@ const recentTtlMs = 3_600_000;
 const ownTtlMs = 120_000;
 const maxPending = 256;
 const maxFrameBytes = 16 * 1024 * 1024;
+type OneBotReadAction = OneBotQueryAction | 'get_cookies';
 const supportedActions: ReadonlySet<QQAction['action']> = new Set([
   'send_group_msg',
   'send_private_msg',
@@ -199,6 +202,16 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
     if (!supportedQueries.has(action)) {
       throw new Error(`Unsupported read-only OneBot query: ${action}`);
     }
+    return this.requestQuery<T>(action, params, signal);
+  }
+
+  /** The QQ group file website needs its own domain's authenticated session. */
+  async getGroupFileWebCookies(signal?: AbortSignal): Promise<string | undefined> {
+    const data = asRecord(await this.requestQuery('get_cookies', { domain: 'qun.qq.com' }, signal));
+    return typeof data?.cookies === 'string' ? data.cookies : undefined;
+  }
+
+  private async requestQuery<T>(action: OneBotReadAction, params: RecordData, signal?: AbortSignal): Promise<T | undefined> {
     if (signal?.aborted) return undefined;
     const socket = this.connections.get('universal') ?? this.connections.get('api');
     if (this.stopped || socket?.readyState !== WebSocket.OPEN || this.pending.size >= maxPending) {
@@ -207,6 +220,9 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
 
     const echo = randomUUID();
     const frame = JSON.stringify({ action, params, echo });
+    const timeout = action === 'get_group_root_files' || action === 'get_group_files_by_folder'
+      ? Math.max(this.config.actionTimeoutMs, ONEBOT_GROUP_FILE_LIST_TIMEOUT_MS)
+      : this.config.actionTimeoutMs;
 
     return await new Promise<T | undefined>(resolve => {
       const abort = () => finish();
@@ -221,7 +237,7 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
         }
         resolve(undefined);
       };
-      const timer = setTimeout(() => finish(), this.config.actionTimeoutMs);
+      const timer = setTimeout(() => finish(), timeout);
       this.pending.set(echo, { socket, finish });
       signal?.addEventListener('abort', abort, { once: true });
       try {

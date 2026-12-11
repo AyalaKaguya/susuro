@@ -50,7 +50,7 @@ export interface OpaqueUserPersistence {
 export class OpaqueIdMapper {
   private users = new BoundedBiMap<string, string>(5000);
   private readonly messages: BoundedBiMap<string, string>;
-  private readonly assets = new BoundedBiMap<string, string>(1000);
+  private readonly assets: BoundedBiMap<string, string>;
   private readonly folders = new BoundedBiMap<string, string>(500);
   private readonly sensitiveUsers = new Set<string>();
   private readonly sensitiveGroups = new Set<string>();
@@ -64,9 +64,10 @@ export class OpaqueIdMapper {
   constructor(
     readonly scopeId: string,
     readonly botId: number,
-    options?: { readonly persistence?: OpaqueUserPersistence; readonly messageCapacity?: number },
+    options?: { readonly persistence?: OpaqueUserPersistence; readonly messageCapacity?: number; readonly assetCapacity?: number },
   ) {
     this.messages = new BoundedBiMap(options?.messageCapacity ?? 2000);
+    this.assets = new BoundedBiMap(options?.assetCapacity ?? 1000);
     if (botId > 0) this.registerSensitiveUserIds([botId]);
     if (scopeId.startsWith('private:')) this.registerSensitiveUserIds([scopeId.slice(8)]);
     else this.registerSensitiveGroupIds([scopeId.replace(/^scope:/u, '')]);

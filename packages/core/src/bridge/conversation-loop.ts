@@ -890,7 +890,7 @@ export class ConversationLoop {
       : undefined;
 
     const permissions = this.infra.permission?.resolvePermissions(actor);
-    const videoRefs = this.infra.getVideoHooks?.()?.enabled() && permissions?.chatCapabilities.memoryAccess
+    const videoRefs = this.infra.getVideoHooks?.()?.enabled() && permissions?.chatCapabilities.memoryAccess && permissions.sandboxLevel !== 'none'
       ? [...new Set([inbound.messageId, inbound.replyToMsgId, ...this.context.recentMessageIds()])]
         .filter((id): id is string => Boolean(id))
         .flatMap(id => this.infra.contextStore?.getVideoRefs(this.scopeId, id).map(asset_ref => ({

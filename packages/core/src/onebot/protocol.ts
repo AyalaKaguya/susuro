@@ -20,6 +20,8 @@ export interface QQInboundImage {
 }
 
 export interface QQInboundFile {
+  readonly segmentIndex?: number;
+  readonly mimeType?: string;
   readonly name?: string;
   readonly file?: string;
   readonly url?: string;
@@ -267,7 +269,10 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
         const name = cleanOptionalString(data.name ?? data.file_name, 256) ?? cleanOptionalString(data.file, 256) ?? '未命名文件';
         const sizeNum = numericId(data.file_size ?? data.size);
         const busid = numericId(data.busid);
+        const mimeType = cleanOptionalString(data.mime_type, 128);
         const attachment: QQInboundFile = {
+          segmentIndex,
+          ...(mimeType ? { mimeType } : {}),
           name,
           file: cleanOptionalString(data.file, 512),
           url: cleanOptionalString(data.url, 2048),

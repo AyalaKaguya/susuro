@@ -105,11 +105,13 @@ pnpm start:web
 
 ## 聊天视频
 
-配置 Vision 或 ASR 后，苏苏洛可通过 `inspect_video` 查看群聊和私聊里直接发送的视频。对于需要看视频的问题，主代理可以把视频句柄交给会话中获准使用的 Codex 子代理。子代理用 `mode="visual"` 查看抽帧，按需用 `mode="audio"` 转写音轨，或用 `mode="both"` 同时取证。主代理用子代理返回的证据回答。
+苏苏洛用 `list_group_files` 浏览当前群的最新一页，默认 20 条。需要更早的文件时，把返回的 `next_cursor` 传入 `cursor`，进入子目录时传 `folder_ref`。已知文件名或片段时，传 `query` 直接使用 QQ 的全群文件搜索，搜索结果也支持同样的续页方式。群文件查询使用 OneBot 提供的 QQ 网页会话。
 
-媒体处理由 [本地视频工具](tools/video/inspect.mjs) 执行，需要在 Susuro API 的 `PATH` 上安装 `ffmpeg` 和 `ffprobe`。工具复用「模型」页配置的 Vision 和 ASR，支持 MP4 和 WebM，每次最多分析 60 秒和 8 张采样帧，长视频可按秒数分段查看。临时视频和音轨会在调用结束后清理。
+用 `read_chat_asset(asset_ref=...)` 下载选中的群文件或直发视频到会话工作区 `inbox/`，然后调用 `inspect_video(workspace_path=...)`。主代理也可将路径和问题交给当前会话中获准使用的 Codex 子代理，按需用 `mode="visual"` 查看抽帧，用 `mode="audio"` 转写音轨，或用 `mode="both"` 获取两类证据。
 
-启用记忆摄取时，识别结果将作为带时间范围和原消息引用的材料进入现有记忆梳理流程。视频截图和转写属于可能有误的机器识别材料。合并转发里的视频沿用已有的转发阅读流程。
+媒体处理由 [本地视频工具](tools/video/inspect.mjs) 执行，需要在 Susuro API 的 `PATH` 上安装 `ffmpeg` 和 `ffprobe`。工具复用「模型」页配置的 Vision 和 ASR，支持 MP4、WebM 等相应容器格式，文件大小上限为 64 MiB，单次最多分析 60 秒和 8 张采样帧。连续分析多个时间段可复用同一个工作区文件。
+
+启用记忆摄取时，有原始消息来源的视频结果可携带时间范围和原消息引用进入记忆。视频截图和转写属于可能有误的机器识别材料。
 
 ## 异步生图与微调
 

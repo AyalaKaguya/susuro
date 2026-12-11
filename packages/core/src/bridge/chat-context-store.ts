@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { link, lstat, mkdir, open, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import {
@@ -27,6 +28,10 @@ import { sanitizeFilenameSegment } from '../infra/sandbox/filename.js';
 import type { SandboxManager } from '../infra/sandbox/manager.js';
 import type { OneBotClient, QQObservedFileUpload } from '../onebot/client.js';
 import {
+  DEFAULT_GROUP_FILE_PAGE_SIZE, GroupFilePageError, GroupFilePageInputError, QqGroupFileDirectory,
+  type GroupFilePage, type GroupFilePageRequest,
+} from '../onebot/group-files.js';
+import {
   asRecord,
   numericId,
   parseMessageContent,
@@ -47,18 +52,22 @@ import {
   downloadQqBoundedBytes,
   fetchQqAvatarBytes,
   formatEpochClock,
-  normalizeRawGroupFilesListing,
   normalizeRawGroupFileSystemInfo,
   normalizeRawGroupHonors,
   normalizeRawGroupInfo,
   normalizeRawGroupNotices,
   normalizeRawMemberProfile,
+  type NormalizedGroupFile,
   type NormalizedGroupHonorMember,
 } from './qq-profile.js';
-import type { ChatVideoAsset } from './video.js';
+import {
+  MAX_VIDEO_BYTES, detectVideoMime, downloadVideo, videoFileMime,
+  type ChatVideoAsset, type ChatVideoEvidence, type LocalVideoFile,
+} from './video.js';
 
 const MAX_MESSAGES_PER_SCOPE = 500;
 const MAX_ASSETS_PER_SCOPE = 300;
+const MAX_GROUP_FILE_ASSETS_PER_SCOPE = 2000;
 const MAX_IMAGE_DOWNLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_FILE_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const MAX_OUTBOUND_FILE_BYTES = 8 * 1024 * 1024;
@@ -68,7 +77,8 @@ const MAX_WORKSPACE_TEXT_BYTES = 32 * 1024;
 const MAX_WORKSPACE_WRITE_BYTES = 2 * 1024 * 1024;
 const MAX_WORKSPACE_SEARCH_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_WORKSPACE_SEARCH_SCANNED_FILES = 400;
-const GROUP_FILES_CACHE_TTL_MS = 30_000;
+const GROUP_FILE_CURSOR_TTL_MS = 15 * 60_000;
+const MAX_GROUP_FILE_CURSORS = 2048;
 const ONEBOT_HISTORY_CACHE_TTL_MS = 15_000;
 const ONEBOT_HISTORY_PAGE_SIZE = 50;
 const ONEBOT_HISTORY_MAX_PAGES = 5;
@@ -168,7 +178,7 @@ export interface ChatMessageDto {
   readonly reply_to_ref?: string;
   readonly text: string;
   readonly mentions: readonly string[];
-  readonly assets: readonly { readonly asset_ref: string; readonly kind: AssetKind; readonly name: string }[];
+  readonly assets: readonly { readonly asset_ref: string; readonly kind: AssetKind; readonly name: string; readonly video_inspectable?: boolean }[];
 }
 
 export interface ChatMemberDto {
@@ -315,6 +325,7 @@ export interface ChatGroupFolderDto {
 export interface ChatGroupFileDto {
   readonly asset_ref: string;
   readonly name: string;
+  readonly video_inspectable?: boolean;
   readonly size_bytes?: number;
   readonly upload_time?: string;
   readonly modify_time?: string;
@@ -327,6 +338,10 @@ export interface ChatGroupFileDto {
 
 export interface ChatGroupFilesDto {
   readonly folder_ref?: string;
+  readonly query?: string;
+  readonly has_more: boolean;
+  readonly next_cursor?: string;
+  readonly total_matches?: number;
   readonly system_info?: ChatGroupFileSystemDto;
   readonly folder_count: number;
   readonly file_count: number;
@@ -334,10 +349,25 @@ export interface ChatGroupFilesDto {
   readonly files: readonly ChatGroupFileDto[];
 }
 
+export interface GroupFileListingOptions {
+  readonly folderId?: string;
+  readonly query?: string;
+  readonly cursor?: string;
+  readonly limit?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface ScopedGroupFilePage extends Omit<GroupFilePage, 'next'> {
+  readonly folderId?: string;
+  readonly query?: string;
+  readonly nextCursor?: string;
+}
+
 export interface ChatAssetDto {
   readonly asset_ref: string;
   readonly kind: AssetKind;
   readonly name: string;
+  readonly video_inspectable?: boolean;
   readonly sender_user_ref?: string;
   readonly sender_name?: string;
   readonly msg_ref?: string;
@@ -351,6 +381,9 @@ export type ReadAssetResult =
       readonly kind: 'video';
       readonly asset_ref: string;
       readonly msg_ref?: string;
+      readonly workspace_path: string;
+      readonly mime_type: string;
+      readonly bytes: number;
     }
   | {
       readonly kind: 'forward';
@@ -379,6 +412,7 @@ export type ReadAssetResult =
       readonly workspace_path: string;
       readonly mime_type: string;
       readonly bytes: number;
+      readonly video_inspectable?: boolean;
       readonly text_preview?: string;
       readonly truncated?: boolean;
     };
@@ -476,6 +510,8 @@ interface StoredAsset {
   readonly size?: number;
   readonly forwardId?: string;
   readonly video?: { readonly segmentIndex: number; readonly source: QQSegment['data'] };
+  readonly videoFileSegment?: number;
+  readonly videoMessageId?: string;
   workspacePath?: string;
   mimeType?: string;
 }
@@ -502,11 +538,11 @@ interface ScopeArchive {
   readonly messageByRef: Map<string, StoredMessage>;
   readonly messageByRawId: Map<string, StoredMessage>;
   readonly assets: StoredAsset[];
+  readonly groupFileAssets: StoredAsset[];
   readonly assetByRef: Map<string, StoredAsset>;
   readonly assetByKey: Map<string, StoredAsset>;
   readonly recalledVideos: Set<string>;
   seededFromAwareness: boolean;
-  groupFilesFetchedAt: number;
   onebotHistoryFetchedAt: number;
   syntheticSeq: number;
 }
@@ -516,6 +552,8 @@ function formatClockIso(ts: number): string {
 }
 
 function guessMimeFromExt(filePath: string): string {
+  const videoMime = videoFileMime(filePath);
+  if (videoMime) return videoMime;
   const ext = path.extname(filePath).toLowerCase();
   switch (ext) {
     case '.png': return 'image/png';
@@ -556,7 +594,15 @@ const AVATAR_EXTS = ['.jpg', '.png', '.webp', '.gif'] as const;
  * Per-conversation rich context archive, asset/media materializer, and opaque handle registry.
  */
 export class ChatContextStore {
+  private videoFileCache?: { readonly asset: StoredAsset; readonly scopeId: string; readonly bytes: Buffer; readonly expires: number };
+  private videoFileCacheTimer?: NodeJS.Timeout;
   private readonly archives = new Map<string, ScopeArchive>();
+  private readonly groupFileDirectory?: QqGroupFileDirectory;
+  private readonly groupFileCursors = new Map<string, {
+    readonly scopeId: string;
+    readonly request: GroupFilePageRequest;
+    readonly expires: number;
+  }>();
   private identityHooks?: ChatIdentityHooks;
   private readonly knownIdentities = new WeakMap<OpaqueIdMapper, ReturnType<ChatIdentityHooks['knownIds']>>();
 
@@ -569,7 +615,9 @@ export class ChatContextStore {
       readonly personas?: MemberPersonaStore;
       readonly getManagedGroupIds?: () => readonly number[];
     },
-  ) {}
+  ) {
+    if (deps.onebot) this.groupFileDirectory = new QqGroupFileDirectory(deps.onebot);
+  }
 
   hasPersonaStore(): boolean {
     return Boolean(this.deps.personas);
@@ -609,11 +657,23 @@ export class ChatContextStore {
 
   forgetDirectVideo(scopeId: string, messageId: string): void {
     const archive = this.archives.get(scopeId);
-    const message = archive?.messageByRawId.get(messageId);
-    if (!archive || !message || !message.assetRefs.some(ref => archive.assetByRef.get(ref)?.kind === 'video')) return;
+    if (!archive) return;
+    const downloads = archive.assets.filter(asset => asset.videoMessageId === messageId);
+    if (!downloads.length) return;
     const recalled = archive.recalledVideos;
     recalled.add(messageId);
+    if (this.videoFileCache?.scopeId === scopeId) {
+      clearTimeout(this.videoFileCacheTimer);
+      this.videoFileCache = undefined;
+      this.videoFileCacheTimer = undefined;
+    }
     if (recalled.size > VIDEO_RECALL_LIMIT) recalled.delete(recalled.values().next().value!);
+    for (const item of downloads) {
+      if (item.workspacePath && this.deps.sandbox) {
+        void this.deps.sandbox.resolveSafePath(scopeId, item.workspacePath)
+          .then(filePath => rm(filePath, { force: true })).catch(() => {});
+      }
+    }
   }
 
   hasOneBotClient(): boolean {
@@ -624,16 +684,18 @@ export class ChatContextStore {
     let archive = this.archives.get(scopeId);
     if (!archive) {
       archive = {
-        mapper: new OpaqueIdMapper(scopeId, this.deps.botId, { persistence: this.identityHooks }),
+        mapper: new OpaqueIdMapper(scopeId, this.deps.botId, {
+          persistence: this.identityHooks, assetCapacity: MAX_ASSETS_PER_SCOPE + MAX_GROUP_FILE_ASSETS_PER_SCOPE,
+        }),
         messages: [],
         messageByRef: new Map(),
         messageByRawId: new Map(),
         assets: [],
+        groupFileAssets: [],
         assetByRef: new Map(),
         assetByKey: new Map(),
         recalledVideos: new Set(),
         seededFromAwareness: false,
-        groupFilesFetchedAt: 0,
         onebotHistoryFetchedAt: 0,
         syntheticSeq: 0,
       };
@@ -664,6 +726,9 @@ export class ChatContextStore {
       size?: number;
       forwardId?: string;
       video?: StoredAsset['video'];
+      videoFileSegment?: number;
+      videoMessageId?: string;
+      groupDirectory?: boolean;
     },
   ): StoredAsset {
     const existing = archive.assetByKey.get(input.assetKey);
@@ -685,19 +750,41 @@ export class ChatContextStore {
       size: input.size,
       forwardId: input.forwardId,
       video: input.video,
+      videoFileSegment: input.videoFileSegment,
+      videoMessageId: input.videoMessageId,
     };
-    archive.assets.push(entry);
+    const assets = input.groupDirectory ? archive.groupFileAssets : archive.assets;
+    const limit = input.groupDirectory ? MAX_GROUP_FILE_ASSETS_PER_SCOPE : MAX_ASSETS_PER_SCOPE;
+    assets.push(entry);
     archive.assetByRef.set(assetRef, entry);
     archive.assetByKey.set(input.assetKey, entry);
 
-    while (archive.assets.length > MAX_ASSETS_PER_SCOPE) {
-      const removed = archive.assets.shift();
+    while (assets.length > limit) {
+      const removed = assets.shift();
       if (removed) {
         archive.assetByRef.delete(removed.assetRef);
         archive.assetByKey.delete(removed.assetKey);
       }
     }
     return entry;
+  }
+
+  private registerGroupFile(archive: ScopeArchive, file: NormalizedGroupFile): StoredAsset {
+    return this.registerAsset(archive, {
+      assetKey: `group-file:${file.fileId}`,
+      kind: 'file',
+      name: file.fileName,
+      senderUserId: file.uploaderId,
+      ts: file.uploadTimeMs ?? file.modifyTimeMs ?? Date.now(),
+      fileId: file.fileId,
+      busid: file.busid,
+      size: file.fileSize,
+      groupDirectory: true,
+    });
+  }
+
+  hasObservedGroupFile(scopeId: string, fileId: string): boolean {
+    return this.archives.get(scopeId)?.assetByKey.has(`group-file:${fileId}`) === true;
   }
 
   private registerAssetsFromContent(
@@ -710,6 +797,7 @@ export class ChatContextStore {
       files?: readonly QQInboundFile[];
       forwards?: readonly QQInboundForward[];
     },
+    directMessageId?: string,
   ): string[] {
     const refs: string[] = [];
     (content.images ?? []).forEach((img, idx) => {
@@ -729,7 +817,10 @@ export class ChatContextStore {
     });
 
     (content.files ?? []).forEach((f, idx) => {
-      const key = f.fileId ? `file:id:${f.fileId}` : `file:${msgRef}:${f.name ?? idx}`;
+      const isVideo = Boolean(videoFileMime(f.name) || f.mimeType?.startsWith('video/'));
+      const key = isVideo
+        ? `video-file:${directMessageId ?? msgRef}:${f.segmentIndex ?? idx}:${f.fileId ?? f.name ?? ''}`
+        : f.fileId ? `file:id:${f.fileId}` : `file:${msgRef}:${f.name ?? idx}`;
       const asset = this.registerAsset(archive, {
         assetKey: key,
         kind: 'file',
@@ -742,6 +833,7 @@ export class ChatContextStore {
         fileId: f.fileId,
         busid: f.busid,
         size: f.size,
+        ...(isVideo && directMessageId ? { videoFileSegment: f.segmentIndex ?? idx, videoMessageId: directMessageId } : {}),
       });
       refs.push(asset.assetRef);
     });
@@ -767,6 +859,7 @@ export class ChatContextStore {
   private registerDirectVideos(
     archive: ScopeArchive,
     msgRef: string,
+    messageId: string,
     senderUserId: number,
     ts: number,
     segments: readonly QQSegment[],
@@ -775,13 +868,14 @@ export class ChatContextStore {
     for (const [segmentIndex, { type, data }] of segments.entries()) {
       if (type !== 'video') continue;
       refs.push(this.registerAsset(archive, {
-        assetKey: `video:${msgRef}:${segmentIndex}`,
+        assetKey: `video:${messageId}:${segmentIndex}`,
         kind: 'video',
         name: '视频',
         senderUserId,
         msgRef,
         ts,
         video: { segmentIndex, source: data },
+        videoMessageId: messageId,
       }).assetRef);
     }
     return refs;
@@ -825,9 +919,9 @@ export class ChatContextStore {
       images: inbound.images ?? parsedFromSegs?.images,
       files: inbound.files ?? parsedFromSegs?.files,
       forwards: inbound.forwards ?? parsedFromSegs?.forwards,
-    });
+    }, inbound.messageId);
     if (inbound.messageId && !this.isMessageRecalled(inbound.groupId, inbound.messageId)) {
-      assetRefs.push(...this.registerDirectVideos(archive, msgRef, inbound.userId, inbound.ts, inbound.segments));
+      assetRefs.push(...this.registerDirectVideos(archive, msgRef, inbound.messageId, inbound.userId, inbound.ts, inbound.segments));
     }
     this.pushMessage(archive, {
       msgRef,
@@ -947,7 +1041,7 @@ export class ChatContextStore {
     const existingHasExpectedAsset =
       existing &&
       (!existing.needsHydration &&
-        !(['image', 'video'] as const).some(kind => existing.text.includes(kind === 'image' ? '[图片]' : '[视频]')
+        !(['image', 'video', 'file'] as const).some(kind => existing.text.includes(kind === 'image' ? '[图片]' : kind === 'video' ? '[视频]' : '[文件:')
           && !existing.assetRefs.some(ref => archive.assetByRef.get(ref)?.kind === kind)));
     if (existingHasExpectedAsset) {
       return existing;
@@ -979,12 +1073,13 @@ export class ChatContextStore {
     const rawTime = numericId(rawRes.time);
     const ts = rawTime !== undefined && rawTime > 0 ? rawTime * 1000 : existing?.ts ?? Date.now();
     const msgRef = existing?.msgRef ?? archive.mapper.toMsgRef(rawMessageId);
-    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid > 0 ? uid : undefined, ts, parsed);
     const confirmedVideoScope = privMatch
       ? (existing?.userId === uid || (uid === peerUserId && rawRes.message_type === 'private'))
       : String(sourceGroup) === scopeId || existing?.userId === uid;
+    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid > 0 ? uid : undefined, ts, parsed,
+      uid > 0 && confirmedVideoScope ? rawMessageId : undefined);
     if (uid > 0 && confirmedVideoScope) {
-      assetRefs.push(...this.registerDirectVideos(archive, msgRef, uid, ts, parsed.segments));
+      assetRefs.push(...this.registerDirectVideos(archive, msgRef, rawMessageId, uid, ts, parsed.segments));
     }
 
     if (existing) {
@@ -1056,8 +1151,12 @@ export class ChatContextStore {
     const assets = msg.assetRefs
       .map(ref => archive.assetByRef.get(ref))
       .filter((a): a is StoredAsset => a !== undefined)
-      .filter(a => a.kind !== 'video' || !msg.rawMessageId || !this.isMessageRecalled(scopeId, msg.rawMessageId))
-      .map(a => ({ asset_ref: a.assetRef, kind: a.kind, name: archive.mapper.sanitizeText(a.name) }));
+      .filter(a => (a.kind !== 'video' && a.videoFileSegment === undefined)
+        || !msg.rawMessageId || !this.isMessageRecalled(scopeId, msg.rawMessageId))
+      .map(a => ({
+        asset_ref: a.assetRef, kind: a.kind, name: archive.mapper.sanitizeText(a.name),
+        ...(this.getVideoAsset(scopeId, a.assetRef) ? { video_inspectable: true } : {}),
+      }));
 
     return {
       msg_ref: msg.msgRef,
@@ -1109,8 +1208,8 @@ export class ChatContextStore {
       this.deps.awareness?.roster.observeSender(scopeId, uid, sender, ts);
     }
 
-    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid, ts, parsed);
-    assetRefs.push(...this.registerDirectVideos(archive, msgRef, uid, ts, parsed.segments));
+    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid, ts, parsed, rawMessageId);
+    assetRefs.push(...this.registerDirectVideos(archive, msgRef, rawMessageId, uid, ts, parsed.segments));
     if (!parsed.text && assetRefs.length === 0) return existing;
 
     if (existing) {
@@ -1479,25 +1578,183 @@ export class ChatContextStore {
   getVideoAsset(scopeId: string, assetRef: string): ChatVideoAsset | undefined {
     const archive = this.getArchive(scopeId);
     const asset = archive.assetByRef.get(assetRef);
-    if (!asset?.video || !asset.msgRef) return undefined;
+    if (!asset) return undefined;
+    const isFileVideo = asset.kind === 'file' && (asset.videoFileSegment !== undefined || Boolean(videoFileMime(asset.name)));
+    if (isFileVideo && !asset.msgRef && asset.fileId && /^[1-9]\d*$/u.test(scopeId)) {
+      return { kind: 'file', assetRef };
+    }
+    const segmentIndex = asset.video?.segmentIndex ?? asset.videoFileSegment;
+    if (segmentIndex === undefined || !asset.msgRef) return undefined;
     const message = archive.messageByRef.get(asset.msgRef);
-    if (!message?.rawMessageId || this.isMessageRecalled(scopeId, message.rawMessageId)) return undefined;
-    return {
+    if (!message?.rawMessageId || !message.assetRefs.includes(assetRef)
+      || this.isMessageRecalled(scopeId, message.rawMessageId)) return undefined;
+    const evidence = {
       messageId: message.rawMessageId,
-      segmentIndex: asset.video.segmentIndex,
+      segmentIndex,
       senderId: message.userId,
       senderName: this.resolveName(scopeId, message.userId, message.speakerHint),
       timestamp: message.ts,
-      source: asset.video.source,
     };
+    if (asset.video) return { kind: 'video', assetRef, evidence, source: asset.video.source };
+    return isFileVideo ? { kind: 'file', assetRef, evidence } : undefined;
   }
 
   getVideoRefs(scopeId: string, messageId: string): string[] {
     const archive = this.getArchive(scopeId);
     if (this.isMessageRecalled(scopeId, messageId)) return [];
     return (archive.messageByRawId.get(messageId)?.assetRefs ?? [])
-      .filter(ref => archive.assetByRef.get(ref)?.kind === 'video');
+      .filter(ref => this.getVideoAsset(scopeId, ref) !== undefined);
 }
+
+  async readVideoFile(scopeId: string, assetRef: string, signal: AbortSignal): Promise<LocalVideoFile> {
+    const asset = this.getArchive(scopeId).assetByRef.get(assetRef);
+    if (!asset || this.getVideoAsset(scopeId, assetRef)?.kind !== 'file') throw new Error('视频文件不存在或已撤回');
+    if (asset.size !== undefined && asset.size > MAX_VIDEO_BYTES) throw new Error('视频文件超过 64 MiB 大小限制');
+    signal.throwIfAborted();
+    const workspacePath = asset.workspacePath;
+    const cached = workspacePath ? await this.readWorkspaceVideo(scopeId, workspacePath, signal).catch(() => undefined) : undefined;
+    const previous = this.videoFileCache;
+    const hit = previous?.scopeId === scopeId && previous.asset === asset && previous.expires > Date.now();
+    const cachedBytes = cached && (!asset.videoMessageId || cached.evidence?.messageId === asset.videoMessageId)
+      ? cached.bytes : undefined;
+    const bytes = cachedBytes ?? (hit ? previous.bytes : (await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_VIDEO_BYTES, signal)).buffer);
+    signal.throwIfAborted();
+    if (this.getVideoAsset(scopeId, assetRef)?.kind !== 'file') throw new Error('视频文件不存在或已撤回');
+    const mimeType = detectVideoMime(bytes);
+    if (!mimeType) throw new Error('视频文件格式无法识别');
+    if (!cachedBytes) {
+      const ttl = 5 * 60_000;
+      clearTimeout(this.videoFileCacheTimer);
+      this.videoFileCache = { asset, scopeId, bytes, expires: Date.now() + ttl };
+      this.videoFileCacheTimer = setTimeout(() => {
+        this.videoFileCache = undefined;
+        this.videoFileCacheTimer = undefined;
+      }, ttl);
+      this.videoFileCacheTimer.unref();
+    }
+    return { bytes, mimeType };
+  }
+
+  private async downloadChatVideo(scopeId: string, video: ChatVideoAsset, signal: AbortSignal): Promise<LocalVideoFile> {
+    if (video.kind === 'file') return this.readVideoFile(scopeId, video.assetRef, signal);
+    try {
+      return await downloadVideo(video.source, signal);
+    } catch {
+      signal.throwIfAborted();
+      const { messageId, segmentIndex, senderId } = video.evidence;
+      if (!this.deps.onebot || this.isMessageRecalled(scopeId, messageId)) throw new Error('原视频暂时无法获取或已撤回');
+      const reply = asRecord(await this.deps.onebot.query('get_msg', {
+        message_id: numericId(messageId) ?? messageId,
+      }, signal).catch(() => undefined));
+      const group = positiveId(reply?.group_id);
+      const sender = positiveId(reply?.user_id ?? asRecord(reply?.sender)?.user_id);
+      const segment = parseMessageContent(reply?.message ?? reply?.raw_message, this.deps.botId).segments[segmentIndex];
+      if (this.isMessageRecalled(scopeId, messageId) || (group !== undefined && String(group) !== scopeId)
+        || (sender !== undefined && sender !== senderId) || segment?.type !== 'video') throw new Error('原视频暂时无法获取或已撤回');
+      return downloadVideo(segment.data, signal);
+    }
+  }
+
+  private async materializeVideoAsset(scopeId: string, asset: StoredAsset, video: ChatVideoAsset, signal: AbortSignal): Promise<{
+    bytes: number; relPath: string; mimeType: LocalVideoFile['mimeType'];
+  }> {
+    if (!this.deps.sandbox) throw new Error('工作区不可用');
+    const cachePath = asset.workspacePath;
+    if (cachePath) {
+      const cached = await this.readWorkspaceVideo(scopeId, cachePath, signal).catch(() => undefined);
+      signal.throwIfAborted();
+      if (video.evidence && this.isMessageRecalled(scopeId, video.evidence.messageId)) throw new Error('视频已撤回');
+      if (cached && (!video.evidence || cached.evidence?.messageId === video.evidence.messageId)) {
+        return { bytes: cached.bytes.length, relPath: cached.workspacePath, mimeType: cached.mimeType };
+      }
+      asset.workspacePath = undefined;
+    }
+    const download = await this.downloadChatVideo(scopeId, video, signal);
+    const digest = sha256Hex(download.bytes);
+    const extension = download.mimeType === 'video/mp4' ? 'mp4' : 'webm';
+    const key = sha256Hex(Buffer.from(asset.assetKey)).slice(0, 24);
+    const { tmpDir } = await this.deps.sandbox.workspaces.ensureWorkspace(scopeId);
+    const target = await this.ensureWorkspaceInboxPath(scopeId, `video-${key}-${digest.slice(0, 16)}.${extension}`);
+    if (video.evidence && this.isMessageRecalled(scopeId, video.evidence.messageId)) throw new Error('视频已撤回');
+    const existing = await lstat(target.absPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    signal.throwIfAborted();
+    if (existing) {
+      if (!existing.isFile() || existing.size !== download.bytes.length || !(await readFile(target.absPath)).equals(download.bytes)) {
+        throw new Error('工作区视频已被修改，请重新下载');
+      }
+    } else {
+      await this.checkWriteQuota(scopeId, download.bytes.length, 1);
+      const temp = path.join(tmpDir, `video-${randomUUID()}.tmp`);
+      try {
+        await writeFile(temp, download.bytes, { flag: 'wx', mode: 0o400, signal });
+        signal.throwIfAborted();
+        await link(temp, target.absPath).catch(async (error: NodeJS.ErrnoException) => {
+          if (error.code === 'EEXIST' && (await lstat(target.absPath)).isFile()
+            && (await readFile(target.absPath)).equals(download.bytes)) return;
+          throw error;
+        });
+      } finally {
+        await rm(temp, { force: true }).catch(() => {});
+      }
+    }
+    asset.workspacePath = target.relPath;
+    asset.mimeType = download.mimeType;
+    if (video.evidence && this.isMessageRecalled(scopeId, video.evidence.messageId)) {
+      await rm(target.absPath, { force: true }).catch(() => {});
+      throw new Error('视频已撤回');
+    }
+    return { bytes: download.bytes.length, relPath: target.relPath, mimeType: download.mimeType };
+  }
+
+  async readWorkspaceVideo(scopeId: string, relativePath: string, signal?: AbortSignal): Promise<
+    LocalVideoFile & { readonly workspacePath: string; readonly sourceMessageId?: string; readonly evidence?: ChatVideoEvidence }
+  > {
+    if (!this.deps.sandbox) throw new Error('工作区不可用');
+    signal?.throwIfAborted();
+    if (/(?:^[a-z][a-z0-9+.-]*:|(?:^|[\\/])\.\.(?:[\\/]|$))/iu.test(relativePath)) {
+      throw new Error('请使用当前会话工作区内的相对路径');
+    }
+    const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relativePath);
+    const ws = await this.deps.sandbox.workspaces.ensureWorkspace(scopeId);
+    const filePath = await realpath(absPath).catch(() => { throw new Error('工作区视频文件不存在'); });
+    const workspacePath = normalizeWorkspaceRelPath(ws.workspaceDir, filePath);
+    if (!workspacePath || workspacePath === '..' || workspacePath.startsWith('../') || path.isAbsolute(workspacePath)) {
+      throw new Error('视频路径超出会话工作区');
+    }
+    const archive = this.getArchive(scopeId);
+    const stored = /^inbox\/video-([a-f0-9]{24})-([a-f0-9]{16})\.(?:mp4|webm)$/u.exec(workspacePath);
+    const source = stored ? archive.assets.find(item => item.videoMessageId && sha256Hex(Buffer.from(item.assetKey)).startsWith(stored[1]!)) : undefined;
+    const sourceMessageId = source?.videoMessageId;
+    const canRead = () => !sourceMessageId || !this.isMessageRecalled(scopeId, sourceMessageId);
+    if (!canRead()) throw new Error('视频已撤回');
+    const file = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    let bytes: Buffer;
+    try {
+      const info = await file.stat();
+      if (!info.isFile()) throw new Error('工作区视频需为普通文件');
+      if (info.size === 0 || info.size > MAX_VIDEO_BYTES) throw new Error('视频文件为空或超过 64 MiB');
+      bytes = Buffer.allocUnsafe(info.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) throw new Error('工作区视频在读取期间发生变化');
+        offset += bytesRead;
+      }
+    } finally {
+      await file.close();
+    }
+    const mimeType = detectVideoMime(bytes);
+    if (!mimeType) throw new Error('视频容器格式无法识别');
+    signal?.throwIfAborted();
+    if (!canRead()) throw new Error('视频已撤回');
+    const evidence = source && stored && sha256Hex(bytes).startsWith(stored[2]!)
+      ? this.getVideoAsset(scopeId, source.assetRef)?.evidence : undefined;
+    return { bytes, mimeType, workspacePath, sourceMessageId, evidence };
+  }
 
   getCurrentMemberName(scopeId: string, userId: string): string | undefined {
     const uid = Number(userId);
@@ -1577,39 +1834,6 @@ export class ChatContextStore {
     return out;
   }
 
-  private async refreshGroupRootFilesIfNeeded(scopeId: string, archive: ScopeArchive): Promise<void> {
-    if (!this.deps.onebot || !/^\d+$/u.test(scopeId)) return;
-    if (Date.now() - archive.groupFilesFetchedAt < GROUP_FILES_CACHE_TTL_MS) return;
-    archive.groupFilesFetchedAt = Date.now();
-    try {
-      const res = await this.deps.onebot.query('get_group_root_files', { group_id: Number(scopeId) });
-      const rec = asRecord(res);
-      const rawFiles = Array.isArray(rec?.files) ? rec.files : [];
-      for (const rawFile of rawFiles) {
-        const f = asRecord(rawFile);
-        const fileId = typeof f?.file_id === 'string' && f.file_id.trim() ? f.file_id.trim() : undefined;
-        const name = typeof f?.file_name === 'string' && f.file_name.trim() ? f.file_name.trim() : undefined;
-        if (!fileId || !name) continue;
-        const busid = numericId(f?.busid);
-        const size = numericId(f?.file_size);
-        const uploader = positiveId(f?.uploader);
-        const uploadSec = numericId(f?.upload_time);
-        this.registerAsset(archive, {
-          assetKey: `file:id:${fileId}`,
-          kind: 'file',
-          name,
-          senderUserId: uploader,
-          ts: uploadSec !== undefined && uploadSec > 0 ? uploadSec * 1000 : Date.now(),
-          fileId,
-          ...(busid !== undefined && busid >= 0 ? { busid } : {}),
-          ...(size !== undefined && size >= 0 ? { size } : {}),
-        });
-      }
-    } catch {
-      // Optional OneBot endpoint
-    }
-  }
-
   async listAssets(
     scopeId: string,
     opts: { readonly kind?: 'all' | AssetKind; readonly user_ref?: string; readonly query?: string; readonly limit?: number } = {},
@@ -1618,20 +1842,21 @@ export class ChatContextStore {
     const archive = this.getArchive(scopeId);
     const kind = opts.kind ?? 'all';
     await this.syncRecentOneBotHistoryIfNeeded(scopeId);
-    if (kind === 'all' || kind === 'file') {
-      await this.refreshGroupRootFilesIfNeeded(scopeId, archive);
-    }
 
     const term = opts.query?.trim().toLowerCase() ?? '';
     const targetUserId = opts.user_ref ? archive.mapper.resolveUserId(opts.user_ref) : undefined;
     if (opts.user_ref && targetUserId === undefined) return [];
     const limit = Math.max(1, Math.min(50, Math.trunc(opts.limit ?? 20)));
     const out: ChatAssetDto[] = [];
+    const assets = archive.groupFileAssets.length && (kind === 'all' || kind === 'file' || kind === 'video')
+      ? [...archive.assets, ...archive.groupFileAssets].sort((left, right) => left.ts - right.ts)
+      : archive.assets;
 
-    for (let i = archive.assets.length - 1; i >= 0; i--) {
-      const a = archive.assets[i]!;
-      if (kind !== 'all' && a.kind !== kind) continue;
-      if (a.kind === 'video' && !this.getVideoAsset(scopeId, a.assetRef)) continue;
+    for (let i = assets.length - 1; i >= 0; i--) {
+      const a = assets[i]!;
+      const canInspectVideo = this.getVideoAsset(scopeId, a.assetRef) !== undefined;
+      if (kind === 'video' ? !canInspectVideo : kind !== 'all' && a.kind !== kind) continue;
+      if ((a.kind === 'video' || a.videoFileSegment !== undefined) && !canInspectVideo) continue;
       if (targetUserId !== undefined && a.senderUserId !== targetUserId) continue;
       const senderUserRef = a.senderUserId ? archive.mapper.toUserRef(a.senderUserId) : undefined;
       const senderName = a.senderUserId ? this.resolveName(scopeId, a.senderUserId) : undefined;
@@ -1642,9 +1867,10 @@ export class ChatContextStore {
       out.push({
         asset_ref: a.assetRef,
         kind: a.kind,
-        name: a.name,
+        name: archive.mapper.sanitizeText(a.name),
+        ...(canInspectVideo ? { video_inspectable: true } : {}),
         ...(senderUserRef ? { sender_user_ref: senderUserRef } : {}),
-        ...(senderName ? { sender_name: senderName } : {}),
+        ...(senderName ? { sender_name: archive.mapper.sanitizeText(senderName) } : {}),
         ...(a.msgRef ? { msg_ref: a.msgRef } : {}),
         time: formatClockIso(a.ts),
         ...(a.size !== undefined ? { size_bytes: a.size } : {}),
@@ -1662,6 +1888,11 @@ export class ChatContextStore {
     if (!this.deps.sandbox) {
       throw new Error('Sandbox workspace manager is unavailable');
     }
+    const { workspaceDir } = await this.deps.sandbox.workspaces.ensureWorkspace(scopeId);
+    if (await lstat(path.join(workspaceDir, 'inbox')).then(info => !info.isDirectory(), (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    })) throw new Error('工作区 inbox 不可用');
     const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relPath);
     await mkdir(path.dirname(absPath), { recursive: true });
     return { absPath, relPath };
@@ -1697,12 +1928,18 @@ export class ChatContextStore {
     return { workspace_path: target.relPath, bytes: bytes.byteLength };
   }
 
-  private async readCachedAsset(scopeId: string, asset: StoredAsset): Promise<{ buffer: Buffer; relPath: string } | undefined> {
+  private async readCachedAsset(scopeId: string, asset: StoredAsset, maxBytes?: number, signal?: AbortSignal): Promise<{ buffer: Buffer; relPath: string } | undefined> {
     const relPath = asset.workspacePath;
     if (!relPath || !this.deps.sandbox) return undefined;
     try {
       const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relPath);
-      return { buffer: await readFile(absPath), relPath };
+      if (maxBytes !== undefined) {
+        const info = await stat(absPath);
+        if (!info.isFile() || info.size > maxBytes) throw new Error('文件超过读取大小限制');
+      }
+      const buffer = await readFile(absPath, { signal });
+      if (maxBytes !== undefined && buffer.byteLength > maxBytes) throw new Error('文件超过读取大小限制');
+      return { buffer, relPath };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
@@ -1711,13 +1948,17 @@ export class ChatContextStore {
     }
   }
 
-  private async fetchMediaBytesFromAsset(scopeId: string, asset: StoredAsset, maxBytes: number): Promise<{ buffer: Buffer; contentType?: string }> {
+  private async fetchMediaBytesFromAsset(
+    scopeId: string, asset: StoredAsset, maxBytes: number, signal?: AbortSignal,
+  ): Promise<{ buffer: Buffer; contentType?: string }> {
+    signal?.throwIfAborted();
+    const download = (url: string) => downloadQqBoundedBytes(url, maxBytes, maxBytes > MAX_FILE_DOWNLOAD_BYTES ? 30_000 : 15_000, true, signal);
     let failedUrl: string | undefined;
     let lastError: unknown;
 
     if (asset.url) {
       try {
-        return await downloadQqBoundedBytes(asset.url, maxBytes, 15_000, true);
+        return await download(asset.url);
       } catch (err) {
         failedUrl = asset.url;
         lastError = err;
@@ -1725,10 +1966,11 @@ export class ChatContextStore {
     }
 
     if (this.deps.onebot) {
+      signal?.throwIfAborted();
       let freshUrl: string | undefined;
       if (asset.kind === 'image') {
         if (asset.file) {
-          const res = asRecord(await this.deps.onebot.query('get_image', { file: asset.file }).catch(() => undefined));
+          const res = asRecord(await this.deps.onebot.query('get_image', { file: asset.file }, signal).catch(() => undefined));
           if (typeof res?.base64 === 'string' && res.base64) {
             if (res.base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error('Image exceeds size limit');
             const buf = Buffer.from(res.base64, 'base64');
@@ -1744,7 +1986,7 @@ export class ChatContextStore {
           if (rawMsgId) {
             const msgRes = asRecord(
               await this.deps.onebot
-                .query('get_msg', { message_id: numericId(rawMsgId) ?? rawMsgId })
+                .query('get_msg', { message_id: numericId(rawMsgId) ?? rawMsgId }, signal)
                 .catch(() => undefined),
             );
             const parsed = msgRes ? parseMessageContent(msgRes.message ?? msgRes.raw_message, this.deps.botId) : undefined;
@@ -1759,21 +2001,27 @@ export class ChatContextStore {
         }
       } else if (asset.kind === 'file') {
         if (/^\d+$/u.test(scopeId) && asset.fileId) {
-          const res = asRecord(
-            await this.deps.onebot.query('get_group_file_url', {
-              group_id: Number(scopeId),
-              file_id: asset.fileId,
-              ...(asset.busid !== undefined ? { busid: asset.busid } : {}),
-            }).catch(() => undefined),
-          );
-          if (typeof res?.url === 'string' && res.url !== failedUrl) freshUrl = res.url;
+          const res = asRecord(await this.deps.onebot.query('get_group_file_url', {
+            group_id: Number(scopeId),
+            file_id: asset.fileId,
+            ...(asset.busid !== undefined ? { busid: asset.busid } : {}),
+          }, signal).catch(() => undefined));
+          if (typeof res?.url === 'string' && res.url !== failedUrl) {
+            try { return await download(res.url); }
+            catch (error) {
+              signal?.throwIfAborted();
+              failedUrl = res.url;
+              lastError = error;
+            }
+          }
         }
-        if (!freshUrl && asset.fileId) {
-          const res = asRecord(
-            await this.deps.onebot.query('get_file', { file_id: asset.fileId }).catch(() => undefined),
-          );
+        const fileId = asset.fileId ?? (asset.videoFileSegment !== undefined ? asset.file : undefined);
+        if (fileId) {
+          signal?.throwIfAborted();
+          const res = asRecord(await this.deps.onebot.query('get_file', { file_id: fileId }, signal).catch(() => undefined));
           if (typeof res?.base64 === 'string' && res.base64) {
-            const buf = Buffer.from(res.base64, 'base64');
+            if (res.base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error('File exceeds size limit');
+            const buf = decodeStrictBase64(res.base64);
             if (buf.byteLength > maxBytes) throw new Error('File exceeds size limit');
             return { buffer: buf };
           }
@@ -1783,13 +2031,14 @@ export class ChatContextStore {
 
       if (freshUrl) {
         try {
-          return await downloadQqBoundedBytes(freshUrl, maxBytes, 15_000, true);
+          return await download(freshUrl);
         } catch (err) {
           lastError = err;
         }
       }
     }
 
+    signal?.throwIfAborted();
     if (lastError) {
       const detail = lastError instanceof Error ? lastError.message : String(lastError);
       throw new Error(`Failed to fetch media for ${asset.assetRef}: ${detail}`);
@@ -1797,16 +2046,25 @@ export class ChatContextStore {
     throw new Error(`No downloadable URL available for ${asset.assetRef}`);
   }
 
-  async readAsset(scopeId: string, assetRef: string): Promise<ReadAssetResult> {
+  async readAsset(scopeId: string, assetRef: string, signal = AbortSignal.timeout(85_000)): Promise<ReadAssetResult> {
     const archive = this.getArchive(scopeId);
     const asset = archive.assetByRef.get(assetRef.trim());
     if (!asset) {
       throw new Error('Unknown asset_ref');
     }
 
-    if (asset.kind === 'video') {
-      if (!this.getVideoAsset(scopeId, assetRef)) throw new Error('视频不存在或已撤回');
-      return { kind: 'video', asset_ref: asset.assetRef, msg_ref: asset.msgRef };
+    const video = this.getVideoAsset(scopeId, asset.assetRef);
+    if ((asset.kind === 'video' || asset.videoFileSegment !== undefined) && !video) throw new Error('视频不存在或已撤回');
+    if (video) {
+      const { bytes, relPath, mimeType } = await this.materializeVideoAsset(scopeId, asset, video, signal);
+      if (video.kind === 'video') return {
+        kind: 'video', asset_ref: asset.assetRef, msg_ref: asset.msgRef,
+        workspace_path: relPath, mime_type: mimeType, bytes,
+      };
+      return {
+        kind: 'file', asset_ref: asset.assetRef, name: asset.name,
+        workspace_path: relPath, mime_type: mimeType, bytes, video_inspectable: true,
+      };
     }
 
     if (asset.kind === 'forward') {
@@ -1872,11 +2130,11 @@ export class ChatContextStore {
       };
     }
 
-    let cached = await this.readCachedAsset(scopeId, asset);
+    let cached = await this.readCachedAsset(scopeId, asset, asset.kind === 'file' ? MAX_FILE_DOWNLOAD_BYTES : undefined, signal);
     if (asset.kind === 'image') {
       let mimeType = asset.mimeType ?? 'image/png';
       if (!cached) {
-        const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES);
+        const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES, signal);
         mimeType = downloaded.contentType?.split(';')[0]?.trim() || guessMimeFromExt(extFromImageMime(downloaded.contentType, asset.url ?? asset.file));
         const ext = extFromImageMime(mimeType, asset.url ?? asset.file);
         const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}${ext}`);
@@ -1899,7 +2157,7 @@ export class ChatContextStore {
 
     // kind === 'file'
     if (!cached) {
-      const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_FILE_DOWNLOAD_BYTES);
+      const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_FILE_DOWNLOAD_BYTES, signal);
       const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}_${archive.mapper.sanitizeText(asset.name)}`);
       await writeFile(target.absPath, downloaded.buffer);
       cached = { buffer: downloaded.buffer, relPath: target.relPath };
@@ -3377,43 +3635,76 @@ export class ChatContextStore {
     };
   }
 
+  async listGroupFilePage(scopeId: string, opts: GroupFileListingOptions = {}): Promise<ScopedGroupFilePage> {
+    const groupId = this.requireGroupFileScope(scopeId);
+    if (!this.groupFileDirectory) throw new GroupFilePageError('当前 OneBot 连接不可用，无法查询群文件。');
+
+    const query = opts.query?.trim();
+    if (query && opts.folderId) throw new GroupFilePageInputError('按名搜索覆盖当前群，浏览指定目录时请单独传入文件夹。');
+    let request: GroupFilePageRequest;
+    if (opts.cursor) {
+      const state = this.groupFileCursors.get(opts.cursor);
+      if (!state || state.scopeId !== scopeId || state.expires <= Date.now()) {
+        throw new GroupFilePageInputError('群文件分页游标无效或已过期，请重新查询。');
+      }
+      if ((query !== undefined && (state.request.mode !== 'search' || query !== state.request.query))
+        || (opts.folderId !== undefined && (state.request.mode !== 'list' || opts.folderId !== state.request.folderId))
+        || (opts.limit !== undefined && opts.limit !== state.request.limit)) {
+        throw new GroupFilePageInputError('续页请使用原查询条件和页大小。');
+      }
+      request = state.request;
+    } else {
+      const limit = opts.limit ?? DEFAULT_GROUP_FILE_PAGE_SIZE;
+      request = query ? { mode: 'search', query, limit } : { mode: 'list', folderId: opts.folderId, startIndex: 0, limit };
+    }
+
+    const { next, ...page } = await this.groupFileDirectory.page(groupId, request, opts.signal);
+    const archive = this.getArchive(scopeId);
+    for (const file of page.files) this.registerGroupFile(archive, file);
+    let nextCursor: string | undefined;
+    if (next) {
+      nextCursor = `gfc_${randomUUID().replaceAll('-', '')}`;
+      this.groupFileCursors.set(nextCursor, { scopeId, request: next, expires: Date.now() + GROUP_FILE_CURSOR_TTL_MS });
+      if (this.groupFileCursors.size > MAX_GROUP_FILE_CURSORS) this.groupFileCursors.delete(this.groupFileCursors.keys().next().value!);
+    }
+    return { ...page, nextCursor, ...(request.mode === 'search' ? { query: request.query } : { folderId: request.folderId }) };
+  }
+
+  private requireGroupFileScope(scopeId: string): number {
+    const groupId = positiveId(scopeId);
+    const managed = this.deps.getManagedGroupIds?.();
+    if (!groupId || (managed && !managed.includes(groupId))) throw new GroupFilePageInputError('当前群聊无法查询群文件。');
+    return groupId;
+  }
+
   async listGroupFiles(
     scopeId: string,
     opts: {
       readonly folder_ref?: string;
       readonly query?: string;
+      readonly cursor?: string;
       readonly include_system_info?: boolean;
       readonly limit?: number;
+      readonly signal?: AbortSignal;
     } = {},
   ): Promise<ChatGroupFilesDto> {
-    if (!/^[1-9]\d*$/u.test(scopeId)) {
-      throw new Error('仅群聊支持查询群文件');
-    }
-    if (!this.deps.onebot) {
-      throw new Error('当前 OneBot 连接不可用，无法查询群文件');
-    }
-    this.seedFromAwarenessIfNeeded(scopeId);
+    const groupId = this.requireGroupFileScope(scopeId);
     const archive = this.getArchive(scopeId);
     const mapper = this.getMapper(scopeId);
-    const groupId = Number(scopeId);
+    this.seedFromAwarenessIfNeeded(scopeId);
     const folderRef = opts.folder_ref?.trim();
     const folderId = folderRef ? mapper.resolveFolderId(folderRef) : undefined;
     if (folderRef && !folderId) {
       throw new Error('未知群文件夹句柄');
     }
 
-    const signal = AbortSignal.timeout(8_000);
-    const [rawListing, rawSysInfo] = await Promise.all([
-      folderId
-        ? this.deps.onebot.query('get_group_files_by_folder', { group_id: groupId, folder_id: folderId }, signal)
-        : this.deps.onebot.query('get_group_root_files', { group_id: groupId }, signal),
-      opts.include_system_info !== false
-        ? this.deps.onebot.query('get_group_file_system_info', { group_id: groupId }, signal).catch(() => undefined)
-        : Promise.resolve(undefined),
-    ]);
-
-    const listing = normalizeRawGroupFilesListing(rawListing);
-    const sysInfo = opts.include_system_info !== false ? normalizeRawGroupFileSystemInfo(rawSysInfo) : undefined;
+    const listing = await this.listGroupFilePage(scopeId, {
+      folderId, query: opts.query, cursor: opts.cursor, limit: opts.limit, signal: opts.signal,
+    });
+    const rawSysInfo = opts.include_system_info === true
+      ? await this.deps.onebot?.query('get_group_file_system_info', { group_id: groupId }, opts.signal ?? AbortSignal.timeout(3000)).catch(() => undefined)
+      : undefined;
+    const sysInfo = normalizeRawGroupFileSystemInfo(rawSysInfo);
 
     mapper.registerSensitiveUserIds([
       ...listing.folders.flatMap(f => (f.creatorId !== undefined ? [f.creatorId] : [])),
@@ -3421,8 +3712,6 @@ export class ChatContextStore {
     ]);
 
     const sanitize = (text: string) => mapper.sanitizeText(text, id => this.resolveName(scopeId, id));
-    const term = opts.query?.trim().toLowerCase() ?? '';
-    const limit = Math.max(1, Math.min(100, Math.trunc(opts.limit ?? 50)));
 
     const folders: ChatGroupFolderDto[] = [];
     for (const folder of listing.folders) {
@@ -3431,10 +3720,6 @@ export class ChatContextStore {
         ? sanitize(this.resolveName(scopeId, folder.creatorId, folder.creatorName))
         : (folder.creatorName ? sanitize(folder.creatorName) : undefined);
       const folderName = sanitize(folder.folderName);
-      if (term) {
-        const hay = `${ref} ${folderName} ${creatorName ?? ''}`.toLowerCase();
-        if (!hay.includes(term)) continue;
-      }
       const createTime = formatEpochClock(folder.createTimeMs);
       folders.push({
         folder_ref: ref,
@@ -3444,37 +3729,22 @@ export class ChatContextStore {
         ...(creatorName ? { creator_name: creatorName } : {}),
         ...(folder.totalFileCount !== undefined ? { total_file_count: folder.totalFileCount } : {}),
       });
-      if (folders.length >= limit) break;
     }
 
     const files: ChatGroupFileDto[] = [];
     for (const file of listing.files) {
-      const assetKey = `file:id:${file.fileId}`;
       const uploaderName = file.uploaderId !== undefined
         ? sanitize(this.resolveName(scopeId, file.uploaderId, file.uploaderName))
         : (file.uploaderName ? sanitize(file.uploaderName) : undefined);
       const fileName = sanitize(file.fileName);
-      if (term) {
-        const ref = archive.assetByKey.get(assetKey)?.assetRef;
-        const hay = `${ref ?? ''} ${fileName} ${uploaderName ?? ''}`.toLowerCase();
-        if (!hay.includes(term)) continue;
-      }
-      const registered = this.registerAsset(archive, {
-        assetKey,
-        kind: 'file',
-        name: file.fileName,
-        senderUserId: file.uploaderId,
-        ts: file.uploadTimeMs ?? file.modifyTimeMs ?? Date.now(),
-        fileId: file.fileId,
-        ...(file.busid !== undefined ? { busid: file.busid } : {}),
-        ...(file.fileSize !== undefined ? { size: file.fileSize } : {}),
-      });
+      const registered = this.registerGroupFile(archive, file);
       const uploadTime = formatEpochClock(file.uploadTimeMs);
       const modifyTime = formatEpochClock(file.modifyTimeMs);
       const deadTime = file.deadTimeMs !== undefined && file.deadTimeMs > 0 ? formatEpochClock(file.deadTimeMs) : undefined;
       files.push({
         asset_ref: registered.assetRef,
         name: fileName,
+        ...(videoFileMime(file.fileName) ? { video_inspectable: true } : {}),
         ...(file.fileSize !== undefined ? { size_bytes: file.fileSize } : {}),
         ...(uploadTime ? { upload_time: uploadTime } : {}),
         ...(modifyTime ? { modify_time: modifyTime } : {}),
@@ -3484,11 +3754,14 @@ export class ChatContextStore {
         ...(uploaderName ? { uploader_name: uploaderName } : {}),
         ...(registered.workspacePath ? { cached_workspace_path: registered.workspacePath } : {}),
       });
-      if (files.length >= limit) break;
     }
 
     return {
-      ...(folderRef ? { folder_ref: folderRef } : {}),
+      ...(listing.folderId ? { folder_ref: mapper.toFolderRef(listing.folderId) } : {}),
+      ...(listing.query ? { query: sanitize(listing.query) } : {}),
+      has_more: Boolean(listing.nextCursor),
+      ...(listing.nextCursor ? { next_cursor: listing.nextCursor } : {}),
+      ...(listing.matchCount !== undefined ? { total_matches: listing.matchCount } : {}),
       ...(sysInfo
         ? {
             system_info: {

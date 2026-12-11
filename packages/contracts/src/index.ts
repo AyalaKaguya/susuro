@@ -534,6 +534,9 @@ export interface GroupFileItem {
 export interface GroupFilesResponse {
   readonly scopeId: string;
   readonly folderId: string | null;
+  readonly hasMore: boolean;
+  readonly nextCursor?: string;
+  readonly totalMatches?: number;
   readonly systemInfo?: GroupFileSystemInfo;
   readonly folders: readonly GroupFolderItem[];
   readonly files: readonly GroupFileItem[];

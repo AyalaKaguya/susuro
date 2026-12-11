@@ -28,6 +28,7 @@ test('group media resolves message segments, uses the matching audio job and rej
         { type: 'image', data: { file: 'picture' } },
         { type: 'record', data: { file: 'voice' } },
         { type: 'video', data: { url: 'https://media.qq.com/video.mp4' } },
+        { type: 'file', data: { name: 'upload.mp4', file_id: 'group-video' } },
       ] };
     } },
     images: { getInbound: () => undefined },
@@ -41,6 +42,14 @@ test('group media resolves message segments, uses the matching audio job and rej
     configService: { get: () => ({ qq: { botId: 1 } }) },
     bridge: { contextStore: {
       recordInbound: () => ({ assetRefs: ['picture-ref'] }),
+      hydrateMessageByRawId: async () => undefined,
+      getVideoRefs: () => ['file-ref'],
+      getVideoAsset: () => ({ kind: 'file', evidence: { segmentIndex: 3 } }),
+      readVideoFile: async (scope: string, ref: string) => {
+        assert.equal(scope, '123');
+        assert.equal(ref, 'file-ref');
+        return { bytes: video, mimeType: 'video/mp4' };
+      },
       readImageForVision: async (scope: string, ref: string) => {
         assert.equal(scope, '123');
         assert.equal(ref, 'picture-ref');
@@ -53,11 +62,12 @@ test('group media resolves message segments, uses the matching audio job and rej
   try {
     const service = new GroupMessageMediaService(runtime);
     assert.deepEqual(await service.list('123', '42'), { sourceAvailable: true, items: [
-      { kind: 'image', index: 0 }, { kind: 'audio', index: 1 }, { kind: 'video', index: 2 },
+      { kind: 'image', index: 0 }, { kind: 'audio', index: 1 }, { kind: 'video', index: 2 }, { kind: 'video', index: 3 },
     ] });
     assert.deepEqual(await service.download('123', '42', 'image', 0), { bytes: image, mimeType: 'image/jpeg' });
     assert.deepEqual(await service.download('123', '42', 'audio', 1), { bytes: audio, mimeType: 'audio/wav' });
     assert.deepEqual(await service.download('123', '42', 'video', 2), { bytes: video, mimeType: 'video/mp4' });
+    assert.deepEqual(await service.download('123', '42', 'video', 3), { bytes: video, mimeType: 'video/mp4' });
     assert.equal(queries, 1);
     await assert.rejects(service.list('456', '42'), NotFoundException);
     recalled = true;

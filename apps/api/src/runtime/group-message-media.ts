@@ -1,15 +1,14 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { parseMessageContent, type QQInbound, type QQInboundAudio, type QQInboundImage, type QQSegment } from '@susuro/core';
+import { downloadVideo, parseMessageContent, videoFileMime, type QQInbound, type QQInboundAudio, type QQInboundImage, type QQSegment } from '@susuro/core';
 import type { GroupMessageMedia } from '@susuro/contracts';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
-import { downloadVideo } from './video-source.js';
 
 const CACHE_MS = 30_000;
 
 interface Sources {
   images: readonly QQInboundImage[];
   audios: readonly QQInboundAudio[];
-  videos: readonly { index: number; data: Record<string, unknown> }[];
+  videos: readonly { index: number; data: Record<string, unknown>; file?: boolean }[];
   available: boolean;
 }
 
@@ -77,7 +76,12 @@ export class GroupMessageMediaService {
     const saved = this.runtime.images.getInbound(scope, message);
     const images = parsed.images.length ? parsed.images : (saved?.images ?? []);
     const audios = parsed.audios;
-    const videos = segments.flatMap((segment, index) => segment.type === 'video' ? [{ index, data: segment.data }] : []);
+    const videos: Sources['videos'] = [
+      ...segments.flatMap((segment, index) => segment.type === 'video' ? [{ index, data: segment.data }] : []),
+      ...parsed.files.flatMap(file => file.segmentIndex !== undefined
+        && (videoFileMime(file.name) || file.mimeType?.startsWith('video/'))
+        ? [{ index: file.segmentIndex, data: {}, file: true }] : []),
+    ];
     return { images, audios, videos, available: available || images.length > 0 || this.runtime.audio.get(scope, message).length > 0 };
   }
 
@@ -125,7 +129,16 @@ export class GroupMessageMediaService {
       if (kind === 'video') {
         const video = sources.videos.find(entry => entry.index === index);
         if (video) {
-          const result = await downloadVideo(video.data);
+          let result;
+          if (video.file) {
+            const store = this.runtime.bridge.contextStore;
+            await store.hydrateMessageByRawId(scope, message);
+            const ref = store.getVideoRefs(scope, message).find(ref => store.getVideoAsset(scope, ref)?.evidence?.segmentIndex === index);
+            if (!ref) throw new NotFoundException('视频文件不存在或已撤回');
+            result = await store.readVideoFile(scope, ref, AbortSignal.timeout(35_000));
+          } else {
+            result = await downloadVideo(video.data);
+          }
           this.assertMessage(scope, message);
           return result;
         }

@@ -37,7 +37,8 @@ export {
   type DlpAction,
   withAcpModelSettings,
 } from './config.js';
-export { OneBotClient } from './onebot/client.js';
+export { OneBotClient, ONEBOT_GROUP_FILE_LIST_TIMEOUT_MS } from './onebot/client.js';
+export { GroupFilePageError, GroupFilePageInputError, MAX_GROUP_FILE_PAGE_SIZE } from './onebot/group-files.js';
 export type {
   OneBotQueryAction,
   QQActionResult,
@@ -351,7 +352,8 @@ export {
   type CoreDomainEventOf,
   type CoreDomainEventType,
 } from './infra/events/domain-event-bus.js';
-export { VIDEO_MAX_WINDOW_SECONDS, type ChatVideoAsset, type ChatVideoRequest, type ChatVideoResult } from './bridge/video.js';
+export { MAX_VIDEO_BYTES, VIDEO_MAX_WINDOW_SECONDS, detectVideoMime, downloadVideo, videoFileMime,
+  type ChatVideoAsset, type ChatVideoEvidence, type ChatVideoRequest, type ChatVideoResult, type LocalVideoFile } from './bridge/video.js';
 export {
   createCoreRuntime,
   type CoreRuntimeBundle,
