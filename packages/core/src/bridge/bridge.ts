@@ -9,8 +9,8 @@ import type { ConfigService } from '../infra/config/service.js';
 import { TomlConfigSchema, toPlainObject, type HumanlikeConfig } from '../infra/config/schema.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
 import { findWakeWord } from '../infra/awareness/wake-words.js';
-import { ImageGenerationError, MAX_GENERATED_IMAGE_BYTES, requestGeneratedImage, type ImageGenerationRequest, type ImageReferenceInput } from '../infra/gateway/images.js';
-import { MAX_REFERENCE_IMAGES, packReferenceImages } from '../infra/gateway/image-compose.js';
+import { ImageGenerationError, MAX_GENERATED_IMAGE_BYTES, imageReferenceKey, requestGeneratedImage, type ImageGenerationRequest, type ImageReferenceInput } from '../infra/gateway/images.js';
+import { MAX_REFERENCE_IMAGES, ReferenceCollageCache, defaultDirectEditImages, maxReferenceImagesForSlots, packReferenceImages } from '../infra/gateway/image-compose.js';
 import { resolveGatewayProviderEndpoint } from '../infra/gateway/models.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
 import type { HumanlikeEngine } from '../infra/humanlike/engine.js';
@@ -47,6 +47,7 @@ const BURST_FOLLOWUP_WINDOW_MS = 12_000;
 const MAX_PENDING_AUDIO_WAKES = 500;
 const MAX_LOOPS = 200;
 const MAX_ACTIVE_IMAGE_GENERATIONS = 3;
+const MAX_IMAGE_REFERENCE_SETS = 256;
 const WORKSPACE_CLEANUP_STARTUP_DELAY_MS = 30_000;
 const WORKSPACE_CLEANUP_CHECK_INTERVAL_MS = 6 * 3_600_000;
 
@@ -89,6 +90,11 @@ interface PendingCoalesceTurn {
   firstEnqueuedAt: number;
 }
 
+interface ImageReferenceSet {
+  readonly ownerUserId: number;
+  readonly references: readonly ImageReferenceInput[];
+}
+
 export class AcpBridge {
   private readonly loops = new Map<string, ConversationLoop>();
   private readonly activePendingReactions = new Set<string>();
@@ -101,6 +107,8 @@ export class AcpBridge {
   private readonly lastBotTextSendAt = new Map<string, number>();
   private readonly coalescePending = new Map<string, PendingCoalesceTurn>();
   private readonly activeHumanlikeTurns = new Set<Promise<void>>();
+  private readonly imageReferenceSets = new Map<string, ImageReferenceSet>();
+  private readonly imageCollages = new ReferenceCollageCache();
   private activeImageGenerations = 0;
   private sendLifetime = new AbortController();
   private memoryRecallProvider?: MemoryRecallProvider;
@@ -365,6 +373,8 @@ export class AcpBridge {
     this.onebot.off('file_upload', this.fileUploadHandler);
     await Promise.all([...this.loops.values()].map(loop => loop.stop()));
     this.loops.clear();
+    this.imageReferenceSets.clear();
+    this.imageCollages.clear();
     this.activePendingReactions.clear();
     this.pendingReactionSetOps.clear();
     await this.humanlike?.flush();
@@ -421,26 +431,34 @@ export class AcpBridge {
         ? resolveGatewayProviderEndpoint(config.gatewayModels, selection.provider)
         : resolveAcpProviderEndpoint(config.acp)).catch(() => undefined);
       if (!endpoint) throw new ImageGenerationError('生图供应商配置不可用');
-      const refInputs: ImageReferenceInput[] = [];
-      const seenKeys = new Set<string>();
-      const pushRef = (ref: ImageReferenceInput) => {
-        const key = ref.type === 'workspace_path' ? `workspace_path:${ref.path}`
-          : ref.type === 'member_persona' ? `member_persona:${ref.userRef}`
-          : ref.type === 'user_avatar' ? `user_avatar:${ref.userRef}`
-          : `chat_asset:${ref.assetRef}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          refInputs.push(ref);
-        }
-      };
-      if (request.sourcePath) {
-        pushRef({ type: 'workspace_path', path: request.sourcePath });
+      const source: ImageReferenceInput | undefined = request.sourcePath
+        ? { type: 'workspace_path', path: request.sourcePath, label: '编辑底图', priority: 'primary' }
+        : undefined;
+      // Resolve references afresh on every round so OneBot recalls, updated
+      // personas, and revocations still take effect. The record holds handles only.
+      const sourceReferences = request.sourcePath
+        ? this.imageReferenceSets.get(JSON.stringify([scopeId, path.posix.normalize(request.sourcePath)]))
+        : undefined;
+      const inherited = request.inheritReferences !== false && sourceReferences?.ownerUserId === actor.userId
+        ? sourceReferences.references : [];
+      const refs = new Map<string, ImageReferenceInput>();
+      for (const ref of [...(source ? [source] : []), ...(request.referenceImages ?? []), ...inherited]) {
+        const key = imageReferenceKey(ref);
+        if (!refs.has(key)) refs.set(key, ref);
       }
-      if (request.referenceImages) {
-        for (const ref of request.referenceImages) pushRef(ref);
+      const refInputs = [...refs.values()].sort((left, right) =>
+        Number(right.priority === 'primary') - Number(left.priority === 'primary'));
+      const access = this.permission.resolvePermissions(actor);
+      if (refInputs.some(ref => ref.type !== 'workspace_path' && (!access.chatCapabilities.memoryAccess
+        || (access.role === 'stranger' && ref.type !== 'chat_asset')))) {
+        throw new ImageGenerationError('当前会话无法使用人物或群聊图片参考');
       }
-      if (refInputs.length > MAX_REFERENCE_IMAGES) {
-        throw new ImageGenerationError(`参考图最多支持 ${MAX_REFERENCE_IMAGES} 张`);
+      const maxDirectImages = selection.max_direct_images ?? defaultDirectEditImages(selection.model);
+      const maxRefs = maxReferenceImagesForSlots(maxDirectImages, Boolean(source));
+      if (refInputs.length > maxRefs) {
+        const detail = source ? '（含独立编辑底图）' : '';
+        const adjustment = inherited.length ? '，或关闭 inherit_references 并指定要保留的原图' : '';
+        throw new ImageGenerationError(`当前最多可使用 ${maxRefs} 张输入图${detail}。请分图绘制${adjustment}`);
       }
 
       let quota = await this.sandbox.workspaces.checkQuota(scopeId);
@@ -452,21 +470,31 @@ export class AcpBridge {
         throw new ImageGenerationError('当前会话工作区配额已满，请先清理旧文件后再试');
       }
 
-      const resolvedRefs = await Promise.all(
-        refInputs.map(ref => this.contextStore.resolveReferenceImage(scopeId, ref, { signal, actorUserId: actor.userId })),
-      );
+      const resolvedRefs = await Promise.all(refInputs.map(async ref => ({
+        ...await this.contextStore.resolveReferenceImage(scopeId, ref, { signal, actorUserId: actor.userId }),
+        priority: ref.priority,
+      })));
       signal.throwIfAborted();
-      const packed = await packReferenceImages(resolvedRefs, { signal });
+      const packed = await packReferenceImages(resolvedRefs, {
+        maxSlots: maxDirectImages,
+        hasEditBase: Boolean(source),
+        signal,
+        compose: (images, abort, layout) => this.imageCollages.compose(scopeId, images, abort, layout),
+      });
       signal.throwIfAborted();
       if (!this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
 
-      const personaNoteLines = resolvedRefs
-        .filter(item => Boolean(item.personaNote?.trim()))
-        .map((item, idx) => `- ${item.label || `参考${idx + 1}`}: ${item.personaNote!.trim()}`);
+      const personaNoteLines = resolvedRefs.flatMap((item, idx) => {
+        const note = item.personaNote?.trim();
+        return note ? [`- 参考${idx + 1}${item.label ? `(${item.label})` : ''}: ${note}`] : [];
+      });
       const personaNotesBlock = personaNoteLines.length > 0
         ? `【成员人设外观补充】\n${personaNoteLines.join('\n')}`
         : undefined;
-      const combinedExtras = [personaNotesBlock, packed.promptNote].filter(Boolean).join('\n');
+      const editNote = source && resolvedRefs.length > 1
+        ? '第一张输入图是编辑底图。保留其构图、文字及未要求改动的部分，其他输入只用来校对对应角色或元素。'
+        : undefined;
+      const combinedExtras = [editNote, personaNotesBlock, packed.promptNote].filter(Boolean).join('\n');
       const filteredPrompt = combinedExtras
         ? this.firewall.filterDerivedText(scopeId, `${request.prompt}\n${combinedExtras}`)
         : prompt;
@@ -480,6 +508,13 @@ export class AcpBridge {
       if (!this.canGenerateImage(scopeId, actor)) throw new ImageGenerationError('当前会话的生图权限已关闭');
       const saved = await this.contextStore.stageGeneratedImage(scopeId, image, signal)
         .catch(() => { throw new ImageGenerationError('无法保存生成的图片，请检查会话工作区配额'); });
+      this.imageReferenceSets.set(JSON.stringify([scopeId, saved]), {
+        ownerUserId: actor.userId,
+        references: refInputs.filter(ref => ref !== source || !sourceReferences),
+      });
+      if (this.imageReferenceSets.size > MAX_IMAGE_REFERENCE_SETS) {
+        this.imageReferenceSets.delete(this.imageReferenceSets.keys().next().value!);
+      }
       this.permission.audit.record({
         kind: 'workspace_write', scopeId, userId: actor.userId, role: this.permission.resolveRole(actor),
         action: 'generate_image', allowed: true, reason: 'ok',

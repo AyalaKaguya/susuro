@@ -2,8 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AcpMcpServerDeclaration } from '../acp/client.js';
 import type { RoleName } from '../infra/config/schema.js';
-import { IMAGE_SIZES, type ImageGenerationRequest, type ImageReferenceInput } from '../infra/gateway/images.js';
-import { MAX_DIRECT_EDIT_IMAGES, MAX_REFERENCE_IMAGES } from '../infra/gateway/image-compose.js';
+import { IMAGE_SIZES, type ImageGenerationRequest, type ImageReferenceInput, type ImageReferencePriority } from '../infra/gateway/images.js';
+import { MAX_REFERENCE_IMAGES } from '../infra/gateway/image-compose.js';
 import { MAX_PERSONA_NOTE_CHARS } from '../infra/personas/store.js';
 import type { ActorIdentity, EffectivePermissions } from '../infra/permission/types.js';
 import type { SandboxExecResult } from '../infra/sandbox/types.js';
@@ -288,7 +288,7 @@ const VIDEO_TOOL: ToolDefinition = {
 
 const GENERATE_IMAGE_TOOL: ToolDefinition = {
   name: 'generate_image',
-  description: `应用户明确请求生成图片、编辑工作区图片，或基于群聊对话创作漫画/梗图/插画。凡画面涉及群友或群聊事件（如「画个四格漫画」、群友日常/互动/合影），即使未明说参考谁，也必须先调用 get_chat_member_profile / get_member_persona 查看参与或提及的群成员生效人设：优先使用持久化人设，未设定时以清晰的人物/动漫/游戏/虚拟形象头像作为默认人设（不含情绪/表情），通过 reference_images（默认传 type="member_persona"，附 label，会自动优先用人设并回退头像；仅当专门要基于原始 QQ 头像创作/改版人设定型图时传 type="user_avatar"）传入，并在 prompt 中说明各人外貌特征及新场景下的表情动作（不要生搬参考图原情绪，严禁用“原创角色/不使用头像”跳过群友人设）。支持 reference_images 传入最多 ${MAX_REFERENCE_IMAGES} 张参考图（超过 ${MAX_DIRECT_EDIT_IMAGES} 张时自动拼合映射）；立即返回后台任务，完成后续接对话并提供工作区预览，看过预览后决定发送或微调。提交成功只表示已经排队。`,
+  description: `应用户明确请求生成图片、编辑工作区图片，或基于群聊对话创作漫画/梗图/插画。绘制群友前先用 get_chat_member_profile 或 get_member_persona 查生效人设，通过 reference_images 的 member_persona 并附 label，标出要保留外貌细节的主角。参考图最多 ${MAX_REFERENCE_IMAGES} 张，按网关能力尽量独立直传。已有好构图时用 source_path 微调，继续采用原始角色参考；重做构图时直接用原始参考。工具立即排队，完成后提供工作区预览，供继续微调或发送。`,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   inputSchema: {
     type: 'object',
@@ -296,12 +296,13 @@ const GENERATE_IMAGE_TOOL: ToolDefinition = {
     properties: {
       prompt: { type: 'string', minLength: 1, maxLength: 4000, description: '画面要求。含参考图或编辑时说明各参考角色要保留的外观/服饰、要修改的内容及目标神态表情；勿写“不使用头像”。' },
       size: { type: 'string', enum: IMAGE_SIZES, description: '可选尺寸。编辑或参考图生图时省略可沿用构图比例。' },
-      source_path: { type: 'string', maxLength: 512, description: '单图微调时指定本会话已有 PNG、JPEG 或 WebP 文件的工作区相对路径。' },
+      source_path: { type: 'string', maxLength: 512, description: '微调时使用构图最好的一版，填本会话工作区相对路径。底图独立发送。' },
+      inherit_references: { type: 'boolean', default: true, description: '编辑自己近期生成的图片时沿用可用的原始参考。需要换参考或资料已失效时可设为 false。' },
       reference_images: {
         type: 'array',
         minItems: 1,
         maxItems: MAX_REFERENCE_IMAGES,
-        description: `多参考图列表（最多 ${MAX_REFERENCE_IMAGES} 项，超过 ${MAX_DIRECT_EDIT_IMAGES} 张自动拼图并附映射说明）。绘制群友角色时优先用 member_persona（自动使用已设定的持久化人设，未设时自动回退 QQ 头像）；仅需显式使用原始 QQ 头像时用 user_avatar；也支持群聊图片（chat_asset）和工作区图片（workspace_path）。`,
+        description: `最多 ${MAX_REFERENCE_IMAGES} 张参考图。编辑底图单独占一张输入图。群友角色优先用 member_persona，原始头像用 user_avatar。每位角色优先选一张清晰原图，填写 label。`,
         items: {
           type: 'object',
           required: ['type'],
@@ -311,6 +312,7 @@ const GENERATE_IMAGE_TOOL: ToolDefinition = {
             asset_ref: { type: 'string', maxLength: 64, description: 'type=chat_asset 时必填，图片句柄（如 a1）。' },
             path: { type: 'string', maxLength: 512, description: 'type=workspace_path 时必填，本会话工作区相对图片路径。' },
             label: { type: 'string', maxLength: 60, description: '可选标签，如人物称呼或参考用途，便于多图映射对齐。' },
+            priority: { type: 'string', enum: ['primary', 'supporting'], description: '主角和关键外观用 primary，优先独占输入槽。其余参考默认 supporting。' },
           },
           additionalProperties: false,
         },
@@ -2214,7 +2216,8 @@ export class ChatMcpServer {
         const size = IMAGE_SIZES.find(value => value === args.size);
         if (!prompt || prompt.length > 4000 || (args.size !== undefined && !size)
           || (args.source_path !== undefined && (!rawPath || rawPath.length > 512))
-          || Object.keys(args).some(key => !['prompt', 'size', 'source_path', 'reference_images'].includes(key))) {
+          || (args.inherit_references !== undefined && (typeof args.inherit_references !== 'boolean' || !rawPath))
+          || Object.keys(args).some(key => !['prompt', 'size', 'source_path', 'reference_images', 'inherit_references'].includes(key))) {
           throw new Error('生图参数无效，请提供画面要求和可选的图片参考参数');
         }
         const sourcePath = rawPath ? this.contextStore.sanitizeText(scopeId, rawPath) : undefined;
@@ -2232,7 +2235,7 @@ export class ChatMcpServer {
               throw new Error('reference_images 每一项必须是对象');
             }
             const item = rawItem as Record<string, unknown>;
-            if (Object.keys(item).some(k => !['type', 'user_ref', 'asset_ref', 'path', 'label'].includes(k))) {
+            if (Object.keys(item).some(k => !['type', 'user_ref', 'asset_ref', 'path', 'label', 'priority'].includes(k))) {
               throw new Error('reference_images 包含未支持字段');
             }
             const type = asStr(item.type);
@@ -2241,6 +2244,11 @@ export class ChatMcpServer {
               throw new Error('reference_images.label 必须是非空且不超过 60 字的字符串');
             }
             const label = rawLabel ? this.contextStore.sanitizeText(scopeId, rawLabel).trim() : undefined;
+            const priority = item.priority;
+            if (priority !== undefined && priority !== 'primary' && priority !== 'supporting') {
+              throw new Error('reference_images.priority 必须是 primary 或 supporting');
+            }
+            const metadata: { label?: string; priority?: ImageReferencePriority } = { label, priority };
             if (type === 'member_persona' || type === 'user_avatar') {
               if (!this.canUseMemberInfoTools(session)) {
                 throw new Error('当前权限等级未开放群成员人设或头像参考');
@@ -2253,7 +2261,7 @@ export class ChatMcpServer {
               const key = `${type}:${userRef}`;
               if (!seen.has(key)) {
                 seen.add(key);
-                parsedRefs.push({ type, userRef, ...(label ? { label } : {}) });
+                parsedRefs.push({ type, userRef, ...metadata });
               }
             } else if (type === 'chat_asset') {
               if (!this.canUseMemoryTools(session)) {
@@ -2267,7 +2275,7 @@ export class ChatMcpServer {
               const key = `chat_asset:${assetRef}`;
               if (!seen.has(key)) {
                 seen.add(key);
-                parsedRefs.push({ type: 'chat_asset', assetRef, ...(label ? { label } : {}) });
+                parsedRefs.push({ type: 'chat_asset', assetRef, ...metadata });
               }
             } else if (type === 'workspace_path') {
               const refPath = asStr(item.path);
@@ -2278,14 +2286,11 @@ export class ChatMcpServer {
               const key = `workspace_path:${refPath}`;
               if (!seen.has(key)) {
                 seen.add(key);
-                parsedRefs.push({ type: 'workspace_path', path: refPath, ...(label ? { label } : {}) });
+                parsedRefs.push({ type: 'workspace_path', path: refPath, ...metadata });
               }
             } else {
               throw new Error('reference_images.type 必须是 member_persona、user_avatar、chat_asset 或 workspace_path');
             }
-          }
-          if ((sourcePath ? 1 : 0) + parsedRefs.length > MAX_REFERENCE_IMAGES) {
-            throw new Error(`参考图总数不能超过 ${MAX_REFERENCE_IMAGES} 张`);
           }
           if (parsedRefs.length > 0) referenceImages = parsedRefs;
         }
@@ -2294,6 +2299,7 @@ export class ChatMcpServer {
           prompt: this.contextStore.sanitizeText(scopeId, prompt),
           size,
           sourcePath,
+          ...(args.inherit_references === false ? { inheritReferences: false } : {}),
           ...(referenceImages ? { referenceImages } : {}),
         });
         return [{ type: 'text', text: JSON.stringify({ status: 'queued', task_id: taskId }) }];

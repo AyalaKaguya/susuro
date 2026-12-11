@@ -21,9 +21,11 @@ import {
 import { ConfigService } from '../infra/config/service.js';
 import {
   MAX_REFERENCE_IMAGES,
+  ReferenceCollageCache,
   buildMergedReferencePromptNote,
   composeCollageWithFfmpeg,
   convertGifFirstFrameToPng,
+  defaultDirectEditImages,
   isGifBuffer,
   packReferenceImages,
   planReferenceImageSlots,
@@ -161,6 +163,8 @@ test('background image generation leaves the chat turn free, previews the saved 
       assert.equal(request, `${gateway}/v1/images/generations`);
       const body = JSON.parse(String(options?.body));
       assert.equal(body.model, 'gpt-image-2');
+      assert.equal(body.output_format, 'png');
+      assert.equal(body.quality, 'medium');
       assert.doesNotMatch(body.prompt, /2000112345/u);
       providerStarted.resolve();
       await releaseProvider.promise;
@@ -172,6 +176,9 @@ test('background image generation leaves the chat turn free, previews the saved 
       assert.deepEqual(Buffer.from(await file.arrayBuffer()), png);
       assert.equal(options.body.get('prompt'), '杯子改成绿色');
       assert.equal(options.body.get('size'), 'auto');
+      assert.equal(options.body.get('output_format'), 'png');
+      assert.equal(options.body.get('quality'), 'high');
+      assert.equal(options.body.has('input_fidelity'), false);
     }
     return Response.json({ data: [{ b64_json: (request.endsWith('/generations') ? png : edited).toString('base64') }] });
   };
@@ -220,6 +227,12 @@ test('image configuration supports the main provider and rejects an unknown over
   assert.deepEqual(GatewayModelTomlSchema.parse({ image_generation: { model: 'gpt-image-2' } }).image_generation,
     { model: 'gpt-image-2' });
   assert.equal(GatewayModelTomlSchema.safeParse({ image_generation: { model: 'gpt-image-2', provider: 'missing' } }).success, false);
+  assert.equal(GatewayModelTomlSchema.parse({ image_generation: { model: 'gpt-image-2', max_direct_images: 4 } })
+    .image_generation?.max_direct_images, 4);
+  assert.equal(GatewayModelTomlSchema.safeParse({ image_generation: { model: 'gpt-image-2', max_direct_images: 17 } }).success, false);
+  assert.equal(defaultDirectEditImages('gpt-image-2'), 16);
+  assert.equal(defaultDirectEditImages('gpt-image-2-2026-04-21'), 16);
+  assert.equal(defaultDirectEditImages('test-image'), 4);
 });
 
 test('image generation reports provider permission errors and declines foreign result URLs', async () => {
@@ -254,6 +267,9 @@ test('planReferenceImageSlots and packReferenceImages balance overflow refs into
   assert.deepEqual(planReferenceImageSlots(8), [[1, 2], [3, 4], [5, 6], [7, 8]]);
   assert.deepEqual(planReferenceImageSlots(9), [[1, 2], [3, 4], [5, 6], [7, 8, 9]]);
   assert.deepEqual(planReferenceImageSlots(16), [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]]);
+  assert.deepEqual(planReferenceImageSlots(9, 4, [1, 7]), [[1], [7], [2, 3, 4], [5, 6, 8, 9]]);
+  assert.deepEqual(planReferenceImageSlots(13, 4, [1, 2]), [[1], [2, 3, 4, 5], [6, 7, 8, 9], [10, 11, 12, 13]]);
+  assert.deepEqual(planReferenceImageSlots(17, 16, [1, 2]).at(-1), [16, 17]);
 
   assert.equal(buildMergedReferencePromptNote([[1], [2], [3], [4]]), undefined);
 
@@ -271,7 +287,7 @@ test('planReferenceImageSlots and packReferenceImages balance overflow refs into
   assert.equal(composeCalls, 0);
   assert.equal(untouched.merged, false);
   assert.equal(untouched.images.length, 4);
-  assert.equal(untouched.promptNote, undefined);
+  assert.match(untouched.promptNote ?? '', /第4张输入图=参考4\(角色4\)/u);
 
   const fiveRefs = Array.from({ length: 5 }, (_, idx) => ({
     image: { bytes: idx % 2 === 0 ? png : edited, mimeType: 'image/png' as const },
@@ -289,7 +305,7 @@ test('planReferenceImageSlots and packReferenceImages balance overflow refs into
   assert.equal(packed5.images.length, 4);
   assert.deepEqual(packed5.slots, [[1], [2], [3], [4, 5]]);
   assert.match(packed5.promptNote ?? '', /共提供 5 份参考，已合并为 4 张输入图/u);
-  assert.match(packed5.promptNote ?? '', /左右拼图.*参考4\(群友4\)、参考5\(群友5\)/u);
+  assert.match(packed5.promptNote ?? '', /左右拼图.*R4 参考4\(群友4\)、R5 参考5\(群友5\)/u);
 
   const nineRefs = Array.from({ length: 9 }, (_, idx) => ({
     image: { bytes: png, mimeType: 'image/png' as const },
@@ -304,8 +320,20 @@ test('planReferenceImageSlots and packReferenceImages balance overflow refs into
   });
   assert.deepEqual(sizes9, [2, 2, 2, 3]);
   assert.equal(packed9.images.length, 4);
-  assert.match(packed9.promptNote ?? '', /2×2拼图.*参考7\(U7\)、参考8\(U8\)、参考9\(U9\)/u);
+  assert.match(packed9.promptNote ?? '', /2×2拼图.*R7 参考7\(U7\)、R8 参考8\(U8\)、R9 参考9\(U9\)/u);
 
+  const capacityEdit = await packReferenceImages([...nineRefs, ...nineRefs.slice(0, 8)], {
+    hasEditBase: true, maxSlots: 16,
+    compose: async batch => {
+      assert.equal(batch.length, 2);
+      return { bytes: edited, mimeType: 'image/png' };
+    },
+  });
+  assert.equal(capacityEdit.images.length, 16);
+  assert.deepEqual(capacityEdit.slots[0], [1]);
+  assert.deepEqual(capacityEdit.slots.at(-1), [16, 17]);
+  await assert.rejects(packReferenceImages(fiveRefs.slice(0, 2), { hasEditBase: true, maxSlots: 1 }),
+    /无法独立保留编辑底图/u);
   await assert.rejects(
     () => packReferenceImages(Array.from({ length: MAX_REFERENCE_IMAGES + 1 }, () => ({ image: { bytes: png, mimeType: 'image/png' } }))),
     /参考图最多支持 16 张/u,
@@ -354,7 +382,7 @@ test('requestGeneratedImage sends image[] for multiple sources and accepts up to
   }
 });
 
-test('multi-reference generate_image resolves user_avatar, chat_asset, and workspace_path and enforces permissions', async () => {
+test('multi-reference generation uploads original bytes and inherits them for the next edit', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'susuro-multi-ref-image-'));
   const sourceHome = path.join(dir, 'source-home');
   const configPath = path.join(dir, 'susuro.toml');
@@ -379,6 +407,11 @@ test('multi-reference generate_image resolves user_avatar, chat_asset, and works
   const workspace = await sandbox.workspaces.ensureWorkspace(scopeId);
   await mkdir(path.join(workspace.workspaceDir, 'outbox'), { recursive: true });
   await writeFile(path.join(workspace.workspaceDir, 'outbox', 'pose-ref.png'), edited);
+  const extraRefs = Array.from({ length: 12 }, (_, i) => ({
+    path: `outbox/character-${i + 1}.png`,
+    bytes: Buffer.concat([png, Buffer.of(i)]),
+  }));
+  await Promise.all(extraRefs.map(ref => writeFile(path.join(workspace.workspaceDir, ref.path), ref.bytes)));
 
   const onebot = Object.assign(new EventEmitter(), {
     isOwnMessage: () => false,
@@ -402,8 +435,8 @@ test('multi-reference generate_image resolves user_avatar, chat_asset, and works
   const awareness = new AwarenessEngine(config, onebot as unknown as OneBotClient);
   const mcp = new Map<string, AcpMcpServerDeclaration>();
   const previewDone = deferred();
-  const capturedEditBlobs: Buffer[] = [];
-  let capturedPrompt = '';
+  const captured: Array<{ prompt: string; images: Buffer[] }> = [];
+  let seenPreviews = 0;
   const originalFetch = globalThis.fetch;
   let bridge: AcpBridge;
 
@@ -417,12 +450,13 @@ test('multi-reference generate_image resolves user_avatar, chat_asset, and works
     }
     if (reqUrl === `${gateway}/v1/images/edits`) {
       assert.ok(options?.body instanceof FormData);
-      capturedPrompt = String(options.body.get('prompt') ?? '');
+      const images: Buffer[] = [];
       for (const blob of options.body.getAll('image[]')) {
         assert.ok(blob instanceof Blob);
-        capturedEditBlobs.push(Buffer.from(await blob.arrayBuffer()));
+        images.push(Buffer.from(await blob.arrayBuffer()));
       }
-      return Response.json({ data: [{ b64_json: edited.toString('base64') }] });
+      captured.push({ prompt: String(options.body.get('prompt') ?? ''), images });
+      return Response.json({ data: [{ b64_json: png.toString('base64') }] });
     }
     return new Response('not found', { status: 404 });
   };
@@ -446,7 +480,15 @@ test('multi-reference generate_image resolves user_avatar, chat_asset, and works
         return (res.body as { result: { isError?: boolean; content?: Array<{ text: string }> } }).result;
       };
       if (prompt.includes('[工作区图片已生成]')) {
-        previewDone.resolve();
+        seenPreviews += 1;
+        if (seenPreviews === 1) {
+          const file = /\[工作区图片已生成\] (outbox\/generated-[\w-]+\.png)/u.exec(prompt)?.[1];
+          assert.ok(file);
+          const result = await call('generate_image', { prompt: '只改小王的表情', source_path: file });
+          assert.equal(result.isError, false);
+        } else {
+          previewDone.resolve();
+        }
         return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
       }
 
@@ -470,11 +512,12 @@ test('multi-reference generate_image resolves user_avatar, chat_asset, and works
       assert.equal(invalidCount.isError, true);
 
       const queued = await call('generate_image', {
-        prompt: '按照小王头像中的银发双马尾与蓝色制服外观绘制他在咖啡厅开心喝奶茶',
+        prompt: '按照小王头像中的银发双马尾与蓝色制服画咖啡厅合影',
         reference_images: [
-          { type: 'user_avatar', user_ref: userRef, label: '小王' },
           { type: 'chat_asset', asset_ref: 'a1', label: '咖啡厅参考' },
+          { type: 'user_avatar', user_ref: userRef, label: '小王', priority: 'primary' },
           { type: 'workspace_path', path: 'outbox/pose-ref.png', label: '姿势草图' },
+          ...extraRefs.map(ref => ({ type: 'workspace_path', path: ref.path })),
         ],
       });
       assert.equal(queued.isError, false);
@@ -510,11 +553,13 @@ test('multi-reference generate_image resolves user_avatar, chat_asset, and works
       delay(2000, undefined, { ref: false }).then(() => { throw new Error('Multi-ref image test timed out'); }),
     ]);
 
-    assert.equal(capturedEditBlobs.length, 3);
-    assert.deepEqual(capturedEditBlobs[0], jpg);
-    assert.deepEqual(capturedEditBlobs[1], webp);
-    assert.deepEqual(capturedEditBlobs[2], edited);
-    assert.match(capturedPrompt, /银发双马尾/u);
+    assert.equal(captured.length, 2);
+    const originals = [jpg, webp, edited, ...extraRefs.map(ref => ref.bytes)];
+    assert.deepEqual(captured[0]?.images, originals);
+    assert.match(captured[0]?.prompt ?? '', /银发双马尾[\s\S]*第1张输入图=参考1\(小王\)（优先保留细节）/u);
+    assert.match(captured[0]?.prompt ?? '', /第15张输入图=参考15\(character-12.png\)/u);
+    assert.deepEqual(captured[1]?.images, [png, ...originals]);
+    assert.match(captured[1]?.prompt ?? '', /第一张输入图是编辑底图[\s\S]*第2张输入图=参考2\(小王\)/u);
 
     // Stranger role (or blocked member info / memory permissions) cannot invoke user_avatar / chat_asset reference_images.
     const strangerToken = bridge.chatMcp.registerSession(scopeId, { scopeId, userId: 20099 });
@@ -618,6 +663,7 @@ test('merged reference labels pass through the image prompt firewall before any 
     assert.match(saved, /^outbox\//u);
     assert.equal(fetches.mock.callCount(), 1);
     assert.match(providerPrompt, /Draw a quiet forest[\s\S]+ref-a\.png/u);
+    assert.match(providerPrompt, /R4 参考4\(ref-d\.png\)/u);
   } finally {
     t.mock.restoreAll();
     syncBuiltinESMExports();
@@ -707,6 +753,8 @@ test('ffmpeg collage compositing and GIF first-frame conversion work when ffmpeg
   ]);
   assert.equal(collage2.mimeType, 'image/png');
   assert.equal(rasterImageMime(collage2.bytes), 'image/png');
+  assert.equal(collage2.bytes.readUInt32BE(16), 2304);
+  assert.equal(collage2.bytes.readUInt32BE(20), 1152);
 
   const packed5 = await packReferenceImages([
     { image: { bytes: png, mimeType: 'image/png' }, label: '图1' },
@@ -718,4 +766,17 @@ test('ffmpeg collage compositing and GIF first-frame conversion work when ffmpeg
   assert.equal(packed5.merged, true);
   assert.equal(packed5.images.length, 4);
   assert.equal(rasterImageMime(packed5.images[3]!.bytes), 'image/png');
+
+  const group = [png, edited, png, edited].map(bytes => ({ mimeType: 'image/png' as const, bytes }));
+  const layout = { cellSize: 816, referenceNumbers: [7, 8, 9, 10] };
+  const cache = new ReferenceCollageCache();
+  const board = await cache.compose('scope-a', group, undefined, layout);
+  assert.equal(board.bytes.readUInt32BE(16), 1632);
+  assert.equal(board.bytes.readUInt32BE(20), 1632);
+  const hit = await cache.compose('scope-a', group, undefined, layout);
+  assert.deepEqual(hit.bytes, board.bytes);
+  hit.bytes.fill(0);
+  assert.deepEqual((await cache.compose('scope-a', group, undefined, layout)).bytes, board.bytes);
+  const changedNumbers = await cache.compose('scope-a', group, undefined, { ...layout, referenceNumbers: [1, 2, 3, 4] });
+  assert.notDeepEqual(changedNumbers.bytes, board.bytes);
 });

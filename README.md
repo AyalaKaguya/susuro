@@ -117,6 +117,8 @@ pnpm start:web
 
 用户明确提出图片需求时，苏苏洛调用 `generate_image` 就会把任务交给后台。生成完成后，图片先保存到原会话的 `outbox/`，随后作为预览带入续接对话。苏苏洛可用 `source_path` 提交微调，或用 `send_message` 的 `workspace_path` 把满意的版本发回原会话。编辑会生成一个新文件，旧版本可继续使用。
 
+最多可提供 16 张参考图，编辑底图单独保留。GPT Image 2 默认逐张直传，可在「模型 → 生图与编辑」覆盖供应商的直传上限。超出直传上限时将次要参考拼成带编号的高清图，优先保持标记为 `priority="primary"` 的参考独立。生图请求使用 PNG，带图编辑使用高质量档。在当前进程中，编辑本人此前生成的图片时会沿用原始参考句柄，可设 `inherit_references=false` 并指定新的参考。
+
 ## 许可证
 
 Susuro 采用 [MIT 许可证](LICENSE)。内置第三方组件的版权和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。

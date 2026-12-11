@@ -361,7 +361,18 @@ function ModelsContent() {
                 value={imageGeneration.model}
                 placeholder="gpt-image-2"
                 suggestions={imageGeneration.provider ? discoveredModels[imageGeneration.provider] : undefined}
-                onChange={model => change({ image_generation: { ...imageGeneration, model } })}
+                onChange={model => change({ image_generation: { ...imageGeneration, model, max_direct_images: undefined } })}
+              /> : null}
+              {imageGeneration ? <SelectField
+                label="参考图直传上限"
+                value={imageGeneration.max_direct_images?.toString() ?? ''}
+                options={[
+                  { value: '', label: '按模型默认' },
+                  ...Array.from({ length: 16 }, (_, index) => ({ value: String(index + 1), label: `${index + 1} 张` })),
+                ]}
+                onChange={value => change({ image_generation: {
+                  ...imageGeneration, max_direct_images: value ? Number(value) : undefined,
+                } })}
               /> : null}
               <p className="text-sm text-muted-foreground">需要有 Images 接口权限的凭据。图片生成和编辑均在后台完成。</p>
             </fieldset>

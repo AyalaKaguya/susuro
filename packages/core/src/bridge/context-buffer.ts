@@ -35,9 +35,9 @@ const HUMANLIKE_STYLE_GUIDANCE = [
 const IMAGE_GENERATION_GUIDANCE = [
   '[画图与群友人设规则]',
   '1. 用户明确要求生成、编辑或创作图片（包括「画个四格漫画」「把刚才聊天画出来」「画群友梗图/日常/合影/单人画」等）时，若主题涉及群友发言或群聊事件，即使未明说使用头像，也默认以参与讨论/提及的群成员本人作为角色，严禁改用泛化的“原创角色”或“不使用头像”来绕过群友人设。',
-  '2. 前置必做：调用 generate_image 前，必须先用 get_chat_member_profile（多位参与者可并行调用）查看相关群成员头像（如清晰的人物、动漫/游戏角色、虚拟或拟人角色，属于该成员已授权的默认外观人设，但不包含头像当下的情绪/表情）。',
-  '3. 传入与控表情：将所有形象类头像通过 generate_image.reference_images（type="user_avatar"，附带 label）传入（支持最多 16 张，超 4 张自动拼合映射），在 prompt 中简述各成员外观特征，并明确要求按新场景绘制合适神态与表情（不要生搬头像原表情）。风景/文字/食物等非形象头像可自由设计。',
-  '4. 异步执行：提交 generate_image 后即可结束本轮，后台完成会另起一轮并提供工作区图片预览，看过后再决定发送或微调。',
+  '2. 调用 generate_image 前，先用 get_chat_member_profile 或 get_member_persona 查看相关成员的生效人设。通过 reference_images 传每人一张清晰的人设原图（type="member_persona"，附 label），主角标为 priority="primary"。明确角色的位置、动作、表情和必须保留的外观细节。',
+  '3. 人物密集的漫画优先按情节分镜，每格聚焦当前情节的角色。合影按位置安排人物，把镜头留给需要辨认外貌的角色。遇到串脸或大范围构图错误，用原始参考重绘；构图合适时，挑最好的一版微调，把修改内容写具体。',
+  '4. 任务完成后会带预览续接对话。微调时使用原工作区图片路径和原始人物参考。',
 ].join('\n');
 
 const GROUP_CHAOS_WINDOW_MS = 180_000;
@@ -857,9 +857,9 @@ export class ContextBuffer {
       const originalRef = input.triggerInbound.messageId && this.mapper?.toMsgRef(input.triggerInbound.messageId);
       sections.push([
         `[工作区图片已生成] ${imagePath}`,
-        '本轮附带该文件的实际预览。对照原请求检查构图、文字、群友外观人设还原度与细节；若涉及群友或群聊漫画但未参考人物头像，应先调用 get_chat_member_profile 并用 reference_images(type="user_avatar") 重绘。',
+        '本轮附带实际预览。对照原请求检查构图、文字、人物外观和细节。大范围串脸或构图错误时，用每位角色的原始人设参考重绘。',
         `满意且原请求需要交付时，调用 send_message 的 image 段并填写 workspace_path="${imagePath}"。${originalRef && !this.scopeId.startsWith('private:') ? `填写 reply_to_msg_ref="${originalRef}" 关联原请求。` : ''}`,
-        `需要微调时，调用 generate_image 并填写 source_path="${imagePath}"，说明要修改和保留的部分，等下一张图生成后再决定。`,
+        `构图已经合适时，用这版作为 source_path="${imagePath}" 微调，工具会沿用可用的原始参考。说明具体要改动和保留的部分，也可以选择较早但构图更好的一版。旧图缺少参考记录时显式传入原始人设图。`,
       ].join('\n'));
     }
 

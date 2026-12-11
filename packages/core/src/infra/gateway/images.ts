@@ -9,17 +9,27 @@ export const IMAGE_SIZES = ['1024x1024', '1536x1024', '1024x1536'] as const;
 
 export class ImageGenerationError extends Error {}
 
-export type ImageReferenceInput =
-  | { readonly type: 'member_persona'; readonly userRef: string; readonly label?: string }
-  | { readonly type: 'user_avatar'; readonly userRef: string; readonly label?: string }
-  | { readonly type: 'chat_asset'; readonly assetRef: string; readonly label?: string }
-  | { readonly type: 'workspace_path'; readonly path: string; readonly label?: string };
+export type ImageReferencePriority = 'primary' | 'supporting';
+
+export type ImageReferenceInput = { readonly label?: string; readonly priority?: ImageReferencePriority } & (
+  | { readonly type: 'member_persona'; readonly userRef: string }
+  | { readonly type: 'user_avatar'; readonly userRef: string }
+  | { readonly type: 'chat_asset'; readonly assetRef: string }
+  | { readonly type: 'workspace_path'; readonly path: string }
+);
+
+export function imageReferenceKey(ref: ImageReferenceInput): string {
+  if (ref.type === 'workspace_path') return `workspace_path:${ref.path}`;
+  if (ref.type === 'chat_asset') return `chat_asset:${ref.assetRef}`;
+  return `${ref.type}:${ref.userRef}`;
+}
 
 export interface ImageGenerationRequest {
   readonly prompt: string;
   readonly size?: typeof IMAGE_SIZES[number];
   readonly sourcePath?: string;
   readonly referenceImages?: readonly ImageReferenceInput[];
+  readonly inheritReferences?: boolean;
 }
 
 export interface ImageGenerationEndpoint {
@@ -92,8 +102,8 @@ export async function requestGeneratedImage(
     prompt: request.prompt,
     n: '1',
     size: request.size ?? (hasSource ? 'auto' : '1024x1024'),
-    quality: 'medium',
-    output_format: 'jpeg',
+    quality: hasSource ? 'high' : 'medium',
+    output_format: 'png',
   };
   let body: BodyInit;
   if (sourceList.length === 1) {

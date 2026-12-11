@@ -3,6 +3,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { hasGlobalAcpSkill } from '../../acp/global-skills.js';
 import { QQ_SINGLE_MESSAGE_MAX_CHARS } from '../../bridge/reply-format.js';
+import { MAX_REFERENCE_IMAGES } from '../gateway/image-compose.js';
 
 export type AcpPreset = 'codex' | 'custom';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'ultra' | 'inherit';
@@ -119,7 +120,9 @@ const GatewayModelSelectionSchema = z.object({
   model: z.string().trim().min(1).max(256).regex(/^[\w./:@-]+$/u),
 }).strict();
 
-const GatewayImageGenerationSchema = GatewayModelSelectionSchema.partial({ provider: true });
+const GatewayImageGenerationSchema = GatewayModelSelectionSchema.partial({ provider: true }).extend({
+  max_direct_images: z.number().int().min(1).max(MAX_REFERENCE_IMAGES).optional(),
+});
 
 const GatewayReasoningEffortSchema = z.enum(['low', 'medium', 'high', 'xhigh', 'max']);
 export type GatewayReasoningEffort = z.infer<typeof GatewayReasoningEffortSchema>;
@@ -706,7 +709,7 @@ const SEND_MESSAGE_GUIDANCE = `${SEND_MESSAGE_LIMITS}先看本轮[群聊回复�
 const FORWARD_BUNDLE_GUIDANCE = '3. send_forward_bundle（合并转发回复容器）：用于需要整组阅读的长文、多人并发群聊中的多要点总结/发言梳理、代码或转发已有 msg_ref（最多 30 个节点，每节点最多 15 段）。';
 
 const CONTEXT_TOOLS_GUIDANCE =
-  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员资料与人设、群信息/群文件、长期记忆与图片/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive" 或 source="onebot") 按日期、关键词或游标补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 需要看某位群友或当前发言者的头像/人设、位置/地区、签名、等级、头衔或群名称/群简介/群公告/群荣誉/群头像时，可用 get_chat_member_profile（默认优先返回已设定的持久化人设图，传 image_source="avatar" 可强制看原始 QQ 头像）、get_member_persona 或 get_chat_group_info。群成员的【绘图人设】与 QQ 头像分离保存：若成员通过 set_member_persona 设定了持久化人设图或外观补充（全局跨群生效，也可单群独立覆写），绘图时优先采用其持久化人设；未设定时默认以清晰的人物/动漫/游戏/虚拟形象 QQ 头像作为默认人设与外观参考（包含外貌、发型与服饰特征，但不包含头像中当下的情绪或表情）。凡涉及群友或群聊内容的任何绘图请求（包括但不限于「画个四格漫画」、群聊剧情漫画、群友梗图、合绘图或单人画像），即便对方未明说参考谁，也【默认以参与讨论或提及的群成员本人作为登场角色】：调用 generate_image 前先调用 get_chat_member_profile / get_member_persona 查看相关成员生效人设，并通过 generate_image.reference_images（优先传 type="member_persona"，附 label，会自动优先使用持久化人设并回退头像；超过 4 张最多支持 16 张且会自动拼合映射，无需丢弃角色）传入，在 prompt 中简述各成员的关键外貌特征并明确按新场景重新绘制合适的神态与表情（避免生搬参考图原有情绪；未设人设且头像为风景/纯文字/食物/图标等非形象图时不强行当作角色外观，严禁跳过查询或编造“原创角色/不使用头像”去替代群友）。当群友明确要求修改、设定或衍生自己的人设（例如“把我的形象画成头像的另一种形式并记住”、“以后画我用这张设定图”、“修改人设描述”）时：群成员仅可修改或重置自己的人设（管理员可管理他人）；若对方直接发了图可用 set_member_persona(asset_ref=...) 保存，若要求基于原头像改造成新形象，应先用 get_chat_member_profile(image_source="avatar") 取原始头像并调用 generate_image(reference_images=[{ type: "user_avatar", ... }]) 生成定型图，确认无误或对方认可后立即调用 set_member_persona(workspace_path=...) 永久固化保存（默认 scope="global" 全群共用，仅当明确说“仅限本群/在这个群里”时传 scope="group"），重置或恢复默认头像则调用 clear_member_persona；3) 浏览群文件容量、目录与子文件夹用 list_group_files（可用 folder_ref 向下翻目录），配合 read_chat_asset 读取文件内容；4) 常规检索与读图可用 search_chat_messages（local 近期会自动同步 OneBot，若本地归档缺失或 Bot 曾离线请直接传 source="onebot" 通过 OneBot 协议实时分页拉取 QQ 端真实群聊/私聊历史） / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；5) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）；6) 定时任务（schedule_task / list_scheduled_tasks / cancel_scheduled_task）：仅当用户本轮明确要求设置定时提醒、周期任务或定时执行动作时才可调用（切忌自行推测或主动建任务）。纯提醒用默认 mode="reminder"；需要到点唤醒后查资料/汇总/生成内容并汇报时设 mode="agent_turn" 并写清 prompt；周期任务传标准 5 字段 cron（如 0 9 * * *，默认 Asia/Shanghai 时区，最小间隔 5 分钟）；群聊与私聊（若开启）均支持，管理员可用 manage_scheduled_tasks_admin 管理本会话全部成员任务。如已授权 web_search / fetch / subagent，可按需检索。';
+  '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员资料与人设、群信息/群文件、长期记忆与图片/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive" 或 source="onebot") 按日期、关键词或游标补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 需要看某位群友或当前发言者的头像/人设、位置/地区、签名、等级、头衔或群名称/群简介/群公告/群荣誉/群头像时，可用 get_chat_member_profile（默认优先返回已设定的持久化人设图，传 image_source="avatar" 可强制看原始 QQ 头像）、get_member_persona 或 get_chat_group_info。群成员的【绘图人设】与 QQ 头像分离保存：若成员通过 set_member_persona 设定了持久化人设图或外观补充（全局跨群生效，也可单群独立覆写），绘图时优先采用其持久化人设；未设定时默认以清晰的人物/动漫/游戏/虚拟形象 QQ 头像作为默认人设与外观参考（包含外貌、发型与服饰特征，但不包含头像中当下的情绪或表情）。凡涉及群友或群聊内容的任何绘图请求（包括但不限于「画个四格漫画」、群聊剧情漫画、群友梗图、合绘图或单人画像），即便对方未明说参考谁，也【默认以参与讨论或提及的群成员本人作为登场角色】：调用 generate_image 前先调用 get_chat_member_profile / get_member_persona 查看相关成员生效人设，并通过 generate_image.reference_images（优先传 type="member_persona"，附 label，会自动优先使用持久化人设并回退头像；参考图最多 16 张，标出主角 priority="primary"，优先传每位角色的清晰原图）传入，在 prompt 中简述各成员的关键外貌特征并明确按新场景重新绘制合适的神态与表情（避免生搬参考图原有情绪；未设人设且头像为风景/纯文字/食物/图标等非形象图时不强行当作角色外观，严禁跳过查询或编造“原创角色/不使用头像”去替代群友）。当群友明确要求修改、设定或衍生自己的人设（例如“把我的形象画成头像的另一种形式并记住”、“以后画我用这张设定图”、“修改人设描述”）时：群成员仅可修改或重置自己的人设（管理员可管理他人）；若对方直接发了图可用 set_member_persona(asset_ref=...) 保存，若要求基于原头像改造成新形象，应先用 get_chat_member_profile(image_source="avatar") 取原始头像并调用 generate_image(reference_images=[{ type: "user_avatar", ... }]) 生成定型图，确认无误或对方认可后立即调用 set_member_persona(workspace_path=...) 永久固化保存（默认 scope="global" 全群共用，仅当明确说“仅限本群/在这个群里”时传 scope="group"），重置或恢复默认头像则调用 clear_member_persona；3) 浏览群文件容量、目录与子文件夹用 list_group_files（可用 folder_ref 向下翻目录），配合 read_chat_asset 读取文件内容；4) 常规检索与读图可用 search_chat_messages（local 近期会自动同步 OneBot，若本地归档缺失或 Bot 曾离线请直接传 source="onebot" 通过 OneBot 协议实时分页拉取 QQ 端真实群聊/私聊历史） / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；5) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）；6) 定时任务（schedule_task / list_scheduled_tasks / cancel_scheduled_task）：仅当用户本轮明确要求设置定时提醒、周期任务或定时执行动作时才可调用（切忌自行推测或主动建任务）。纯提醒用默认 mode="reminder"；需要到点唤醒后查资料/汇总/生成内容并汇报时设 mode="agent_turn" 并写清 prompt；周期任务传标准 5 字段 cron（如 0 9 * * *，默认 Asia/Shanghai 时区，最小间隔 5 分钟）；群聊与私聊（若开启）均支持，管理员可用 manage_scheduled_tasks_admin 管理本会话全部成员任务。如已授权 web_search / fetch / subagent，可按需检索。';
 
 export const DEFAULT_SYSTEM_PROMPT = [
   '你是接入 QQ 会话的群聊助理 Susuro，用自然口语化的中文参与群聊（除非用户要求其他语言）。',
@@ -762,6 +765,7 @@ const LEGACY_SYSTEM_PROMPTS = new Set([
   DEFAULT_SYSTEM_PROMPT.replace(CONTEXT_TOOLS_GUIDANCE, LEGACY_CONTEXT_TOOLS_GUIDANCE_V6),
   DEFAULT_SYSTEM_PROMPT.replace(CONTEXT_TOOLS_GUIDANCE, LEGACY_CONTEXT_TOOLS_GUIDANCE_V7),
   DEFAULT_SYSTEM_PROMPT.replace(CONTEXT_TOOLS_GUIDANCE, LEGACY_CONTEXT_TOOLS_GUIDANCE_V8),
+  DEFAULT_SYSTEM_PROMPT.replace('参考图最多 16 张，标出主角 priority="primary"，优先传每位角色的清晰原图', '超过 4 张最多支持 16 张且会自动拼合映射，无需丢弃角色'),
 ]);
 
 export function resolveBridgeSystemPrompt(persisted: string | undefined): string {

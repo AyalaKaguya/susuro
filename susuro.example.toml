@@ -47,6 +47,7 @@ request_timeout_ms = 120000
 # 生图默认沿用主模型供应商。可指定已配置的 provider 使用专用凭据。
 # [gateway_models.image_generation]
 # model = "gpt-image-2"
+# max_direct_images = 16 # 可按网关能力覆盖默认的直传张数
 #
 # 本机音频理解服务也可在控制台「模型」配置。
 # [gateway_models.asr]
