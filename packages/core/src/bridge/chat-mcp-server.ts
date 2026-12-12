@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AcpMcpServerDeclaration } from '../acp/client.js';
 import type { RoleName } from '../infra/config/schema.js';
@@ -167,6 +167,7 @@ export interface ChatMcpOutboundCallbacks {
 interface TurnDelivery {
   sentCount: number;
   onFirstDelivery?: () => void;
+  readonly messageSends?: Map<string, ReturnType<ChatMcpOutboundCallbacks['sendSegments']>>;
 }
 
 interface SessionState {
@@ -864,7 +865,8 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'send_message',
-    description: `向当前会话发送一条消息。单条纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝。${GROUP_SHORT_REPLY_GUIDANCE} 全程使用纯文本，Markdown 会被自动清理。除非群友明确要求，否则不要主动发送链接。群内安静紧跟时默认不填 reply_to_msg_ref；有插话、多人并发发言/提问或回指较早消息时，首条必须填 reply_to_msg_ref 消歧。决定保持沉默时，直接结束本轮。`,
+    description: `向当前会话发送一条消息。单条纯文本不得超过 ${QQ_SINGLE_MESSAGE_MAX_CHARS} 字，超过将被拒绝。${GROUP_SHORT_REPLY_GUIDANCE} 全程使用纯文本，Markdown 会被自动清理。除非群友明确要求，否则不要主动发送链接。群内安静紧跟时默认不填 reply_to_msg_ref；有插话、多人并发发言/提问或回指较早消息时，首条必须填 reply_to_msg_ref 消歧。决定保持沉默时，直接结束本轮。`
+      + '普通聊天中遇到 MCP Transport send error 时，可在本轮用完全相同的参数重试一次。已发送或返回 onebot_unknown 时不要重发。',
     annotations: OUTBOUND_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -1168,7 +1170,11 @@ export class ChatMcpServer {
     session.triggerInbound = meta.triggerInbound;
     session.turnSignal = meta.signal;
     session.queueImage = meta.queueImage;
-    session.turnDelivery = { sentCount: 0, onFirstDelivery: meta.onFirstDelivery };
+    session.turnDelivery = {
+      sentCount: 0,
+      onFirstDelivery: meta.onFirstDelivery,
+      messageSends: session.mode === 'live' && !session.scheduled ? new Map() : undefined,
+    };
   }
 
   getTurnSentCount(sessionToken: string | undefined): number {
@@ -1184,6 +1190,7 @@ export class ChatMcpServer {
     session.triggerInbound = undefined;
     session.turnSignal = undefined;
     session.queueImage = undefined;
+    session.turnDelivery.messageSends?.clear();
   }
 
   private recordTurnDelivery(turn: TurnDelivery): void {
@@ -1874,6 +1881,34 @@ export class ChatMcpServer {
     if (scheduled.outcome !== 'sent') {
       scheduled.outcome = reason === 'onebot_unknown' ? 'uncertain' : 'failed';
     }
+  }
+
+  private async sendTurnMessage(
+    turn: TurnDelivery,
+    params: Parameters<ChatMcpOutboundCallbacks['sendSegments']>[0],
+  ) {
+    const send = async () => {
+      const result = await this.callbacks.sendSegments(params);
+      if (result.sent) this.recordTurnDelivery(turn);
+      return result;
+    };
+    const messages = turn.messageSends;
+    if (!messages) return send();
+
+    // A retried tool call can have a new JSON-RPC id. Hash the resolved target and
+    // segments so a rewritten workspace image is distinct, without retaining its bytes.
+    const hash = createHash('sha256').update(JSON.stringify(params.replyToMsgId ?? null));
+    for (const segment of params.segments) hash.update(JSON.stringify(segment));
+    const key = hash.digest('hex');
+    const previous = messages.get(key);
+    if (previous) return previous;
+
+    const sending = send();
+    messages.set(key, sending);
+    const result = await sending;
+    // Retain uncertain sends as well as confirmed ones. Only retry definite failures.
+    if (!result.sent && result.reason !== 'onebot_unknown') messages.delete(key);
+    return result;
   }
 
   private async sendScheduledMessage(session: SessionState, args: Record<string, unknown>): Promise<ToolContentBlock[]> {
@@ -3110,6 +3145,10 @@ export class ChatMcpServer {
         }
         const targetUserId = session.triggerInbound?.userId ?? session.actor?.userId;
         const resolved = await this.resolveInputSegments(scopeId, args.segments);
+        if (session.turnDelivery !== turnDelivery || session.turnActive === false || session.turnSignal?.aborted
+            || this.sessions.get(session.token) !== session) {
+          throw new Error('当前对话轮次已结束，取消发送。');
+        }
         if (resolved.plainTextChars > QQ_SINGLE_MESSAGE_MAX_CHARS) {
           const mdSuffix = resolved.markdownStripped
             ? ` 另外检测到并禁止使用 Markdown 符号（${formatMarkdownKindsZh(resolved.detectedMarkdownKinds)}），请一律改用纯文本。`
@@ -3145,7 +3184,7 @@ export class ChatMcpServer {
           }];
         }
         const scheduledCanSend = this.assertScheduledOutboundAllowed(session);
-        const sendRes = await this.callbacks.sendSegments({
+        const sendRes = await this.sendTurnMessage(turnDelivery, {
           scopeId,
           segments: resolved.segments,
           summaryText: resolved.summaryText,
@@ -3156,9 +3195,11 @@ export class ChatMcpServer {
         });
         this.recordScheduledOutboundOutcome(session, sendRes.sent, sendRes.reason);
         if (!sendRes.sent) {
+          if (sendRes.reason === 'onebot_unknown') {
+            throw new Error('onebot_unknown：QQ 未确认发送结果，请先核对历史消息，不要重复发送。');
+          }
           throw new Error(sendRes.reason ?? 'Message send failed or was blocked');
         }
-        this.recordTurnDelivery(turnDelivery);
         const msgRef = sendRes.messageId ? mapper.toMsgRef(sendRes.messageId) : undefined;
         return [{
           type: 'text',
