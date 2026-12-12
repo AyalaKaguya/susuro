@@ -152,6 +152,7 @@ interface PrimarySessionState {
   discardOnRelease?: boolean;
   lastMemorySection?: string;
   lastStyleClusterId?: StyleClusterId;
+  imageReviewContext?: number;
 }
 
 type SessionModelOptions = Pick<AcpSessionCreateOptions, 'model' | 'reasoningEffort'>;
@@ -203,6 +204,12 @@ function hasAdminShellGrant(permissions: EffectivePermissions | undefined): bool
     && permissions.role === 'admin' && permissions.sandboxLevel === 'exec-sandboxed'
     && hasShellTool(permissions.allowedTools));
 }
+
+const GENERATED_IMAGE_REVIEW = [
+  '[生图预览] 对本上下文中每次生成的图片，发图前先看实际预览，从主体到背景、边角逐一检查旗帜、徽章、服饰、文字和装饰。',
+  '结合语境判断配色和构图是否意外形成军国主义等敏感符号。红色日轮配红白相间的放射纹可能近似旭日旗，单独的红日或红星不足以判定。',
+  '发现问题或拿不准时先别发这版。能修改就保留原意，替换问题元素，微调或重绘后重新看图。无需向用户复述检查过程。',
+].join('');
 
 function turnInstructions(
   sequence: number,
@@ -996,7 +1003,7 @@ export class ConversationLoop {
   private async promptChatTurn(
     sessionId: string,
     text: string,
-    turn: Parameters<ChatMcpServer['beginTurn']>[1] & { signal: AbortSignal },
+    turn: Parameters<ChatMcpServer['beginTurn']>[1] & { signal: AbortSignal; generatedImagePreview?: boolean },
     callbacks?: AcpPromptCallbacks,
     images?: readonly AcpPromptImage[],
   ): Promise<AcpPromptResult> {
@@ -1031,10 +1038,19 @@ export class ConversationLoop {
       if (primary) primary.boundRole = permissions?.role;
       this.infra.chatMcp?.beginTurn(token, turn);
       this.acp.setSessionActor?.(sessionId, turn.actor);
-      return await this.acp.promptSession(sessionId, text, {
+      const instructions = turnInstructions(++this.instructionSeq, permissions, shell, Boolean(turn.queueImage));
+      // Codex retains some user messages across compaction. Keep the reminder in developer context.
+      const includeReview = turn.generatedImagePreview
+        && primary?.imageReviewContext !== (this.acp.getSessionCompactionCount?.(sessionId) ?? 0);
+      const result = await this.acp.promptSession(sessionId, text, {
         ...callbacks,
-        turnInstructions: turnInstructions(++this.instructionSeq, permissions, shell, Boolean(turn.queueImage)),
+        turnInstructions: includeReview ? instructions + '\n\n' + GENERATED_IMAGE_REVIEW : instructions,
       }, turn.signal, images);
+      if (primary && includeReview && result.stopReason !== 'cancelled') {
+        // Codex may compact before processing the incoming preview.
+        primary.imageReviewContext = this.acp.getSessionCompactionCount?.(sessionId) ?? 0;
+      }
+      return result;
     } finally {
       this.infra.chatMcp?.endTurn(token);
       this.acp.setSessionActor?.(sessionId, undefined);
@@ -1454,6 +1470,7 @@ export class ConversationLoop {
           triggerInbound: item.triggerInbound,
           onFirstDelivery: item.onFirstDelivery,
           signal: controller.signal,
+          generatedImagePreview: Boolean(preview),
           queueImage: preview && item.actor && item.imageGeneration
             && item.imageGeneration.round < MAX_IMAGE_GENERATION_ROUNDS
             ? this.imageTaskSubmitter(item.actor, item.triggerInbound, item.imageGeneration.round + 1, item.imageGeneration.contextSeq)

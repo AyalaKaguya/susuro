@@ -102,7 +102,10 @@ test('background image generation leaves the chat turn free, previews the saved 
       mcp.set(id, servers[0]!);
       return true;
     },
-    async promptSession(id, prompt, _callbacks, _signal, images) {
+    async promptSession(id, prompt, options, _signal, images) {
+      const instructions = options?.turnInstructions ?? '';
+      assert.doesNotMatch(prompt, /敏感符号|旭日旗/u);
+      if (!images?.length) assert.doesNotMatch(instructions, /旭日旗/u);
       const declaration = mcp.get(id)!;
       const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
       const rpc = async (method: string, params: object = {}) => {
@@ -113,6 +116,14 @@ test('background image generation leaves the chat turn free, previews the saved 
         return (response.body as { result: { isError?: boolean; content?: Array<{ text: string }>; tools?: { name: string }[] } }).result;
       };
       const call = (name: string, args: object) => rpc('tools/call', { name, arguments: args });
+      const queueImage = async (args: object) => {
+        const result = await call('generate_image', args);
+        assert.equal(result.isError, false);
+        const receipt = JSON.parse(result.content![0]!.text);
+        assert.equal(receipt.status, 'queued');
+        assert.match(receipt.task_id, /^T\d+$/u);
+        assert.equal(receipt.notice, undefined);
+      };
       if (/内容: 配置前的消息$/u.test(prompt)) {
         const listed = await rpc('tools/list');
         assert.equal(listed.tools?.some(tool => tool.name === 'generate_image'), false);
@@ -130,11 +141,13 @@ test('background image generation leaves the chat turn free, previews the saved 
         previews.push(file);
         assert.equal(sent.length, 0);
         if (previews.length === 1) {
+          assert.match(instructions, /实际预览.*背景.*旗帜.*徽章.*服饰.*文字/u);
+          assert.match(instructions, /放射纹.*旭日旗.*拿不准.*先别发/u);
+          assert.equal(instructions.match(/旭日旗/gu)?.length, 1);
           assert.deepEqual(bytes, png);
-          const result = await call('generate_image', { prompt: '杯子改成绿色', source_path: file });
-          assert.equal(result.isError, false);
-          assert.equal(JSON.parse(result.content![0]!.text).status, 'queued');
+          await queueImage({ prompt: '杯子改成绿色', source_path: file });
         } else {
+          assert.doesNotMatch(instructions, /敏感符号|旭日旗/u);
           assert.deepEqual(bytes, edited);
           const originalRef = bridge.contextStore.getMapper(scopeId).toMsgRef('500000001');
           const result = await call('send_message', {
@@ -151,9 +164,8 @@ test('background image generation leaves the chat turn free, previews the saved 
         assert.deepEqual(refreshed, ['image-1']);
         const listed = await rpc('tools/list');
         assert.ok(listed.tools?.some(tool => tool.name === 'generate_image'));
-        const result = await call('generate_image', { prompt: '画一个蓝色杯子，QQ:2000112345' });
-        assert.equal(result.isError, false);
-        assert.match(result.content![0]!.text, /"status":"queued"/u);
+        assert.doesNotMatch(JSON.stringify(listed.tools), /敏感旗帜|发送工作区图片前|旭日旗/u);
+        await queueImage({ prompt: '画一个蓝色杯子，QQ:2000112345' });
         assert.equal((await call('generate_image', { prompt: '重复调用' })).isError, true);
       }
       return reply;
@@ -172,7 +184,7 @@ test('background image generation leaves the chat turn free, previews the saved 
       assert.equal(body.model, 'gpt-image-2');
       assert.equal(body.output_format, 'png');
       assert.equal(body.quality, 'medium');
-      assert.doesNotMatch(body.prompt, /2000112345/u);
+      assert.doesNotMatch(body.prompt, /2000112345|旭日旗/u);
       providerStarted.resolve();
       await releaseProvider.promise;
     } else {

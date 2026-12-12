@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { StdioAcpClient, type AcpDriver, type AcpSessionCreateOptions } from '../acp/client.js';
+import { ChatContextStore } from '../bridge/chat-context-store.js';
 import { ConversationLoop } from '../bridge/conversation-loop.js';
 import { readAppConfig, type AcpConfig } from '../config.js';
 import type { QQInbound } from '../onebot/protocol.js';
@@ -55,6 +56,17 @@ lines.on('line', line => {
     }
     case 'session/prompt': {
       const state = sessions.get(params.sessionId);
+      const compact = params.prompt[0].text.match(/^compact (\S+) (\w+)$/);
+      if (compact) {
+        send({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+          sessionUpdate: 'compaction_update', compactionId: compact[1], status: compact[2],
+        } } });
+      }
+      if (params.prompt[0].text.includes('[工作区图片已生成] auto-compact.png')) {
+        send({ method: 'session/update', params: { sessionId: params.sessionId, update: {
+          sessionUpdate: 'compaction_update', compactionId: 'auto', status: 'completed',
+        } } });
+      }
       if (params.prompt[0].text === 'hold') {
         held.set(params.sessionId, id);
         break;
@@ -99,6 +111,68 @@ test('legacy custom ACP sends fixed text only once and keeps it outside the obse
     await client.stop();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('generated image review is prompted only on the first preview in each ACP context', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-image-review-'));
+  const filename = path.join(dir, 'agent.mjs');
+  await writeFile(filename, fakeAgent);
+  const cfg = readAppConfig(testEnv, path.join(dir, 'missing.toml'));
+  const client = new StdioAcpClient({ ...cfg.acp, preset: 'custom', command: process.execPath, cwd: dir, args: [filename] });
+  const store = new ChatContextStore({ botId: 1 });
+  t.mock.method(store, 'readWorkspaceRasterImage', async (_scope: string, file: string) => {
+    if (file === 'missing.png') throw new Error('Missing preview');
+    return { bytes: Buffer.from('preview'), mimeType: 'image/png' };
+  });
+  const loop = new ConversationLoop('42', 1, client, cfg.bridge, async () => undefined, {
+    contextStore: store,
+    imageGeneration: { enabled: () => true, generate: async () => 'unused.png' },
+  });
+  t.after(async () => {
+    await loop.stop();
+    await client.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const prompts = t.mock.method(client, 'promptSession');
+  const preview = async (file: string, userId = 2) => {
+    const taskId = 'T' + prompts.mock.callCount();
+    await loop['handleAsyncCompleted']({
+      kind: 'async_completed', taskId, actor: { scopeId: '42', userId },
+      triggerInbound: {
+        kind: 'message', groupId: '42', userId, botId: 1, messageId: taskId, ts: Date.now(),
+        text: '画图', directText: '画图', segments: [], mentionedUserIds: [], isAtBot: true,
+        hasForward: false, imageCount: 0, faceIds: [], trust: 'NORMAL',
+      },
+      ranOnPrimary: false, detachTurnSeq: 0, sentViaMcp: 0, allowSilentSkip: false, toolCalls: [],
+      imageGeneration: { outcome: { status: 'ready', path: file }, round: 1, contextSeq: 0 },
+    });
+    const [, prompt, options] = prompts.mock.calls.at(-1)!.arguments;
+    assert.ok(prompt.includes(file === 'missing.png' ? '工作区图片无法预览' : file));
+    assert.doesNotMatch(prompt, /旭日旗/u);
+    return options?.turnInstructions?.includes('旭日旗');
+  };
+
+  assert.equal(await preview('missing.png'), false);
+  assert.equal(await preview('first.png'), true);
+  const sessionId = loop.getInspectionSnapshot().primarySession!.sessionId;
+  assert.equal(await preview('another-request.png', 3), false);
+  const other = await client.createSession({ scopeId: '43' });
+  await client.promptSession(other.sessionId, 'compact other completed');
+  await client.promptSession(sessionId, 'compact a failed');
+  await client.promptSession(sessionId, 'compact b cancelled');
+  await client.promptSession(sessionId, 'compact c in_progress');
+  assert.equal(await preview('before.png'), false);
+  await client.promptSession(sessionId, 'compact c completed');
+  assert.equal(await preview('after.png'), true);
+  await client.promptSession(sessionId, 'compact c completed');
+  assert.equal(await preview('duplicate.png'), false);
+  await loop.resetPrimarySession();
+  assert.equal(client.getSessionCompactionCount(sessionId), 0);
+  assert.equal(await preview('auto-compact.png'), true);
+  const newSessionId = loop.getInspectionSnapshot().primarySession!.sessionId;
+  assert.notEqual(newSessionId, sessionId);
+  assert.equal(client.getSessionCompactionCount(newSessionId), 1);
+  assert.equal(await preview('next.png'), false);
 });
 
 test('ACP isolates per-session model and effort and defers Provider restart until the active turn settles', { timeout: 20_000 }, async () => {

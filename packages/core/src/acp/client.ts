@@ -209,6 +209,7 @@ export interface AcpDriver {
   setSessionMode?(sessionId: string, modeId: string): Promise<void>;
   getSessionConfigOptions?(sessionId: string): readonly SessionConfigOption[] | undefined;
   getSessionModes?(sessionId: string): SessionModeState | undefined;
+  getSessionCompactionCount?(sessionId: string): number;
   promptSession(
     sessionId: string,
     text: string,
@@ -310,6 +311,7 @@ interface AcpSessionMeta {
   readonly readOnlySandbox?: boolean;
   actor?: ActorIdentity;
   legacySystemPrompt?: string;
+  completedCompactions?: Set<string>;
 }
 
 type SessionLoadKind = 'replay' | 'resume' | 'refreshMcp';
@@ -519,6 +521,10 @@ export class StdioAcpClient implements AcpDriver {
 
   getSessionModes(sessionId: string): SessionModeState | undefined {
     return this.sessionModes.get(sessionId);
+  }
+
+  getSessionCompactionCount(sessionId: string): number {
+    return this.sessionMeta.get(sessionId)?.completedCompactions?.size ?? 0;
   }
 
   isSessionBusy(sessionId: string): boolean {
@@ -1013,6 +1019,11 @@ export class StdioAcpClient implements AcpDriver {
         kind: update.kind,
         rawInput: update.rawInput,
       });
+    } else if (update.sessionUpdate === 'compaction_update' && update.status === 'completed' && this.liveSessions.has(notification.sessionId)) {
+      // ACP may patch the same completed compaction more than once.
+      const meta = this.sessionMeta.get(notification.sessionId) ?? {};
+      (meta.completedCompactions ??= new Set()).add(update.compactionId);
+      this.sessionMeta.set(notification.sessionId, meta);
     } else if (update.sessionUpdate === 'config_option_update' && this.liveSessions.has(notification.sessionId) && Array.isArray(update.configOptions)) {
       this.sessionConfigs.set(notification.sessionId, update.configOptions);
     } else if (update.sessionUpdate === 'current_mode_update' && typeof update.currentModeId === 'string') {
