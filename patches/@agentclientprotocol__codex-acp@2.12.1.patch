@@ -1,0 +1,35 @@
+diff --git a/dist/index.js b/dist/index.js
+index 589f10b30568d15692ee2ff80a926cfbf05ef025..fb43f3f4d573b76a1b61d28591a35baa9d04597f 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -44254,6 +44254,8 @@ function toV1SystemPrompt(value) {
+   return text === void 0 ? null : { mode: "append", content: [{ type: "text", text }] };
+ }
+ function changesSystemPrompt(request, previous) {
++  // Reuse the idle-thread reattach path to refresh Codex's cached MCP tool catalog.
++  if (request._meta?.["susuro/refreshMcp"] === true) return true;
+   const text = clientSystemPromptText(request.systemPrompt);
+   const air = airCustomInstructions(request._meta);
+   return text !== void 0 && (text !== previous?.text || air !== void 0 && air !== previous?.airInstructions);
+@@ -45565,9 +45567,13 @@ var CodexAcpClient = class _CodexAcpClient {
+       return null;
+     }
+     const permissionProfileId = agentMode.permissionProfileId;
++    const turnInstructions = request._meta?.["susuro/turnInstructions"];
+     return await this.runPromptTurn({
+       threadId: request.sessionId,
+       input: input2,
++      ...typeof turnInstructions === "string" && {
++        additionalContext: { susuro_turn: { kind: "application", value: turnInstructions } }
++      },
+       approvalPolicy: agentMode.approvalPolicy,
+       approvalsReviewer: agentMode.approvalsReviewer,
+       ...permissionProfileId ? {
+@@ -53308,6 +53314,7 @@ var CodexAcpServer = class {
+           sse: false
+         },
+         _meta: {
++          "susuro/chat": 1,
+           // Presence means "this agent pushes `_auth/status_update`". It
+           // never carries a payload, and the client never asks for one.
+           [AUTH_STATUS_META_KEY]: authStatusCapability()

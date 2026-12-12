@@ -177,6 +177,8 @@ interface SessionState {
   readonly onVirtualDelivery?: (delivery: VirtualDeliveryRecord) => void;
   acpSessionId?: string;
   actor?: ActorIdentity;
+  /** The initial actor can advertise tools before a live chat turn is allowed to call them. */
+  turnActive?: boolean;
   triggerInbound?: QQInbound;
   turnDelivery: TurnDelivery;
   turnSignal?: AbortSignal;
@@ -1084,17 +1086,26 @@ export class ChatMcpServer {
     if (session) session.acpSessionId = acpSessionId;
   }
 
-  registerSession(scopeId: string, initialActor?: ActorIdentity): string {
+  registerSession(scopeId: string, initialActor?: ActorIdentity, options?: { requireTurn: boolean }): string {
     const token = randomBytes(20).toString('hex');
     this.sessions.set(token, {
       token,
       scopeId,
       mode: 'live',
       allowWorkspaceWrite: true,
+      ...(options?.requireTurn ? { turnActive: false } : {}),
       ...(initialActor ? { actor: initialActor } : {}),
       turnDelivery: { sentCount: 0 },
     });
     return token;
+  }
+
+  toolCatalogKey(sessionToken: string, actor: ActorIdentity | undefined): string {
+    const session = this.sessions.get(sessionToken);
+    if (!session) throw new Error('Chat MCP session is no longer active.');
+    const next = { ...session, actor };
+    const role = this.resolveSessionPermissions(next)?.role;
+    return [role, ...this.listTools(next).map(tool => tool.name)].join(',');
   }
 
   registerVirtualSession(options: {
@@ -1153,6 +1164,7 @@ export class ChatMcpServer {
     const session = this.sessions.get(sessionToken);
     if (!session) return;
     session.actor = meta.actor;
+    session.turnActive = true;
     session.triggerInbound = meta.triggerInbound;
     session.turnSignal = meta.signal;
     session.queueImage = meta.queueImage;
@@ -1164,9 +1176,14 @@ export class ChatMcpServer {
     return this.sessions.get(sessionToken)?.turnDelivery.sentCount ?? 0;
   }
 
-  endImageSubmission(sessionToken: string | undefined): void {
+  endTurn(sessionToken: string | undefined): void {
     const session = sessionToken ? this.sessions.get(sessionToken) : undefined;
-    if (session) session.queueImage = undefined;
+    if (!session) return;
+    session.turnActive = false;
+    session.actor = undefined;
+    session.triggerInbound = undefined;
+    session.turnSignal = undefined;
+    session.queueImage = undefined;
   }
 
   private recordTurnDelivery(turn: TurnDelivery): void {
@@ -1329,13 +1346,14 @@ export class ChatMcpServer {
       case 'ping':
         return {};
       case 'tools/list':
-        return { tools: this.listTools(session) };
+        return { tools: session.turnActive === false && !session.actor ? [] : this.listTools(session) };
       case 'tools/call': {
         const name = asStr(params.name);
         if (!name) throw new Error('Tool name is required');
         const args = asPlainObj(params.arguments);
         const startedAt = Date.now();
         try {
+          if (session.turnActive === false || session.turnSignal?.aborted) throw new Error('当前对话轮次已结束或尚未开始');
           const content = await this.callTool(session, name, args);
           this.emitObservedToolCall(session, name, args, content, false, Date.now() - startedAt);
           return { content, isError: false };

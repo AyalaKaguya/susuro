@@ -764,10 +764,10 @@ export class AcpBridge {
           },
           recallMemory: req => (this.memoryRecallProvider ? this.memoryRecallProvider(req) : Promise.resolve(null)),
           getEffectiveConfig: scope => this.configService.getEffectiveGroupConfig(scope),
+          getSystemPrompt: () => this.configService.get().bridge.systemPrompt,
           getSessionModelOverrides: scope => this.configService.get().groups[scope]?.acp,
           setPendingReaction: (scope, msgId, active) => this.setPendingReaction(scope, msgId, active),
           onSessionTracked: info => this.sessionLifecycleListener?.(info),
-          isScheduledTasksEnabled: () => Boolean(this.scheduledTaskHooks?.enabled(scopeId)),
         },
       );
       this.loops.set(scopeId, loop);

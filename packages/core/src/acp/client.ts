@@ -147,6 +147,11 @@ export interface AcpPromptCallbacks {
   onToolCall?: (toolCall: AcpToolCallInfo) => void;
 }
 
+export interface AcpPromptOptions extends AcpPromptCallbacks {
+  /** Trusted application context for this turn. Never populate from message text. */
+  readonly turnInstructions?: string;
+}
+
 export interface AcpPromptResult {
   readonly outputText: string;
   readonly stopReason: StopReason;
@@ -167,6 +172,7 @@ export interface AcpMcpServerDeclaration {
 export interface AcpSessionCreateOptions {
   readonly cwd?: string;
   readonly initialMode?: string;
+  readonly systemPrompt?: string;
   readonly scopeId?: string;
   readonly sanitizeText?: (text: string) => string;
   readonly mcpServers?: readonly AcpMcpServerDeclaration[];
@@ -191,6 +197,8 @@ export interface AcpDriver {
   isSessionBusy?(sessionId: string): boolean;
   waitForReload?(): Promise<void>;
   setSessionActor?(sessionId: string, actor: ActorIdentity | undefined): void;
+  /** Reconnect the tool catalog on the same idle thread. False means unsupported. */
+  refreshSessionTools?(sessionId: string, servers: readonly AcpMcpServerDeclaration[]): Promise<boolean>;
   addObserver?(listener: (event: AcpObservedEvent) => void): () => void;
   getCapabilities?(): AcpCapabilitiesInfo;
   listSessions?(options?: { readonly cwd?: string; readonly cursor?: string }): Promise<ListSessionsResponse>;
@@ -204,7 +212,7 @@ export interface AcpDriver {
   promptSession(
     sessionId: string,
     text: string,
-    callbacks?: AcpPromptCallbacks,
+    options?: AcpPromptOptions,
     signal?: AbortSignal,
     images?: readonly AcpPromptImage[],
     explicitTurnId?: string,
@@ -301,7 +309,10 @@ interface AcpSessionMeta {
   readonly sanitizeText?: (text: string) => string;
   readonly readOnlySandbox?: boolean;
   actor?: ActorIdentity;
+  legacySystemPrompt?: string;
 }
+
+type SessionLoadKind = 'replay' | 'resume' | 'refreshMcp';
 
 const require = createRequire(import.meta.url);
 
@@ -403,6 +414,8 @@ export class StdioAcpClient implements AcpDriver {
   private readonly observers = new Set<(event: AcpObservedEvent) => void>();
   private stopped = false;
   private supportsCloseSession = true;
+  private supportsSystemPrompt = false;
+  private supportsChatExtension = false;
   private capabilities: AcpCapabilitiesInfo = {
     loadSession: false,
     listSessions: false,
@@ -967,6 +980,8 @@ export class StdioAcpClient implements AcpDriver {
     }, { cancellationSignal: AbortSignal.timeout(config.requestTimeoutMs), stopWaitingOnCancel: true });
     const sessionCaps = initResult.agentCapabilities?.sessionCapabilities;
     this.supportsCloseSession = Boolean(sessionCaps?.close);
+    this.supportsSystemPrompt = Boolean(sessionCaps?.systemPrompt);
+    this.supportsChatExtension = initResult.agentCapabilities?._meta?.['susuro/chat'] === 1;
     this.capabilities = {
       loadSession: Boolean(initResult.agentCapabilities?.loadSession),
       listSessions: Boolean(sessionCaps?.list),
@@ -1145,7 +1160,17 @@ export class StdioAcpClient implements AcpDriver {
     const cwd = path.resolve(options?.cwd ?? config.cwd);
     const mcpServers = this.toSdkMcpServers(options?.mcpServers);
     const requestOptions = { cancellationSignal: AbortSignal.timeout(config.requestTimeoutMs), stopWaitingOnCancel: true };
-    const response = await connection.agent.request('session/new', { cwd, mcpServers }, requestOptions).catch(error => {
+    const systemPrompt = options?.systemPrompt?.trim();
+    if (systemPrompt && config.preset === 'codex' && !config.command
+        && (!this.supportsSystemPrompt || !this.supportsChatExtension)) {
+      throw new Error('Built-in Codex ACP chat support is missing. Reinstall the locked pnpm dependencies.');
+    }
+    const response = await connection.agent.request('session/new', {
+      cwd, mcpServers,
+      ...(systemPrompt && this.supportsSystemPrompt ? {
+        systemPrompt: { mode: 'append', content: [{ type: 'text', text: systemPrompt }] },
+      } : {}),
+    }, requestOptions).catch(error => {
       const reason = error instanceof Error ? error.message : String(error);
       process.stderr.write(`[susuro:acp] session/new failed: ${reason.slice(0, 240)}\n`);
       throw new Error('ACP session could not be created. Check the model and Provider configuration.');
@@ -1168,6 +1193,10 @@ export class StdioAcpClient implements AcpDriver {
     }
     this.liveSessions.add(sessionId);
     this.updateSessionMeta(sessionId, cwd, options);
+    if (systemPrompt && !this.supportsSystemPrompt) {
+      // Legacy custom ACP agents only accept text. Keep the compatibility prefix out of observers.
+      this.sessionMeta.set(sessionId, { ...this.sessionMeta.get(sessionId), legacySystemPrompt: systemPrompt });
+    }
 
     let configured;
     try {
@@ -1223,19 +1252,27 @@ export class StdioAcpClient implements AcpDriver {
     if (this.turns.has(options.sessionId)) {
       throw new Error('Cannot load an active busy session');
     }
-    return await this.queueSessionLoad(options, false);
+    return await this.queueSessionLoad(options, 'replay');
   }
 
   async resumeSession(options: Omit<AcpLoadSessionOptions, 'closeAfterReplay'>): Promise<AcpForkedSessionResult> {
-    const { sessionId, configOptions, modes } = await this.queueSessionLoad(options, true);
+    const { sessionId, configOptions, modes } = await this.queueSessionLoad(options, 'resume');
     return { sessionId, configOptions, ...(modes ? { modes } : {}) };
   }
 
-  private async queueSessionLoad(options: AcpLoadSessionOptions, resume: boolean): Promise<AcpLoadedSessionResult> {
+  async refreshSessionTools(sessionId: string, mcpServers: readonly AcpMcpServerDeclaration[]): Promise<boolean> {
+    if (!this.supportsChatExtension || !this.capabilities.resumeSession) return false;
+    const cwd = this.sessionMeta.get(sessionId)?.cwd;
+    if (!cwd || !this.hasSession(sessionId)) throw new Error('ACP session is no longer active.');
+    await this.queueSessionLoad({ sessionId, cwd, mcpServers }, 'refreshMcp');
+    return true;
+  }
+
+  private async queueSessionLoad(options: AcpLoadSessionOptions, kind: SessionLoadKind): Promise<AcpLoadedSessionResult> {
     const { sessionId } = options;
     // A history replay and a resume can carry different MCP declarations for the same session.
     const previous = this.activeLoads.get(sessionId);
-    const load = () => this.restoreSession(options, resume);
+    const load = () => this.restoreSession(options, kind);
     const pending = previous ? previous.then(load, load) : Promise.resolve().then(load);
     this.activeLoads.set(sessionId, pending);
     try {
@@ -1245,10 +1282,11 @@ export class StdioAcpClient implements AcpDriver {
     }
   }
 
-  private async restoreSession(options: AcpLoadSessionOptions, resume: boolean): Promise<AcpLoadedSessionResult> {
+  private async restoreSession(options: AcpLoadSessionOptions, kind: SessionLoadKind): Promise<AcpLoadedSessionResult> {
     const { sessionId } = options;
     while (this.queuedReload) await this.waitForReload();
-    if (resume && this.hasSession(sessionId)) {
+    if (kind === 'refreshMcp' && !this.hasSession(sessionId)) throw new Error('ACP session is no longer active.');
+    if (kind === 'resume' && this.hasSession(sessionId)) {
       this.updateSessionMeta(sessionId, this.sessionMeta.get(sessionId)?.cwd ?? path.resolve(options.cwd), options);
       const modes = this.sessionModes.get(sessionId);
       return {
@@ -1269,12 +1307,15 @@ export class StdioAcpClient implements AcpDriver {
       if (options.closeAfterReplay && wasAlreadyLive) {
         throw new Error('Cannot replay a live ACP session');
       }
-      const method = resume && this.capabilities.resumeSession ? 'session/resume' : 'session/load';
+      const method = kind !== 'replay' && this.capabilities.resumeSession ? 'session/resume' : 'session/load';
       const notifications: SessionNotification[] = [];
       if (method === 'session/load') this.replayingSessions.set(sessionId, notifications);
       if (!wasAlreadyLive) this.updateSessionMeta(sessionId, cwd, options);
       const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
-      const response = await connection.agent.request(method, { sessionId, cwd, mcpServers }, requestOptions);
+      const response = await connection.agent.request(method, {
+        sessionId, cwd, mcpServers,
+        ...(kind === 'refreshMcp' ? { _meta: { 'susuro/refreshMcp': true } } : {}),
+      }, requestOptions);
       const configOptions = response?.configOptions ?? [];
       const modes = response?.modes ?? undefined;
 
@@ -1439,7 +1480,7 @@ export class StdioAcpClient implements AcpDriver {
   async promptSession(
     sessionId: string,
     text: string,
-    callbacks?: AcpPromptCallbacks,
+    options?: AcpPromptOptions,
     signal?: AbortSignal,
     images?: readonly AcpPromptImage[],
     explicitTurnId?: string,
@@ -1460,7 +1501,7 @@ export class StdioAcpClient implements AcpDriver {
       startedAt,
       chunks: [],
       toolCalls: new Map(),
-      callbacks,
+      callbacks: options,
     };
     this.activeOperations += 1;
     this.turns.set(sessionId, tracker);
@@ -1478,7 +1519,9 @@ export class StdioAcpClient implements AcpDriver {
     });
 
     try {
-      const prompt: ContentBlock[] = [{ type: 'text', text }];
+      const instructions = options?.turnInstructions;
+      const legacy = [meta?.legacySystemPrompt, !this.supportsChatExtension && instructions].filter(Boolean);
+      const prompt: ContentBlock[] = [{ type: 'text', text: legacy.length ? [...legacy, text].join('\n\n') : text }];
       if (images && images.length > 0) {
         for (const img of images) {
           prompt.push({ type: 'image', data: img.data, mimeType: img.mimeType });
@@ -1489,9 +1532,11 @@ export class StdioAcpClient implements AcpDriver {
         {
           sessionId,
           prompt,
+          ...(instructions && this.supportsChatExtension ? { _meta: { 'susuro/turnInstructions': instructions } } : {}),
         },
         { cancellationSignal: promptSignal, stopWaitingOnCancel: true },
       );
+      if (meta) meta.legacySystemPrompt = undefined;
       const outputText = tracker.chunks.join('').trim();
       this.emitObserved({
         kind: 'prompt_finished',

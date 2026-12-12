@@ -60,7 +60,8 @@ lines.on('line', line => {
         break;
       }
       send({ method: 'session/update', params: { sessionId: params.sessionId, update: {
-        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: state.model + ':' + state.effort },
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text',
+          text: process.argv.includes('--echo') ? params.prompt[0].text : state.model + ':' + state.effort },
       } } });
       respond({ stopReason: 'end_turn' });
       break;
@@ -77,6 +78,28 @@ lines.on('line', line => {
   }
 });
 `;
+
+test('legacy custom ACP sends fixed text only once and keeps it outside the observed user prompt', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-acp-text-'));
+  const filename = path.join(dir, 'agent.mjs');
+  await writeFile(filename, fakeAgent);
+  const base = readAppConfig(testEnv, path.join(dir, 'missing.toml')).acp;
+  const client = new StdioAcpClient({ ...base, preset: 'custom', command: process.execPath, cwd: dir, args: [filename, '--echo'] });
+  const observed: string[] = [];
+  client.addObserver(event => { if (event.kind === 'prompt_started') observed.push(event.text); });
+  try {
+    const { sessionId } = await client.createSession({ scopeId: '42', systemPrompt: '固定配置' });
+    const first = await client.promptSession(sessionId, '提问', { turnInstructions: '普通' });
+    const second = await client.promptSession(sessionId, '追问', { turnInstructions: '管理员' });
+    assert.equal(first.outputText, '固定配置\n\n普通\n\n提问');
+    assert.equal(second.outputText, '管理员\n\n追问');
+    assert.deepEqual(observed, ['提问', '追问']);
+    assert.equal(await client.refreshSessionTools(sessionId, []), false);
+  } finally {
+    await client.stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('ACP isolates per-session model and effort and defers Provider restart until the active turn settles', { timeout: 20_000 }, async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-acp-'));
@@ -130,6 +153,7 @@ test('ConversationLoop creates a new session after a group override change or AC
   const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-acp-group-'));
   const cfg = readAppConfig(testEnv, path.join(dir, 'missing.toml'));
   let overrides: Partial<Pick<AcpConfig, 'model' | 'reasoningEffort'>> = { model: 'group-a', reasoningEffort: 'high' };
+  let systemPrompt = '初始会话设定';
   const created: AcpSessionCreateOptions[] = [];
   const closed: string[] = [];
   const live = new Set<string>();
@@ -148,6 +172,7 @@ test('ConversationLoop creates a new session after a group override change or AC
   };
   const loop = new ConversationLoop('42', 1, acp, cfg.bridge, async () => undefined, {
     getSessionModelOverrides: () => overrides,
+    getSystemPrompt: () => systemPrompt,
   });
   const inbound: QQInbound = {
     kind: 'message', groupId: '42', userId: 2, botId: 1, segments: [], text: 'ping', directText: 'ping',
@@ -174,6 +199,14 @@ test('ConversationLoop creates a new session after a group override change or AC
     await loop.drain();
     assert.deepEqual(closed, ['1', '2']);
     assert.equal(created[2]?.model, 'group-b');
+    assert.match(created[2]?.systemPrompt ?? '', /初始会话设定/u);
+
+    systemPrompt = '热更新的会话设定';
+    loop.enqueueInbound(inbound);
+    await loop.drain();
+    assert.deepEqual(closed, ['1', '2', '3']);
+    assert.match(created[3]?.systemPrompt ?? '', /热更新的会话设定/u);
+    assert.doesNotMatch(created[3]?.systemPrompt ?? '', /初始会话设定/u);
   } finally {
     await loop.stop();
     await rm(dir, { recursive: true, force: true });

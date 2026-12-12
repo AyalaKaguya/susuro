@@ -98,7 +98,10 @@ test('opaque handles persist across restart and ACP prompt sections, old workspa
     assert.equal(workspace.workspaceDir, duplicate.workspaceDir);
     assert.equal(await readFile(path.join(workspace.workspaceDir, 'notes.txt'), 'utf8'), 'retained');
     await assert.rejects(stat(old), { code: 'ENOENT' });
-    assert.equal((await stat(path.join(rootDir, '.scope-salt'))).mode & 0o777, 0o600);
+    const salt = await stat(path.join(rootDir, '.scope-salt'));
+    assert.equal(salt.size, 32);
+    // Windows stat only models the read-only attribute, not POSIX owner/group access.
+    if (process.platform !== 'win32') assert.equal(salt.mode & 0o777, 0o600);
     assert.equal(toSafeScopeKey(scope), `group_${scope}`);
     assertHidden(workspace.workspaceDir);
     assertHidden((await workspaces.ensureWorkspace(`private:${first}`)).workspaceDir);
@@ -110,13 +113,14 @@ test('opaque handles persist across restart and ACP prompt sections, old workspa
     context.appendUser({ ...inbound, userId: Number(second), messageId: msgB, replyToMsgId: undefined }, `何言(${second})`);
     context.appendUser(inbound, `QQ:${first}`);
     const { prompt } = context.formatInboundPrompt(inbound, {
-      includeSystem: true, fullSnapshot: true, persona: dirtyText, groupPrompt: dirtyText, awarenessSection: dirtyText,
+      fullSnapshot: true, groupPrompt: dirtyText, awarenessSection: dirtyText,
       memorySection: `何言(${second}) ${dirtyText}`, speakerLabel: `QQ:${first}`,
       audioContext: [{ transcript: dirtyText }], imageContext: [{ description: dirtyText }],
     });
+    assertHidden(context.formatSystemPrompt(dirtyText));
     assertHidden(prompt);
     assert.ok(prompt.includes(numbers));
-    assertHidden(context.formatAsyncContinuation({ taskId: 'T1', outputText: dirtyText, triggerInbound: inbound, toolCalls: [], missedSinceDetach: [] }, true));
+    assertHidden(context.formatAsyncContinuation({ taskId: 'T1', outputText: dirtyText, triggerInbound: inbound, toolCalls: [], missedSinceDetach: [] }));
 
     const shortMessageRef = mapper.toMsgRef('-7');
     assert.equal(mapper.resolveMessageId(shortMessageRef), '-7');

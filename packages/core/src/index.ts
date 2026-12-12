@@ -37,6 +37,7 @@ export {
   type DlpAction,
   withAcpModelSettings,
 } from './config.js';
+export { SUSURO_IDENTITY } from './infra/config/schema.js';
 export { OneBotClient, ONEBOT_GROUP_FILE_LIST_TIMEOUT_MS } from './onebot/client.js';
 export { GroupFilePageError, GroupFilePageInputError, MAX_GROUP_FILE_PAGE_SIZE } from './onebot/group-files.js';
 export type {
@@ -87,6 +88,7 @@ export type {
   AcpPermissionEvaluator,
   AcpPromptCallbacks,
   AcpPromptImage,
+  AcpPromptOptions,
   AcpPromptResult,
   AcpSessionCreateOptions,
   AcpSessionHandle,

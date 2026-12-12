@@ -76,6 +76,8 @@ class MockOneBot extends EventEmitter {
 }
 
 test('AcpBridge reuses asynchronous audio for spoken wake, context and scoped MCP tools', async () => {
+  let finishAudioTurn!: () => void;
+  const audioTurn = new Promise<void>(resolve => { finishAudioTurn = resolve; });
   const baseDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-audio-'));
   const configPath = path.join(baseDir, 'susuro.toml');
   let bridge: AcpBridge | undefined;
@@ -107,6 +109,7 @@ test('AcpBridge reuses asynchronous audio for spoken wake, context and scoped MC
       },
       async promptSession(_id, text) {
         prompts.push(text);
+        await audioTurn;
         return { outputText: 'NO_REPLY', stopReason: 'end_turn', toolCalls: [] };
       },
       async cancelSession() {},
@@ -175,6 +178,7 @@ test('AcpBridge reuses asynchronous audio for spoken wake, context and scoped MC
     const denied = await tool('get_chat_audio', { msg_ref: clipRef });
     assert.match(JSON.stringify(denied.body), /"isError":true/u);
   } finally {
+    finishAudioTurn();
     await bridge?.stop();
     await permission?.audit.flush();
     await rm(baseDir, { recursive: true, force: true });
@@ -229,6 +233,8 @@ test('video download is explicit and analysis takes any local video in the conve
   let mcp: NonNullable<AcpSessionCreateOptions['mcpServers']>[number] | undefined;
   let resolvePrompt!: (text: string) => void;
   const capturedPrompt = new Promise<string>(resolve => { resolvePrompt = resolve; });
+  let finishVideoTurn!: () => void;
+  const videoTurn = new Promise<void>(resolve => { finishVideoTurn = resolve; });
   const bridge = new AcpBridge(cfg, onebot as unknown as OneBotClient, {
     async createSession(options) {
       mcp = options?.mcpServers?.[0];
@@ -236,6 +242,7 @@ test('video download is explicit and analysis takes any local video in the conve
     },
     async promptSession(_id, text) {
       resolvePrompt(text);
+      await videoTurn;
       return { outputText: 'NO_REPLY', stopReason: 'end_turn', toolCalls: [] };
     },
     async cancelSession() {},
@@ -332,6 +339,7 @@ test('video download is explicit and analysis takes any local video in the conve
     bridge.chatMcp.unregisterSession(token);
     bridge.chatMcp.unregisterSession(foreign);
   } finally {
+    finishVideoTurn();
     await bridge.stop();
     await permission.audit.flush();
     await rm(baseDir, { recursive: true, force: true });
@@ -806,11 +814,9 @@ test('OpaqueIdMapper and ContextBuffer eliminate raw QQ, group, and message IDs 
   };
 
   const { prompt } = buf.formatInboundPrompt(inboundTrigger, {
-    includeSystem: true,
     fullSnapshot: true,
     awarenessSection: '群聊: 测试群 (100000001)\n近期发言成员: Alice(QQ:20001)',
     speakerLabel: 'Bob',
-    roleName: 'member',
     assetRefs: ['a1'],
   });
 
@@ -1143,7 +1149,7 @@ test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, f
     }
 
     assert.ifError(promptError);
-    assert.match(createdSessionOpts?.cwd ?? '', /s_[a-f0-9]{12}\/workspace$/u);
+    assert.match(createdSessionOpts?.cwd ?? '', /s_[a-f0-9]{12}[\\/]workspace$/u);
     assert.equal(onebot.sent.length, 3);
 
     // Verify 1: send_group_msg with reply + at + text + face + image(base64://)
@@ -2085,7 +2091,7 @@ test('user-requested reminders use scoped tools and due sessions can only delive
   } finally { await server.stop(); }
 });
 
-test('AcpBridge isolates group admin injection without polluting member primarySession and executes 5 admin tools cleanly', async () => {
+test('AcpBridge shares one group thread, refreshes five admin tools and revokes them on downgrade', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-admin-inject-'));
   let bridge: AcpBridge | undefined;
   let perm: PermissionEngine | undefined;
@@ -2145,6 +2151,9 @@ executor = "node-permission"
     const promptSessions: Array<{ sessionId: string; text: string }> = [];
     const closedSessions: string[] = [];
     const memberReminderId = 'task-member-1';
+    const modes: string[] = [];
+    const actorIds: Array<number | undefined> = [];
+    const retiredHeaders: Array<Record<string, string>> = [];
     let canceledByAdmin = false;
     let testErr: unknown;
 
@@ -2161,7 +2170,18 @@ executor = "node-permission"
         }
         return { sessionId };
       },
-      async promptSession(sessionId: string, text: string): Promise<AcpPromptResult> {
+      async setSessionMode(sessionId, mode) { modes.push(sessionId + '/' + mode); },
+      setSessionActor(_sessionId, actor) { actorIds.push(actor?.userId); },
+      async refreshSessionTools(sessionId, servers) {
+        const old = sessionMcp.get(sessionId)!;
+        retiredHeaders.push(old.headers);
+        sessionMcp.set(sessionId, {
+          url: servers[0]!.url,
+          headers: Object.fromEntries(servers[0]!.headers.map(h => [h.name, h.value])),
+        });
+        return true;
+      },
+      async promptSession(sessionId, text, options): Promise<AcpPromptResult> {
         promptSessions.push({ sessionId, text });
         const mcp = sessionMcp.get(sessionId)!;
         const call = async (method: string, params: Record<string, unknown> = {}) => {
@@ -2169,13 +2189,15 @@ executor = "node-permission"
           return res.body.result as { tools?: Array<{ name: string }>; isError?: boolean; content: Array<{ text: string }> };
         };
         try {
+          const instructions = options?.turnInstructions ?? '';
+          assert.doesNotMatch(text, /\[管理员权限已注入\]|【自我认知】|\[本轮权限|信任级别|exec_command/u);
           const listed = (await call('tools/list')).tools?.map(t => t.name) ?? [];
           if (promptSessions.length === 1) {
             // Turn 1 (member): no admin tools visible, calling one is rejected
             assert.equal(listed.includes('exec_sandbox_command'), false);
             assert.equal(listed.includes('get_runtime_status'), false);
             assert.equal(listed.includes('manage_group_mode'), false);
-            assert.equal(text.includes('[管理员权限已注入]'), false);
+            assert.match(instructions, /高权限对话：否/u);
             const denied = await call('tools/call', { name: 'get_runtime_status', arguments: {} });
             assert.equal(denied.isError, true);
             const sendRes = await call('tools/call', {
@@ -2184,10 +2206,8 @@ executor = "node-permission"
             });
             assert.equal(sendRes.isError, false);
           } else if (promptSessions.length === 2) {
-            // Turn 2 (admin in group): isolated session with admin guidance & all 5 admin tools
-            assert.ok(text.includes('[管理员权限已注入]'));
-            assert.ok(text.includes('exec_command'));
-            assert.ok(text.includes('outbox/'));
+            assert.match(instructions, /高权限对话：是[\s\S]*已授权原生命令 exec_command/u);
+            assert.match(text, /普通群友发消息/u);
             for (const toolName of [
               'exec_sandbox_command',
               'get_runtime_status',
@@ -2255,9 +2275,11 @@ executor = "node-permission"
             assert.equal(recallRes.isError, false);
             assert.equal((JSON.parse(recallRes.content[0]!.text) as { recalled: boolean }).recalled, true);
           } else {
-            // Turn 3 (subsequent member turn): still reuses sess-1 without admin tools!
+            // The next member can continue the discussion but cannot perform an admin action.
             assert.equal(listed.includes('exec_sandbox_command'), false);
-            assert.equal(text.includes('[管理员权限已注入]'), false);
+            assert.match(instructions, /高权限对话：否[\s\S]*禁止原生命令/u);
+            assert.match(text, /管理员执行运维命令/u);
+            assert.equal((await call('tools/call', { name: 'get_runtime_status', arguments: {} })).isError, true);
           }
         } catch (err) {
           testErr = err;
@@ -2324,14 +2346,22 @@ executor = "node-permission"
 
     assert.ifError(testErr);
     assert.equal(promptSessions.length, 3);
-    assert.equal(promptSessions[0]?.sessionId, 'sess-1');
-    assert.equal(promptSessions[1]?.sessionId, 'sess-2');
-    assert.equal(promptSessions[2]?.sessionId, 'sess-1');
-    assert.equal(sessionCreateOpts.get('sess-1')?.initialMode, undefined);
-    assert.equal(sessionCreateOpts.get('sess-2')?.initialMode, 'agent-full-access');
+    assert.deepEqual(promptSessions.map(p => p.sessionId), ['sess-1', 'sess-1', 'sess-1']);
+    assert.equal(sessionCreateOpts.size, 1);
+    assert.equal(sessionCreateOpts.get('sess-1')?.initialMode, 'read-only');
+    assert.match(sessionCreateOpts.get('sess-1')?.systemPrompt ?? '', /只发三个字「苏苏洛」/u);
     assert.ok(sessionCreateOpts.get('sess-1')?.cwd);
-    assert.equal(sessionCreateOpts.get('sess-1')?.cwd, sessionCreateOpts.get('sess-2')?.cwd);
-    assert.ok(closedSessions.includes('sess-2'));
+    assert.deepEqual(modes, ['sess-1/agent-full-access', 'sess-1/read-only']);
+    assert.deepEqual(actorIds, [20001, undefined, 100000004, undefined, 20002, undefined]);
+    assert.deepEqual(closedSessions, []);
+    assert.equal(retiredHeaders.length, 2);
+    const active = sessionMcp.get('sess-1')!;
+    for (const headers of retiredHeaders) {
+      const retired = await callMcpHttp(active.url, headers, 'tools/list', {}, bridge.chatMcp);
+      assert.equal(retired.status, 401);
+    }
+    const idle = await callMcpHttp(active.url, active.headers, 'tools/call', { name: 'get_runtime_status' }, bridge.chatMcp);
+    assert.match(JSON.stringify(idle.body), /当前对话轮次已结束或尚未开始/u);
     assert.equal(onebot.sent.some(s => s.action.action === 'delete_msg'), true);
   } finally {
     await bridge?.stop();

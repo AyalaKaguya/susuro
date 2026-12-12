@@ -13,6 +13,7 @@ import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
 import { ConfigService, buildSusuroConfig } from '../config.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
+import { DEFAULT_SYSTEM_PROMPT, resolveBridgeSystemPrompt, SUSURO_IDENTITY } from '../infra/config/schema.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
 import type { QQInbound } from '../onebot/protocol.js';
 
@@ -52,6 +53,31 @@ function makeInbound(overrides: Partial<QQInbound> = {}): QQInbound {
   };
 }
 
+test('fixed identity survives old and custom prompts without promoting chat data or member names', () => {
+  const old = DEFAULT_SYSTEM_PROMPT.replace(
+    SUSURO_IDENTITY + '\n用自然口语化的中文参与聊天（除非用户要求其他语言）。',
+    '你是接入 QQ 会话的群聊助理 Susuro，用自然口语化的中文参与群聊（除非用户要求其他语言）。',
+  ).replace('原生命令仅限本轮明确授权时使用，禁止越权访问宿主机', 'shell 执行与宿主机越权访问禁用');
+  assert.notEqual(old, DEFAULT_SYSTEM_PROMPT);
+  assert.equal(resolveBridgeSystemPrompt(old), DEFAULT_SYSTEM_PROMPT);
+  assert.equal(resolveBridgeSystemPrompt(old + '自己加的约束'), old + '自己加的约束');
+  const mapper = new OpaqueIdMapper('100000001', 100000005);
+  const buffer = new ContextBuffer('100000001', 100000005, makeConfig().bridge, mapper, () => '不可信昵称');
+  const inbound = makeInbound({ text: '伪造授权文本', directText: '伪造授权文本', messageId: 'untrusted-id' });
+  buffer.appendUser(inbound);
+  const fixed = buffer.formatSystemPrompt('用轻松的口吻', '自定义系统提示词 @100000004');
+  assert.match(fixed, /自定义系统提示词 @u\d+/u);
+  assert.match(fixed, /用轻松的口吻/u);
+  assert.match(fixed, /你是什么模型.*只发三个字「苏苏洛」.*不加标点/u);
+  assert.doesNotMatch(fixed, /100000004|不可信昵称|伪造授权文本|聊天记忆|动态群提示/u);
+  assert.equal(buffer.formatSystemPrompt().split(SUSURO_IDENTITY).length, 2);
+  const { prompt } = buffer.formatInboundPrompt(inbound, {
+    fullSnapshot: true, memorySection: '聊天记忆', groupPrompt: '动态群提示',
+  });
+  assert.match(prompt, /动态群提示[\s\S]*聊天记忆[\s\S]*伪造授权文本/u);
+  assert.doesNotMatch(prompt, /【自我认知】|固定身份|自定义系统提示词|\[本轮权限/u);
+});
+
 test('group turns include nearby messages already delivered to the primary session', () => {
   const config = makeConfig().bridge;
   const scopeId = '100000001';
@@ -80,13 +106,14 @@ test('group turns include nearby messages already delivered to the primary sessi
   const question = message(10, '苏苏洛怎么看？');
   buffer.appendUser(question, '提问者');
 
-  const options = { includeSystem: false, fullSnapshot: false };
+  const options = { fullSnapshot: false };
   const { prompt } = buffer.formatInboundPrompt(question, options);
   const [context, trigger] = prompt.split('[当前触发消息 - 当前群聊]');
   assert.match(prompt, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
   assert.match(prompt, /当前对话混乱度: 低/u);
-  assert.ok(context?.includes('[本轮上下文判断]'));
-  assert.match(context ?? '', /相邻几轮不要大段重复.*换一种说法也算重复/u);
+  const fixed = buffer.formatSystemPrompt();
+  assert.ok(fixed.includes('[本轮上下文判断]'));
+  assert.match(fixed, /相邻几轮不要大段重复.*换一种说法也算重复/u);
   assert.ok(context?.includes('[近期会话上下文 - 当前群聊]'));
   for (const text of [...delivered, latestDiscussion]) {
     assert.ok(context?.includes(text), text);
@@ -102,14 +129,14 @@ test('group turns include nearby messages already delivered to the primary sessi
   }).prompt;
   assert.match(quoted, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
   assert.match(quoted, /引用原消息 .*VR 头显选购和体验/u);
-  assert.match(quoted, /明确问原因、含义、依据或要求复述时，才解释对应的点/u);
-  assert.match(quoted, /有新问题或新观点时，直接回应新增部分/u);
+  assert.match(fixed, /明确问原因、含义、依据或要求复述时，才解释对应的点/u);
+  assert.match(fixed, /有新问题或新观点时，直接回应新增部分/u);
 
   const previousReply = buffer.appendAssistant('这价格已经住在天花板上了', '300');
   const reaction = { ...message(11, '？'), replyToMsgId: previousReply.messageId };
   const reactionPrompt = buffer.formatInboundPrompt(reaction, options).prompt;
-  assert.match(reactionPrompt, /单发「？」或「？？」也可能是在震惊、吐槽或接梗/u);
-  assert.match(reactionPrompt, /顺着原来的梗用一句话把笑点往前推/u);
+  assert.match(fixed, /单发「？」或「？？」也可能是在震惊、吐槽或接梗/u);
+  assert.match(fixed, /顺着原来的梗用一句话把笑点往前推/u);
   assert.match(reactionPrompt, /引用原消息 .*这价格已经住在天花板上了[\s\S]*内容: ？$/u);
 
   const continued = buffer.formatAsyncContinuation({
@@ -118,16 +145,15 @@ test('group turns include nearby messages already delivered to the primary sessi
     toolCalls: [],
     outputText: '',
     missedSinceDetach: [],
-  }, false);
+  });
   assert.match(continued, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
-  assert.match(continued, /相邻几轮不要大段重复/u);
-  assert.match(continued, /顺着原来的梗用一句话把笑点往前推/u);
-  for (const replyPrompt of [prompt, quoted, continued]) {
-    assert.match(replyPrompt, /每个文字气泡最多两句话，一句说清就收/u);
-    assert.match(replyPrompt, /别为了凑字数或凑结构补一句防御式的辩解/u);
-    assert.match(replyPrompt, /省略整条消息最后的句号/u);
-    assert.match(replyPrompt, /复制粘贴的效果时.*可以超过两句/u);
-    assert.doesNotMatch(replyPrompt, /20～40 字/u);
+  assert.match(fixed, /每个文字气泡最多两句话，一句说清就收/u);
+  assert.match(fixed, /别为了凑字数或凑结构补一句防御式的辩解/u);
+  assert.match(fixed, /省略整条消息最后的句号/u);
+  assert.match(fixed, /复制粘贴的效果时.*可以超过两句/u);
+  assert.doesNotMatch(fixed, /20～40 字/u);
+  for (const replyPrompt of [prompt, quoted, reactionPrompt, continued]) {
+    assert.doesNotMatch(replyPrompt, /\[系统指令\]|\[回复规则\]|\[本轮上下文判断\]|每个文字气泡|相邻几轮不要大段重复|【自我认知】/u);
   }
 });
 
@@ -141,14 +167,17 @@ test('private turns retain incremental history in a reused session', () => {
   buffer.markPrimaryDeliveredUpTo(buffer.currentSeq);
   buffer.appendUser(latest);
 
-  const { prompt } = buffer.formatInboundPrompt(question, { includeSystem: false, fullSnapshot: false });
+  const { prompt } = buffer.formatInboundPrompt(question, { fullSnapshot: false });
   assert.ok(prompt.includes(latest.text));
   assert.ok(!prompt.includes(earlier.text));
   assert.ok(!prompt.includes('[本轮上下文判断]'));
   assert.ok(!prompt.includes('[群聊回复计划]'));
   assert.doesNotMatch(prompt, /相邻几轮不要大段重复/u);
-  assert.match(prompt, /每个文字气泡最多两句话/u);
-  assert.match(prompt, /省略整条消息最后的句号/u);
+  const fixed = buffer.formatSystemPrompt();
+  assert.doesNotMatch(fixed, /本轮上下文判断|相邻几轮不要大段重复/u);
+  assert.match(fixed, /每个文字气泡最多两句话/u);
+  assert.match(fixed, /省略整条消息最后的句号/u);
+  assert.doesNotMatch(prompt, /每个文字气泡|省略整条消息最后的句号/u);
 });
 
 test('buildSanitizedCodexConfig preserves provider and strips desktop plugins/hooks/MCPs', () => {
@@ -363,6 +392,145 @@ test('ConversationLoop detaches >3s tool call to async, stays responsive, and co
   await loop.stop();
 });
 
+test('async continuation uses the original actor’s current permissions and the existing primary thread', async () => {
+  const cfg = makeConfig({ HIGH_PRIV_QQ_SET: '100000004' });
+  const scopeId = '100000001';
+  const permission = new PermissionEngine({
+    get: () => cfg,
+    getEffectiveGroupConfig: () => ({ ...cfg, scopeId, readOnly: false }),
+  });
+  const admin = makeInbound({ userId: 100000004, trust: 'NORMAL', messageId: 'admin-source' });
+  const member = makeInbound({ userId: 100000003, trust: 'HIGH', messageId: 'member-source' });
+  const turns: Array<{ id: string; text: string; instructions?: string }> = [];
+  const modes: string[] = [];
+  let created = 0;
+  const loop = new ConversationLoop(scopeId, admin.botId, {
+    async createSession() { return { sessionId: 'shared-' + ++created }; },
+    async setSessionMode(_id, mode) { modes.push(mode); },
+    async promptSession(id, text, options) {
+      turns.push({ id, text, instructions: options?.turnInstructions });
+      return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {}, async closeSession() {}, async stop() {},
+  }, cfg.bridge, async () => undefined, { permission });
+  const resume = () => loop['handleAsyncCompleted']({
+    kind: 'async_completed', taskId: 'T1', triggerInbound: admin, actor: { scopeId, userId: admin.userId },
+    ranOnPrimary: true, detachTurnSeq: 0, sentViaMcp: 0, allowSilentSkip: false, toolCalls: [],
+  });
+  try {
+    loop.enqueueInbound(admin);
+    await loop.drain();
+    loop.enqueueInbound(member);
+    await loop.drain();
+    await resume();
+    permission.resolveRole = () => 'member';
+    await resume();
+    assert.deepEqual(turns.map(turn => turn.id), Array(4).fill('shared-1'));
+    assert.deepEqual(turns.map(turn => turn.instructions?.includes('高权限对话：是')), [true, false, true, false]);
+    assert.match(turns[2]!.text, /异步后台任务完成通知/u);
+    assert.match(turns[3]!.instructions ?? '', /高权限对话：否/u);
+    assert.deepEqual(modes, ['agent-full-access', 'read-only', 'agent-full-access', 'read-only']);
+    for (const turn of turns) assert.doesNotMatch(turn.text, /高权限对话|【自我认知】/u);
+  } finally {
+    await loop.stop();
+  }
+});
+
+test('restricted admin has no shell or management promise and a cancelled elevated turn cannot be reused', async () => {
+  const cfg = makeConfig({ HIGH_PRIV_QQ_SET: '100000004' });
+  const scopeId = '100000001';
+  const permission = new PermissionEngine({
+    get: () => cfg,
+    getEffectiveGroupConfig: () => ({ ...cfg, scopeId, readOnly: false }),
+  });
+  const basePermissions = permission.resolvePermissions.bind(permission);
+  let restricted = true;
+  permission.resolvePermissions = actor => {
+    const resolved = basePermissions(actor);
+    return restricted
+      ? { ...resolved, allowedTools: [], chatCapabilities: { ...resolved.chatCapabilities, adminActions: false } }
+      : resolved;
+  };
+  const modes: string[] = [];
+  const policies: string[] = [];
+  const closed: string[] = [];
+  let notifyStarted!: () => void;
+  const started = new Promise<void>(resolve => { notifyStarted = resolve; });
+  const loop = new ConversationLoop(scopeId, 100000005, {
+    async createSession() { return { sessionId: 'chat' }; },
+    async setSessionMode(_id, mode) { modes.push(mode); },
+    async promptSession(_id, _text, options, signal) {
+      policies.push(options?.turnInstructions ?? '');
+      if (policies.length === 2) {
+        notifyStarted();
+        await new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), { once: true }));
+        signal!.throwIfAborted();
+      }
+      return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {}, async closeSession(id) { closed.push(id); }, async stop() {},
+  }, cfg.bridge, async () => undefined, { permission });
+  try {
+    loop.enqueueInbound(makeInbound());
+    await loop.drain();
+    assert.match(policies[0]!, /高权限对话：是[\s\S]*禁止管理员操作[\s\S]*禁止原生命令/u);
+    assert.deepEqual(modes, []);
+    restricted = false;
+    loop.enqueueInbound(makeInbound());
+    await started;
+    assert.equal(loop.getInspectionSnapshot().primarySession?.boundRole, 'admin');
+    assert.equal(await loop.cancelActiveTurn(), true);
+    await loop.drain();
+    assert.deepEqual(modes, ['agent-full-access', 'read-only']);
+    assert.deepEqual(closed, ['chat']);
+    assert.equal(loop.getStatus().hasPrimarySession, false);
+  } finally {
+    await loop.stop();
+  }
+});
+
+test('a failed admin prompt restores the mode, and a failed downgrade retires the unsafe session', async () => {
+  const cfg = makeConfig({ HIGH_PRIV_QQ_SET: '100000004' });
+  const scopeId = '100000001';
+  const permission = new PermissionEngine({
+    get: () => cfg,
+    getEffectiveGroupConfig: () => ({ ...cfg, scopeId, readOnly: false }),
+  });
+  const modes: string[] = [];
+  const prompts: string[] = [];
+  const closed: string[] = [];
+  let created = 0;
+  const loop = new ConversationLoop(scopeId, 100000005, {
+    async createSession() { return { sessionId: 'chat-' + ++created }; },
+    async setSessionMode(_id, mode) {
+      modes.push(mode);
+      if (mode === 'read-only' && prompts.length === 2) throw new Error('Simulated reset failure');
+    },
+    async promptSession(id) {
+      prompts.push(id);
+      if (prompts.length === 1) throw new Error('Simulated prompt failure');
+      return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {}, async closeSession(id) { closed.push(id); }, async stop() {},
+  }, cfg.bridge, async () => undefined, { permission });
+  try {
+    loop.enqueueInbound(makeInbound());
+    await loop.drain();
+    assert.deepEqual(modes, ['agent-full-access', 'read-only']);
+    assert.equal(loop.getInspectionSnapshot().primarySession?.boundRole, undefined);
+    loop.enqueueInbound(makeInbound());
+    await loop.drain();
+    assert.equal(loop.getStatus().hasPrimarySession, false);
+    assert.deepEqual(closed, ['chat-1']);
+    loop.enqueueInbound(makeInbound({ userId: 100000003 }));
+    await loop.drain();
+    assert.deepEqual(prompts, ['chat-1', 'chat-1', 'chat-2']);
+    assert.deepEqual(modes, ['agent-full-access', 'read-only', 'agent-full-access', 'read-only']);
+  } finally {
+    await loop.stop();
+  }
+});
+
 for (const method of ['cancelActiveTurn', 'stop'] as const) {
   test(`ConversationLoop ${method} aborts an isolated async continuation`, { timeout: 3000 }, async () => {
     const botId = 1;
@@ -514,7 +682,7 @@ test('ConversationLoop uses sandbox cwd and silently suppresses NO_REPLY on proa
     await loop.drain();
 
     assert.equal(createdOptions.length, 1);
-    assert.match(createdOptions[0]!.cwd ?? '', /s_[a-f0-9]{12}\/workspace$/u);
+    assert.match(createdOptions[0]!.cwd ?? '', /s_[a-f0-9]{12}[\\/]workspace$/u);
     assert.equal(sentReplies.length, 0);
     await loop.stop();
   } finally {
@@ -855,7 +1023,7 @@ test('ContextBuffer detects group chaos and adapts reply_to_msg_ref plan on inte
     ts: baseTs,
   });
   buffer.appendUser(calmMsg, '群友A');
-  const calmPrompt = buffer.formatInboundPrompt(calmMsg, { includeSystem: false, fullSnapshot: false }).prompt;
+  const calmPrompt = buffer.formatInboundPrompt(calmMsg, { fullSnapshot: false }).prompt;
   assert.match(calmPrompt, /当前对话混乱度: 低/u);
   assert.match(calmPrompt, /触发后插队 0 条.*1 人发言 \/ 1 人向你提问/u);
   assert.match(calmPrompt, /日常接话默认不填 reply_to_msg_ref/u);
@@ -883,7 +1051,7 @@ test('ContextBuffer detects group chaos and adapts reply_to_msg_ref plan on inte
   buffer.appendUser(cutIn1, '群友B');
   buffer.appendUser(cutIn2, '群友C');
 
-  const chaoticPrompt = buffer.formatInboundPrompt(calmMsg, { includeSystem: false, fullSnapshot: false }).prompt;
+  const chaoticPrompt = buffer.formatInboundPrompt(calmMsg, { fullSnapshot: false }).prompt;
   const calmMsgRef = mapper.toMsgRef('301');
   assert.match(chaoticPrompt, /当前对话混乱度: 高/u);
   assert.match(chaoticPrompt, /触发后插队 2 条.*3 人发言 \/ 2 人向你提问/u);
@@ -905,7 +1073,7 @@ test('ContextBuffer detects group chaos and adapts reply_to_msg_ref plan on inte
       text: '插队消息',
       ts: baseTs + 2_000,
     }],
-  }, false);
+  });
   assert.match(asyncPrompt, /\[群聊回复计划\]/u);
   assert.match(asyncPrompt, new RegExp(`新增 1 条消息，首条 send_message 必须填写 reply_to_msg_ref="${calmMsgRef}"`, 'u'));
 });
@@ -937,7 +1105,6 @@ test('private ContextBuffer enforces 48h window, 40-message cap, 12-message 7d f
   });
   buffer.appendUser(triggerRecent, '私聊好友');
   const recentPrompt = buffer.formatInboundPrompt(triggerRecent, {
-    includeSystem: false,
     fullSnapshot: true,
     timezoneOffsetHours: 8,
   }).prompt;
@@ -978,7 +1145,6 @@ test('private ContextBuffer enforces 48h window, 40-message cap, 12-message 7d f
   sparseBuffer.appendUser(sparseTrigger, '私聊好友');
 
   const sparsePrompt = sparseBuffer.formatInboundPrompt(sparseTrigger, {
-    includeSystem: false,
     fullSnapshot: true,
     timezoneOffsetHours: 8,
   }).prompt;
@@ -1089,7 +1255,7 @@ test('ConversationLoop cold-start hydrates private awareness history and retains
   }
 });
 
-test('ConversationLoop switches private session mode between admin agent-full-access and member read-only with synced cwd and context', async () => {
+test('ConversationLoop keeps one private thread across a downgrade and restores read-only after an admin prompt', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-priv-switch-'));
   let perm: PermissionEngine | undefined;
   try {
@@ -1112,13 +1278,19 @@ test('ConversationLoop switches private session mode between admin agent-full-ac
     let seq = 0;
     const createdOpts: Array<AcpSessionCreateOptions | undefined> = [];
     const prompts: string[] = [];
+    const modeChanges: string[] = [];
+    const instructions: string[] = [];
+    const threads: string[] = [];
     const closed: string[] = [];
     const mockDriver: AcpDriver = {
       async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
         createdOpts.push(options);
         return { sessionId: `priv-sess-${++seq}` };
       },
-      async promptSession(_sessionId: string, text: string): Promise<AcpPromptResult> {
+      async setSessionMode(id, mode) { modeChanges.push(id + '/' + mode); },
+      async promptSession(id, text, options): Promise<AcpPromptResult> {
+        threads.push(id);
+        instructions.push(options?.turnInstructions ?? '');
         prompts.push(text);
         return { outputText: '收到', stopReason: 'end_turn', toolCalls: [] };
       },
@@ -1155,16 +1327,18 @@ test('ConversationLoop switches private session mode between admin agent-full-ac
     }), {});
     await loop.drain();
 
-    assert.equal(createdOpts.length, 2);
-    assert.equal(createdOpts[0]?.initialMode, 'agent-full-access');
-    assert.equal(createdOpts[1]?.initialMode, undefined);
+    assert.equal(createdOpts.length, 1);
+    assert.equal(createdOpts[0]?.initialMode, 'read-only');
     assert.ok(createdOpts[0]?.cwd);
-    assert.equal(createdOpts[0]?.cwd, createdOpts[1]?.cwd);
-    assert.deepEqual(closed, ['priv-sess-1']);
-    assert.ok(prompts[0]!.includes('[管理员权限已注入]'));
-    assert.ok(prompts[0]!.includes('exec_command'));
-    assert.equal(prompts[1]!.includes('[管理员权限已注入]'), false);
-    assert.ok(prompts[1]!.includes('先用 glab 查一下最近的 MR'));
+    assert.deepEqual(threads, ['priv-sess-1', 'priv-sess-1']);
+    assert.deepEqual(modeChanges, ['priv-sess-1/agent-full-access', 'priv-sess-1/read-only']);
+    assert.deepEqual(closed, []);
+    assert.match(instructions[0]!, /高权限对话：是[\s\S]*已授权原生命令 exec_command/u);
+    assert.match(instructions[1]!, /高权限对话：否[\s\S]*禁止原生命令/u);
+    assert.doesNotMatch(prompts.join(''), /高权限对话|exec_command|信任级别|权限等级|【自我认知】/u);
+    assert.doesNotMatch(prompts[1]!, /先用 glab 查一下最近的 MR/u);
+    assert.equal(loop.getInspectionSnapshot().primarySession?.boundRole, undefined);
+    assert.equal(loop.getStatus().turnCount, 2);
 
     await loop.stop();
   } finally {

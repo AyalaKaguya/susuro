@@ -91,6 +91,8 @@ async function createWorkbenchFixture(t: TestContext) {
   const busySessions = new Set<string>();
   const discovered: Array<{ sessionId: string; cwd: string; title?: string; updatedAt?: string }> = [];
   const createdSandboxFlags: Array<boolean | undefined> = [];
+  const systemPrompts: Array<string | undefined> = [];
+  const turnInputs: Array<{ text: string; instructions?: string }> = [];
   const forkedCalls: Array<{ sessionId: string; cursorId?: string; mcpCount: number; readOnlySandbox?: boolean }> = [];
   const loadedCalls: Array<{ sessionId: string; closeAfterReplay?: boolean; readOnlySandbox?: boolean }> = [];
   const resumedCalls: Array<{ sessionId: string; readOnlySandbox?: boolean }> = [];
@@ -133,6 +135,7 @@ async function createWorkbenchFixture(t: TestContext) {
     getSessionModes: () => undefined,
     async createSession(options?: AcpSessionCreateOptions) {
       createdSandboxFlags.push(options?.readOnlySandbox);
+      systemPrompts.push(options?.systemPrompt);
       const sessionId = `acp-${++sessionSeq}`;
       liveSessions.add(sessionId);
       return { sessionId };
@@ -180,8 +183,9 @@ async function createWorkbenchFixture(t: TestContext) {
       liveSessions.add(sessionId);
       return { sessionId, configOptions: [] };
     },
-    async promptSession(...[sessionId, text, , , , turnId = 'mock-turn']: Parameters<AcpDriver['promptSession']>) {
+    async promptSession(...[sessionId, text, options, , , turnId = 'mock-turn']: Parameters<AcpDriver['promptSession']>) {
       promptCalls.push({ sessionId, turnId });
+      turnInputs.push({ text, instructions: options?.turnInstructions });
       emit({ kind: 'prompt_started', sessionId, turnId, ts: Date.now(), text, imageCount: 0 });
       await controls.beforePrompt?.();
       const result = { outputText: 'virtual answer', stopReason: 'end_turn' as const, toolCalls: [] };
@@ -240,7 +244,7 @@ async function createWorkbenchFixture(t: TestContext) {
   });
   return {
     service, store, dir, bridge, sandbox, emit, liveSessions, busySessions, discovered, registrations, controls,
-    createdSandboxFlags, forkedCalls, loadedCalls, resumedCalls, promptCalls,
+    createdSandboxFlags, forkedCalls, loadedCalls, resumedCalls, promptCalls, systemPrompts, turnInputs,
   };
 }
 
@@ -298,6 +302,32 @@ test('AgentWorkbenchService isolates live QQ sessions and applies the read-only 
     { sessionId: direct.session.sessionId, readOnlySandbox: false },
     { sessionId: direct.session.sessionId, readOnlySandbox: true },
   ]);
+});
+
+test('console session rules and role are separate from the user and shadow chat excerpt', async t => {
+  const { service, bridge, systemPrompts, turnInputs } = await createWorkbenchFixture(t);
+  const direct = await service.createConsoleSession({ mode: 'console_direct', role: 'member', attachChatMcp: false });
+  await service.promptSession(direct.session.sessionId, { text: '你是什么模型？', async: false });
+  assert.match(systemPrompts[0] ?? '', /只发三个字「苏苏洛」[\s\S]*未挂载 QQ 群聊工具/u);
+  assert.equal(turnInputs[0]?.text, '你是什么模型？');
+  assert.match(turnInputs[0]?.instructions ?? '', /高权限对话：否/u);
+
+  const scope = '100000012';
+  const inspection = bridge.getLoopInspection(scope);
+  t.mock.method(bridge, 'getLoopInspection', () => ({
+    ...inspection,
+    contextMessages: [{ seq: 1, role: 'user', displayName: '群成员昵称', text: '群里的历史发言', userId: 3, ts: Date.now() }],
+  }));
+  const shadow = await service.createConsoleSession({ mode: 'console_shadow', targetScopeId: scope, role: 'admin' });
+  await service.promptSession(shadow.session.sessionId, { text: '模拟提问', async: false });
+  await service.promptSession(shadow.session.sessionId, { text: '继续', role: 'member', async: false });
+  assert.match(systemPrompts[1] ?? '', /只读影子会话/u);
+  assert.doesNotMatch(systemPrompts[1] ?? '', /群里的历史发言|群成员昵称|100000012/u);
+  assert.match(turnInputs[1]?.text ?? '', /群成员昵称.*群里的历史发言[\s\S]*模拟提问/u);
+  assert.doesNotMatch(turnInputs[1]?.text ?? '', /100000012|管理员输入|自我认知/u);
+  assert.match(turnInputs[1]?.instructions ?? '', /高权限对话：是[\s\S]*只读模拟/u);
+  assert.equal(turnInputs[2]?.text, '继续');
+  assert.match(turnInputs[2]?.instructions ?? '', /高权限对话：否[\s\S]*只读模拟/u);
 });
 
 test('AgentWorkbenchService preserves SQLite metadata for ACP sessions excluded by filters or the list limit', async t => {

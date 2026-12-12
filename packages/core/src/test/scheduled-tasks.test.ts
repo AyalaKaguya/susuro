@@ -274,7 +274,7 @@ test('ChatMcpServer supports private chat recurring agent_turn tasks and isolate
   }
 });
 
-test('AcpBridge renews primarySession when scheduledTaskAgentEnabled flips and wakes private agent_turn tasks', async () => {
+test('AcpBridge refreshes scheduled tools on the same thread and isolates private agent_turn tasks', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-sched-bridge-'));
   let bridge: AcpBridge | undefined;
   let perm: PermissionEngine | undefined;
@@ -305,7 +305,8 @@ scheduled_task_agent_enabled = false
     perm.setMembershipResolver(uid => uid === 20001);
 
     let seq = 0;
-    const promptSessions: Array<{ sessionId: string; prompt: string }> = [];
+    const promptSessions: Array<{ sessionId: string; prompt: string; instructions?: string }> = [];
+    const refreshed: string[] = [];
     const createdOptions = new Map<string, AcpSessionCreateOptions | undefined>();
     const mockAcp: AcpDriver = {
       async createSession(options): Promise<AcpSessionHandle> {
@@ -314,8 +315,13 @@ scheduled_task_agent_enabled = false
         createdOptions.set(sessionId, options);
         return { sessionId };
       },
-      async promptSession(sessionId, prompt): Promise<AcpPromptResult> {
-        promptSessions.push({ sessionId, prompt });
+      async refreshSessionTools(sessionId, mcpServers) {
+        refreshed.push(sessionId);
+        createdOptions.set(sessionId, { ...createdOptions.get(sessionId), mcpServers });
+        return true;
+      },
+      async promptSession(sessionId, prompt, options): Promise<AcpPromptResult> {
+        promptSessions.push({ sessionId, prompt, instructions: options?.turnInstructions });
         const mcp = createdOptions.get(sessionId)?.mcpServers?.[0];
         if (mcp && prompt.includes('agent_turn')) {
           const headers = Object.fromEntries(mcp.headers.map(h => [h.name, h.value]));
@@ -373,7 +379,7 @@ scheduled_task_agent_enabled = false
     await waitTurns(1);
     assert.equal(promptSessions[0]?.sessionId, 'sess-1');
 
-    // Enabling scheduled tasks triggers primarySession renewal so cached ACP MCP tool list refreshes!
+    // Enabling scheduled tasks refreshes the cached tool list without resetting history.
     await writeFile(tomlPath, `
 [qq]
 private_enabled = true
@@ -385,7 +391,8 @@ scheduled_task_agent_enabled = true
 
     onebot.emit('inbound', makeGroupMsg('2', '开启后发一条消息'));
     await waitTurns(2);
-    assert.equal(promptSessions[1]?.sessionId, 'sess-2');
+    assert.equal(promptSessions[1]?.sessionId, 'sess-1');
+    assert.deepEqual(refreshed, ['sess-1']);
 
     // Wake a private agent_turn task
     const wakeResult = await bridge.wakeScheduledTask({
@@ -399,6 +406,13 @@ scheduled_task_agent_enabled = true
       expiresAt: Date.now() + 60_000,
     });
     assert.equal(wakeResult, 'sent');
+    assert.equal(promptSessions[2]?.sessionId, 'sess-2');
+    assert.match(createdOptions.get('sess-2')?.systemPrompt ?? '', /【自我认知】[\s\S]*用户事先预约的定时执行任务/u);
+    assert.doesNotMatch(createdOptions.get('sess-2')?.systemPrompt ?? '', /汇总待办事项并回复/u);
+    assert.equal(createdOptions.get('sess-2')?.initialMode, 'read-only');
+    assert.match(promptSessions[2]?.instructions ?? '', /高权限对话：否/u);
+    assert.doesNotMatch(promptSessions[2]?.prompt ?? '', /【自我认知】|用户事先预约的定时执行任务/u);
+    assert.match(promptSessions[2]?.prompt ?? '', /汇总待办事项并回复/u);
     assert.equal(onebot.sent.some(item => item.scopeId === 'private:20001'), true);
   } finally {
     await bridge?.stop();

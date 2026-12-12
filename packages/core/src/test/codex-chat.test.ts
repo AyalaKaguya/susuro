@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { zstdDecompressSync } from 'node:zlib';
+import { StdioAcpClient } from '../acp/client.js';
+import { ChatContextStore } from '../bridge/chat-context-store.js';
+import { ChatMcpServer } from '../bridge/chat-mcp-server.js';
+import { ConversationLoop } from '../bridge/conversation-loop.js';
+import { ConfigService } from '../infra/config/service.js';
+import { PermissionEngine } from '../infra/permission/engine.js';
+import { SandboxManager } from '../infra/sandbox/manager.js';
+
+interface ModelRequest {
+  input: Array<{ role?: string; content?: Array<{ text?: string }> | string }>;
+  tools?: unknown[];
+}
+
+function messageText(item: ModelRequest['input'][number]): string {
+  return typeof item.content === 'string' ? item.content : item.content?.map(block => block.text).join('\n') ?? '';
+}
+
+// Exercise the installed adapter and Codex binary. A successful ACP response alone does not
+// establish what role reached the model or which tools survived a same-thread reattachment.
+test('Codex sends fixed and per-turn developer instructions with one thread and the current MCP catalog', {
+  timeout: 90_000,
+}, async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-codex-chat-'));
+  const requests: ModelRequest[] = [];
+  const delivered: string[] = [];
+  const statusActors: number[] = [];
+  let responseSeq = 0;
+  const server = createServer(async (req, res) => {
+    if (req.url === '/v1/models') {
+      res.end(JSON.stringify({ data: [{ id: 'gpt-5.4' }] }));
+      return;
+    }
+    if (req.url !== '/v1/responses') {
+      res.writeHead(404).end();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const data = Buffer.concat(chunks);
+    const body: ModelRequest = JSON.parse((req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(data) : data).toString());
+    // A turn's first request ends in a user message. Follow-up requests contain a tool
+    // result, and title generation is a separate, tool-free request.
+    const firstRequest = body.tools?.length && body.input.at(-1)?.role === 'user';
+    if (firstRequest) requests.push(body);
+    const seq = ++responseSeq;
+    const checkAdmin = requests.length === 2;
+    const message = firstRequest && requests.length <= 3
+      ? { type: 'function_call', id: 'fc_' + seq, call_id: 'call_' + seq, namespace: 'mcp__susuro_chat',
+          name: checkAdmin ? 'get_runtime_status' : 'send_message',
+          arguments: JSON.stringify(checkAdmin ? {} : { segments: [{ type: 'text', text: '苏苏洛' }] }) }
+      : { type: 'message', id: 'msg_' + seq, role: 'assistant',
+          content: [{ type: 'output_text', text: 'fixture reply ' + requests.length }] };
+    const response = { id: 'resp_' + seq, status: 'completed', object: 'response', output: [message] };
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const event of [
+      { type: 'response.created', response: { ...response, status: 'in_progress', output: [] } },
+      { type: 'response.output_item.done', output_index: 0, item: message },
+      { type: 'response.completed', response },
+    ]) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const scope = '100000001';
+  const botId = 100000005;
+  const config = new ConfigService({
+    baseDir: dir,
+    configPath: path.join(dir, 'missing.toml'),
+    env: {
+      ONEBOT_URL: 'ws://127.0.0.1:3001', QQ_BOT_ID: String(botId), QQ_GROUP_IDS: scope,
+      HIGH_PRIV_QQ_SET: '100000004', ACP_SYSTEM_PROMPT: '固定聊天配置样本', ACP_CODEX_SOURCE_HOME: 'empty-source',
+    },
+  });
+  const cfg = config.get();
+  const permission = new PermissionEngine(config);
+  const acp = new StdioAcpClient({
+    ...cfg.acp, cwd: dir, model: 'gpt-5.4', modelProvider: 'offline', globalSkills: ['i-have-adhd'],
+    modelProviders: { offline: { name: 'offline', base_url: `http://127.0.0.1:${address.port}/v1`, wire_api: 'responses' } },
+  }, (ctx, request) => permission.evaluateToolPermission(ctx, request));
+  const store = new ChatContextStore({ botId });
+  const chatMcp = new ChatMcpServer(store, {
+    resolvePermissions: (_scope, actor) => actor && permission.resolvePermissions(actor),
+    getRuntimeStatus: ({ actor }) => {
+      statusActors.push(actor.userId);
+      return { ok: true };
+    },
+    sendSegments: async ({ summaryText }) => {
+      delivered.push(summaryText);
+      return { sent: true, messageId: 'local-reply-' + delivered.length };
+    },
+    sendForwardBundle: async () => ({ sent: false }),
+    sendFile: async () => ({ sent: false }),
+  });
+  const sessionIds: string[] = [];
+  const activeModes: Array<string | undefined> = [];
+  acp.addObserver(event => {
+    if (event.kind === 'prompt_started') {
+      sessionIds.push(event.sessionId);
+      activeModes.push(acp.getSessionModes(event.sessionId)?.currentModeId);
+    }
+  });
+  const loop = new ConversationLoop(scope, botId, acp, cfg.bridge, async () => undefined, {
+    permission, chatMcp, mapper: store.getMapper(scope), sandbox: new SandboxManager(() => cfg.sandbox),
+  });
+  try {
+    const texts = ['你是什么模型？', '继续上一句', '换我问，你是 Codex 吗？', '再说一次'];
+    for (const [index, text] of texts.entries()) {
+      const admin = index === 1;
+      loop.enqueueInbound({
+        kind: 'message', botId, groupId: scope, userId: admin ? 100000004 : 100000003,
+        messageId: 'message-' + index, ts: Date.now(), text, directText: text, segments: [], isAtBot: true,
+        mentionedUserIds: [botId], hasForward: false, imageCount: 0, faceIds: [], trust: admin ? 'NORMAL' : 'HIGH',
+      });
+      await loop.drain();
+      assert.equal(requests.length, index + 1);
+      const { input, tools } = requests[index]!;
+      const fixed = input.filter(item => item.role === 'developer' && messageText(item).includes('固定聊天配置样本'));
+      assert.equal(fixed.length, 1);
+      assert.match(messageText(fixed[0]!), /Lead with the next action[\s\S]*只发三个字「苏苏洛」/u);
+      assert.equal(input.at(-2)?.role, 'developer');
+      const policy = messageText(input.at(-2)!);
+      assert.match(policy, /<susuro_turn>/u);
+      assert.ok(policy.includes(admin ? '高权限对话：是' : '高权限对话：否'));
+      assert.equal(input.at(-1)?.role, 'user');
+      assert.ok(messageText(input.at(-1)!).includes(text));
+      assert.doesNotMatch(input.filter(item => item.role === 'user').map(messageText).join(''), /固定聊天配置样本|【自我认知】|\[本轮权限/u);
+      assert.equal(input.filter(item => item.role === 'assistant' && messageText(item).includes('fixture reply')).length, index);
+      assert.equal(JSON.stringify(tools).includes('get_runtime_status'), admin);
+      assert.equal(acp.getSessionModes(sessionIds[index]!)?.currentModeId, 'read-only');
+    }
+    assert.equal(new Set(sessionIds).size, 1);
+    assert.deepEqual(activeModes, ['read-only', 'agent-full-access', 'read-only', 'read-only']);
+    assert.deepEqual(statusActors, [100000004]);
+    assert.deepEqual(delivered, ['苏苏洛', '苏苏洛']);
+  } finally {
+    await loop.stop();
+    await acp.stop();
+    await chatMcp.stop();
+    server.close();
+    server.closeAllConnections();
+    await permission.audit.flush();
+    await rm(dir, { recursive: true, force: true, maxRetries: 8 });
+  }
+});

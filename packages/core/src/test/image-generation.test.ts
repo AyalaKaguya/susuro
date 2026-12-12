@@ -87,6 +87,7 @@ test('background image generation leaves the chat turn free, previews the saved 
   const releaseProvider = deferred();
   const secondTurn = deferred();
   const editedSent = deferred();
+  const refreshed: string[] = [];
   const originalFetch = globalThis.fetch;
   let bridge: AcpBridge;
   let seq = 0;
@@ -95,6 +96,11 @@ test('background image generation leaves the chat turn free, previews the saved 
       const id = `image-${++seq}`;
       mcp.set(id, options!.mcpServers![0]!);
       return { sessionId: id };
+    },
+    async refreshSessionTools(id, servers) {
+      refreshed.push(id);
+      mcp.set(id, servers[0]!);
+      return true;
     },
     async promptSession(id, prompt, _callbacks, _signal, images) {
       const declaration = mcp.get(id)!;
@@ -141,7 +147,8 @@ test('background image generation leaves the chat turn free, previews the saved 
         assert.equal(previews.length, 0);
         secondTurn.resolve();
       } else {
-        assert.equal(id, 'image-2');
+        assert.equal(id, 'image-1');
+        assert.deepEqual(refreshed, ['image-1']);
         const listed = await rpc('tools/list');
         assert.ok(listed.tools?.some(tool => tool.name === 'generate_image'));
         const result = await call('generate_image', { prompt: '画一个蓝色杯子，QQ:2000112345' });

@@ -1,3 +1,5 @@
 packages:
   - 'packages/*'
   - 'apps/*'
+patchedDependencies:
+  '@agentclientprotocol/codex-acp@2.12.1': patches/@agentclientprotocol__codex-acp@2.12.1.patch

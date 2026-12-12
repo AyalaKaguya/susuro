@@ -176,6 +176,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
     const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
 
     let capturedPrompt = '';
+    let capturedSystem = '';
     let sendToolDescription: string | undefined;
     let rejectLongMsgRes: Record<string, unknown> | undefined;
     let stripMarkdownRes: Record<string, unknown> | undefined;
@@ -186,6 +187,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
 
     const mockAcp: AcpDriver = {
       async createSession(options?: AcpSessionCreateOptions): Promise<AcpSessionHandle> {
+        capturedSystem = options?.systemPrompt ?? '';
         const srv = options?.mcpServers?.[0];
         if (srv) {
           mcpUrl = srv.url;
@@ -272,11 +274,12 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
     }
 
     try {
-      // Prompt contains rules and converted group_prompt without raw QQ IDs
-      assert.ok(capturedPrompt.includes('[回复规则]'));
+      assert.doesNotMatch(capturedSystem, /张三Dev|李四|群聊特定提示词|帮我看下这个问题/u);
+      assert.doesNotMatch(capturedPrompt, /【自我认知】|【上下文与工作区工具】|回复规则/u);
+      assert.ok(capturedSystem.includes('[回复规则]'));
       assert.ok(capturedPrompt.includes('[群聊回复计划]'));
-      assert.ok(capturedPrompt.includes('get_person_profile'));
-      assert.ok(capturedPrompt.includes('recall_memory'));
+      assert.ok(capturedSystem.includes('get_person_profile'));
+      assert.ok(capturedSystem.includes('recall_memory'));
       assert.ok(DEFAULT_SYSTEM_PROMPT.includes('get_person_profile'));
       assert.ok(DEFAULT_SYSTEM_PROMPT.includes('source="onebot"'));
       assert.equal(resolveBridgeSystemPrompt(undefined), DEFAULT_SYSTEM_PROMPT);
@@ -285,11 +288,11 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
         '【上下文与工作区工具】可用 susuro_chat 工具检索历史消息、成员画像、长期记忆、成员句柄与图片/文件/合并转发：1) 当群友让你总结某人发言、分析某位成员画像/性格/历史观点时，必须优先调用 get_person_profile（省略 window_days 即覆盖全部多日归档，一次返回长期印象/画像变化/跨天统计/参与情景/关联关系与抽样发言），必要时配合 recall_memory(user_ref/query) 补充语义背景，再视需要用 search_chat_messages(source="archive") 按日期或关键词补充核对，切忌只取最近 20 条当日消息就当作全部历史；2) 常规检索与读图/读表可用 search_chat_messages / get_chat_message / list_chat_members / list_chat_assets / read_chat_asset / list_qq_faces；3) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，shell 执行与宿主机越权访问禁用）。如已授权 web_search / fetch / subagent，可按需检索。',
       );
       assert.equal(resolveBridgeSystemPrompt(v3Legacy), DEFAULT_SYSTEM_PROMPT);
-      assert.ok(capturedPrompt.includes('不得超过 100 字'));
+      assert.ok(capturedSystem.includes('不得超过 100 字'));
       assert.match(sendToolDescription ?? '', /按完整意思拆成 2～3 条短消息.*分别调用一次 send_message/u);
       assert.match(sendToolDescription ?? '', /reply_to_msg_ref/u);
-      assert.ok(capturedPrompt.includes('严禁使用任何 Markdown 符号'));
-      assert.ok(capturedPrompt.includes('严禁主动发送链接'));
+      assert.ok(capturedSystem.includes('严禁使用任何 Markdown 符号'));
+      assert.ok(capturedSystem.includes('严禁主动发送链接'));
       assert.ok(capturedPrompt.includes('[群聊特定提示词]'));
       assert.ok(capturedPrompt.includes('@张三Dev(u1)'));
       assert.ok(capturedPrompt.includes('@李四(u2)'));

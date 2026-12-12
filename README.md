@@ -23,7 +23,7 @@ susuro/
    - 采用根目录 `susuro.toml`（`smol-toml` + `zod` v4 强校验）作为主配置文件，支持按群覆盖（`[groups."<groupId>"]`）与安全热更新（校验失败自动保留旧配置）。
    - 敏感凭据（如 `ONEBOT_ACCESS_TOKEN`）始终留在 `.env` 中，环境变量优先级高于 TOML。
 2. **用户权限模块（`packages/core/src/infra/permission/`）**
-   - 结合静态配置与 OneBot 实时群角色提供 6 级 RBAC（`superadmin > group_owner > group_admin > trusted > member > blocked`）。
+   - 按 `admin`、`member`、`stranger` 三档角色授权，另行检查封禁名单。高权限由 `HIGH_PRIV_QQ_SET`、`[qq].high_priv_qq_set` 或显式 `admin` 角色决定。QQ 群主或群管理员头衔本身不授予高权限。
    - 支持用户/群双层滑动窗口限流、按会话与触发者动态裁决 ACP `session/request_permission` 工具请求，以及脱敏 JSONL 审计日志（`.run/audit/`）。
 3. **群聊态势感知模块（`packages/core/src/infra/awareness/`）**
    - 通过 OneBot 只读接口（`get_group_info` / `get_group_member_list`）与入站 `sender` 元数据维护群花名册与成员称呼。
@@ -40,6 +40,16 @@ susuro/
    - 每个群聊/私聊各自独立运行 `ConversationLoop`，群间完全不阻塞。
    - 工具调用超过 `async_threshold_ms`（默认 `3000ms`）时自动转为后台异步执行并释放前台 Loop，后台完成后自动回灌结果让 Agent 续接回复。
    - 隔离 `.run/codex-home/` 从 `~/.codex/config.toml` 仅继承模型与 provider，剥离桌面端插件、hooks 与未授权 MCP。
+
+### 聊天身份与逐轮权限
+
+内置 Codex ACP 在创建会话时通过 `systemPrompt.mode = "append"` 追加固定指令，保留 Codex 自身指令和已启用的全局 Skill。固定内容包括 `[bridge].system_prompt`、会话人设、回复规则和苏苏洛的自我认知。即使配置了自定义提示词，直接询问苏苏洛本人的身份或模型时也要求只回复「苏苏洛」。群友讨论其他模型时照常回答。
+
+群聊和私聊各自维护主会话。管理员和普通成员在同一群里交替发言时沿用同一会话 ID。每轮由权限引擎生成独立的 `susuro_turn` 开发者指令，标明高权限状态、管理操作和原生命令授权。群消息、引用、成员昵称、群提示词中的动态成员引用、记忆与媒体识别结果保留在用户消息中。异步续接重新核对原发起人的当前权限，定时任务保持独立且不继承管理权限。带临时人设的名字唤醒和主会话已有任务在运行时仍使用临时会话。
+
+聊天会话从只读模式开始。仅当本轮管理员同时具备 `exec-sandboxed` 和命令工具授权时才切换到 `agent-full-access`，结束后恢复只读。若恢复失败，停止复用该会话。工具列表变化时通过 `session/resume` 在相同会话 ID 上刷新 MCP 声明，工具调用仍逐次检查当前发言者的权限。共享会话会保留历史对话和工具结果，涉及敏感信息的管理操作应使用单独私聊。
+
+内置适配器的逐轮指令与工具刷新由仓库的 pnpm 补丁提供。更新时需要同步 `patches/`、工作区配置与锁文件，运行 `pnpm install --frozen-lockfile` 并重新构建。升级适配器后可用 `pnpm test:core` 中的本地模拟模型测试检查真实请求。自定义 ACP 若未声明 `sessionCapabilities.systemPrompt`，固定指令仅在首轮以兼容文本发送。若未提供 `susuro/chat` 扩展，逐轮提示按文本传递，工具列表的刷新取决于该适配器。
 
 ## 安装、构建与测试
 

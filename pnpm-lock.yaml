@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@agentclientprotocol/codex-acp@2.12.1':
+    hash: 9dc78aee58a0bd03ecac19fc3afd91a25cfd7d6b2d66dcb1aa6bc95678feecf4
+    path: patches/@agentclientprotocol__codex-acp@2.12.1.patch
+
 importers:
 
   .: {}
@@ -131,8 +136,8 @@ importers:
   packages/core:
     dependencies:
       '@agentclientprotocol/codex-acp':
-        specifier: ^2.12.1
-        version: 2.12.1(@modelcontextprotocol/server@2.4.0)
+        specifier: 2.12.1
+        version: 2.12.1(patch_hash=9dc78aee58a0bd03ecac19fc3afd91a25cfd7d6b2d66dcb1aa6bc95678feecf4)(@modelcontextprotocol/server@2.4.0)
       '@agentclientprotocol/sdk':
         specifier: ^2.12.0
         version: 2.12.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.7)
@@ -2556,7 +2561,7 @@ packages:
 
 snapshots:
 
-  '@agentclientprotocol/codex-acp@2.12.1(@modelcontextprotocol/server@2.4.0)':
+  '@agentclientprotocol/codex-acp@2.12.1(patch_hash=9dc78aee58a0bd03ecac19fc3afd91a25cfd7d6b2d66dcb1aa6bc95678feecf4)(@modelcontextprotocol/server@2.4.0)':
     dependencies:
       '@agentclientprotocol/sdk': 2.9.1(@modelcontextprotocol/server@2.4.0)(zod@4.6.7)
       '@openai/codex': 0.172.0

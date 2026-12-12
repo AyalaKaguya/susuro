@@ -30,7 +30,7 @@ function hasAnyTool(allowedTools: readonly string[], targets: readonly string[])
   });
 }
 
-function hasShellTool(allowedTools: readonly string[]): boolean {
+export function hasShellTool(allowedTools: readonly string[]): boolean {
   return hasAnyTool(allowedTools, ['execute', 'shell', 'shell_tool']);
 }
 

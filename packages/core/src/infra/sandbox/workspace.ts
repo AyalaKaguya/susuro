@@ -100,7 +100,9 @@ export class WorkspaceManager {
         await rename(legacyDir, rootDir);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (!['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(code ?? '') || !(await existsStat(rootDir))?.isDirectory()) throw error;
+        // A concurrent Windows rename can report EPERM even after the other caller moved the directory.
+        const alreadyMoved = process.platform === 'win32' && code === 'EPERM' && !await existsStat(legacyDir);
+        if ((!alreadyMoved && !['ENOENT', 'EEXIST', 'ENOTEMPTY'].includes(code ?? '')) || !(await existsStat(rootDir))?.isDirectory()) throw error;
       }
     }
     const workspaceDir = path.join(rootDir, 'workspace');
