@@ -115,10 +115,12 @@ test('opaque handles persist across restart and ACP prompt sections, old workspa
     const { prompt } = context.formatInboundPrompt(inbound, {
       fullSnapshot: true, groupPrompt: dirtyText, awarenessSection: dirtyText,
       memorySection: `何言(${second}) ${dirtyText}`, speakerLabel: `QQ:${first}`,
-      audioContext: [{ transcript: dirtyText }], imageContext: [{ description: dirtyText }],
+      audioContext: [{ transcript: dirtyText }],
+      imageContext: [{ msg_ref: mapper.toMsgRef(msgA), status: 'ready', description: dirtyText }],
     });
     assertHidden(context.formatSystemPrompt(dirtyText));
     assertHidden(prompt);
+    assert.ok(prompt.includes(`${mapper.toMsgRef(msgA)} 已识别，${mapper.sanitizeText(dirtyText)}`));
     assert.ok(prompt.includes(numbers));
     assertHidden(context.formatAsyncContinuation({ taskId: 'T1', outputText: dirtyText, triggerInbound: inbound, toolCalls: [], missedSinceDetach: [] }));
 
