@@ -30,10 +30,10 @@ export class ConfigController {
   @Put()
   @UseGuards(ModelConfigGuard)
   async updateConfig(
-    @Body() body: { rawToml?: string; config?: Record<string, unknown>; preserveGatewayModels?: boolean },
+    @Body() body: { rawToml?: string; config?: Record<string, unknown>; preserveGatewayModels?: boolean; removedGroup?: string },
   ) {
     if (body?.config !== undefined) {
-      return await this.runtime.writeAndReloadStructured(body.config, body.preserveGatewayModels === true);
+      return await this.runtime.writeAndReloadStructured(body.config, body.preserveGatewayModels === true, body.removedGroup);
     }
     return await this.runtime.writeAndReloadToml(body?.rawToml ?? '');
   }

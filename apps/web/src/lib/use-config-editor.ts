@@ -173,7 +173,7 @@ export function useConfigEditor({ enabled = true }: { readonly enabled?: boolean
   useLiveSync(loadFromServer, { enabled, eventTypes: ['config'], intervalMs: 15_000 });
 
   const persistPayload = useCallback(
-    async (payload: { config?: PlainRecord; rawToml?: string }, gen: number, scope: ReturnType<typeof getApiCacheScope>) => {
+    async (payload: { config?: PlainRecord; rawToml?: string; removedGroup?: string }, gen: number, scope: ReturnType<typeof getApiCacheScope>) => {
       if (!scope || scope !== getApiCacheScope()) return;
       savingRef.current = true;
       setSyncState('syncing');
@@ -203,7 +203,7 @@ export function useConfigEditor({ enabled = true }: { readonly enabled?: boolean
   );
 
   const commitDraft = useCallback(
-    (nextDraft: PlainRecord, immediate: boolean) => {
+    (nextDraft: PlainRecord, immediate: boolean, removedGroup?: string) => {
       const gen = ++editGenRef.current;
       const scope = getApiCacheScope();
       dirtyRef.current = true;
@@ -214,10 +214,10 @@ export function useConfigEditor({ enabled = true }: { readonly enabled?: boolean
         timerRef.current = null;
       }
       if (immediate) {
-        void persistPayload({ config: nextDraft }, gen, scope);
+        void persistPayload({ config: nextDraft, removedGroup }, gen, scope);
       } else {
         timerRef.current = window.setTimeout(() => {
-          void persistPayload({ config: nextDraft }, gen, scope);
+          void persistPayload({ config: nextDraft, removedGroup }, gen, scope);
         }, 600);
       }
     },
@@ -245,7 +245,8 @@ export function useConfigEditor({ enabled = true }: { readonly enabled?: boolean
   const updateField = useCallback(
     (path: readonly string[], value: unknown, immediate = false) => {
       if (!draft) return;
-      commitDraft(cloneSet(draft, path, value), immediate);
+      const removedGroup = path[0] === 'groups' && path.length === 2 && value === undefined ? path[1] : undefined;
+      commitDraft(cloneSet(draft, path, value), immediate, removedGroup);
     },
     [draft, commitDraft],
   );

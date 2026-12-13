@@ -88,6 +88,33 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+type Toml = ReturnType<typeof TomlConfigSchema.parse>;
+
+// General settings forms submit a snapshot. Only the firewall editor or an
+// explicit config replacement should change the latest group prompt fields.
+function preserveGroupPrompts(draft: Toml, stored: Toml, removedGroup?: string): void {
+  const restore = (target: Pick<Toml, 'firewall'>, current?: Toml['firewall']) => {
+    const fw = target.firewall ?? {};
+    if (current?.group_prompt === undefined) delete fw.group_prompt;
+    else fw.group_prompt = current.group_prompt;
+    if (current?.group_prompt_enabled === undefined) delete fw.group_prompt_enabled;
+    else fw.group_prompt_enabled = current.group_prompt_enabled;
+    if (Object.keys(fw).length) target.firewall = fw;
+    else delete target.firewall;
+  };
+
+  restore(draft, stored.firewall);
+  for (const scope of new Set([...Object.keys(draft.groups ?? {}), ...Object.keys(stored.groups ?? {})])) {
+    if (scope === removedGroup && !draft.groups?.[scope]) continue;
+    const group = draft.groups?.[scope] ?? {};
+    const current = stored.groups?.[scope]?.firewall;
+    if (!group.firewall && !current) continue;
+    restore(group, current);
+    if (group.firewall) (draft.groups ??= {})[scope] = group;
+    else if (draft.groups && !Object.keys(group).length) delete draft.groups[scope];
+  }
+}
+
 function resolveRepoRoot(): string {
   if (process.env.SUSURO_ROOT?.trim()) {
     return path.resolve(process.env.SUSURO_ROOT.trim());
@@ -552,6 +579,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       groups[scopeId] = stripUndefined({
         read_only: g.readOnly,
         persona: g.persona,
+        firewall: g.firewall ? firewallConfigToTomlMap(g.firewall) : undefined,
         awareness: g.awareness
           ? {
               roster_ttl_ms: g.awareness.rosterTtlMs,
@@ -711,11 +739,11 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     return result;
   }
 
-  private async readValidatedToml(): Promise<Record<string, unknown>> {
+  private async readValidatedToml(): Promise<Toml> {
     const configPath = this.configService.configPath;
     try {
       const raw = await readFile(configPath, 'utf8');
-      return raw.trim() ? TomlConfigSchema.parse(toPlainObject(parseToml(raw))) as Record<string, unknown> : {};
+      return raw.trim() ? TomlConfigSchema.parse(toPlainObject(parseToml(raw))) : {};
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
       throw new UnprocessableEntityException('susuro.toml 无法读取或校验');
@@ -1032,7 +1060,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  writeAndReloadStructured(config: unknown, preserveGatewayModels = false) {
+  writeAndReloadStructured(config: unknown, preserveGatewayModels = false, removedGroup?: string) {
     return this.serializeConfigMutation(async () => {
       if (!preserveGatewayModels || !config || typeof config !== 'object' || Array.isArray(config)) {
         return this.saveStructuredConfig(config);
@@ -1046,11 +1074,11 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       } else if (acp === undefined && globalSkills !== undefined) {
         submitted.acp = { global_skills: globalSkills };
       }
-      return this.saveStructuredConfig(submitted);
+      return this.saveStructuredConfig(submitted, stored, removedGroup);
     });
   }
 
-  private async saveStructuredConfig(config: unknown): Promise<{
+  private async saveStructuredConfig(config: unknown, stored?: Toml, removedGroup?: string): Promise<{
     ok: true;
     rawToml: string;
     parsed: Record<string, unknown>;
@@ -1061,11 +1089,12 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('config must be an object');
     }
 
-    let validated: Record<string, unknown>;
+    let validated: Toml;
     let rawToml: string;
     try {
       const cleaned = stripUndefined(config);
-      validated = TomlConfigSchema.parse(cleaned) as Record<string, unknown>;
+      validated = TomlConfigSchema.parse(cleaned);
+      if (stored) preserveGroupPrompts(validated, stored, removedGroup);
       rawToml = `${stringifyToml(validated)}\n`;
       // Round-trip sanity check
       TomlConfigSchema.parse(toPlainObject(parseToml(rawToml)));
