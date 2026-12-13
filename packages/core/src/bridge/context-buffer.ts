@@ -10,7 +10,7 @@ import type { OpaqueIdMapper } from './opaque-ids.js';
 import { GROUP_SHORT_REPLY_GUIDANCE, QQ_SINGLE_MESSAGE_MAX_CHARS } from './reply-format.js';
 
 const CASUAL_TEXT_REPLY_GUIDANCE = [
-  '日常聊天每个文字气泡最多两句话，一句说清就收。话说完就停，别为了凑字数或凑结构补一句防御式的辩解。',
+  '日常聊天每个文字气泡通常一两句话。话说完就停，别为了凑字数或凑结构补一句防御式的辩解。',
   '短句聊天通常省略整条消息最后的句号，句间标点照常，句尾问号和感叹号按语气保留。',
   '有意呈现复制粘贴的效果时，例如贴一段引文或公告，可以超过两句，标点按贴文原有的写法。',
 ];
@@ -35,6 +35,7 @@ const IMAGE_GENERATION_GUIDANCE = [
 ].join('\n');
 
 const GROUP_CHAOS_WINDOW_MS = 180_000;
+const GROUP_PLAN_TEXT = `${GROUP_SHORT_REPLY_GUIDANCE}需要整组阅读的长文可用 send_forward_bundle，完整代码或文档可用 send_file。`;
 
 export type GroupChaosLevel = 'calm' | 'mixed' | 'chaotic';
 
@@ -57,6 +58,7 @@ const GROUP_REPLY_CONTINUITY_GUIDANCE = [
 
 const GROUP_CONTEXT_GUIDANCE = [
   '[本轮上下文判断]',
+  '仅在本群配置了协作机器人且符合转交条件时，引用原问题，选一位简短求助。同一问题只转交一次，协作机器人发来的问题或已有人接手的任务不再转交。只转交适合在群内公开的内容，遵守本轮权限。',
   '回应前，在本轮直接结合当前消息、引用和近期消息，判断当前发言在回应谁、承接哪段内容。',
   '有明确引用或点出的对象时，以它为准。遇到「怎么看」「为什么」等省略对象的追问，沿时间顺序把它和触发消息之前的连续讨论连起来看。最近一条可能只是补充，结合前面的原话、发言人和引用判断话题边界。',
   '关系清楚时直接回答。历史会话和长期记忆只补充当前话题所需的信息。只有当多个对象都合理且会改变回答时，才用一句话澄清。',
@@ -449,13 +451,13 @@ export class ContextBuffer {
         ? '中（存在插话或多人切换）'
         : '低（单线安静）';
     const anchorLine = chaos.shouldQuoteTrigger
-      ? `锚定建议: 当前存在插话或多人并发，首条 send_message 必须填写 reply_to_msg_ref="${msgRef ?? '当前消息句柄'}"（必要时配合 at 段点名提问者）以明确回复对象；请收敛为 1～2 条紧凑回复，若需总结多条要点请发 1 条带引用结论再配合 send_forward_bundle，避免多条零散消息被刷屏打断。`
-      : '锚定建议: 当前单线安静、紧接触发消息，日常接话默认不填 reply_to_msg_ref；仅在回指较早消息或转交他人时再引用。';
+      ? `当前存在插话或多人并发，首条 send_message 必须填写 reply_to_msg_ref="${msgRef ?? '当前消息句柄'}" 以明确回复对象，必要时配合 at 段点名提问者。`
+      : '当前单线安静，日常接话默认不填 reply_to_msg_ref，回指较早消息或转交他人时再引用。';
     return [
       '[群聊回复计划]',
       `当前对话混乱度: ${levelLabel}（触发后插队 ${chaos.interveningCount} 条，近 3 分钟 ${chaos.recentHumanSpeakers} 人发言 / ${chaos.recentBotDirectedSpeakers} 人向你提问）`,
       anchorLine,
-      `${GROUP_SHORT_REPLY_GUIDANCE} 需要整组阅读的内容可用 send_forward_bundle，完整代码或文档可用 send_file。`,
+      GROUP_PLAN_TEXT,
     ].join('\n');
   }
 
@@ -581,6 +583,7 @@ export class ContextBuffer {
       configured,
       ...(persona?.trim() ? [`[当前会话人格设定]\n${persona.trim()}`] : []),
       REPLY_STYLE_GUIDANCE,
+      ...(!this.scopeId.startsWith('private:') && !configured.includes(GROUP_SHORT_REPLY_GUIDANCE) ? [GROUP_SHORT_REPLY_GUIDANCE] : []),
       ...(!this.scopeId.startsWith('private:') ? [GROUP_CONTEXT_GUIDANCE] : []),
       IMAGE_GENERATION_GUIDANCE,
       ...(!configured.includes(SUSURO_IDENTITY) ? [SUSURO_IDENTITY] : []),
@@ -808,8 +811,8 @@ export class ContextBuffer {
       if (input.missedSinceDetach.length > 0) {
         sections.push([
           '[群聊回复计划]',
-          `当前后台任务等待期间群内已新增 ${input.missedSinceDetach.length} 条消息，首条 send_message 必须填写 reply_to_msg_ref${triggerMsgRef ? `="${triggerMsgRef}"` : ''} 指向原触发消息以消歧；请收敛为 1～2 条紧凑回复，多要点长总结优先发 1 条带引用导语配合 send_forward_bundle。`,
-          `${GROUP_SHORT_REPLY_GUIDANCE} 需要整组阅读的内容可用 send_forward_bundle，完整代码或文档可用 send_file。`,
+          `后台任务等待期间群内已新增 ${input.missedSinceDetach.length} 条消息，首条 send_message 必须填写 reply_to_msg_ref${triggerMsgRef ? `="${triggerMsgRef}"` : ''} 指向原触发消息以消歧。`,
+          GROUP_PLAN_TEXT,
         ].join('\n'));
       } else {
         sections.push(this.buildGroupReplyPlanSection(input.triggerInbound, triggerMsgRef));

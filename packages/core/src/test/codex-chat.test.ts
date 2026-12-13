@@ -10,6 +10,7 @@ import { StdioAcpClient } from '../acp/client.js';
 import { ChatContextStore } from '../bridge/chat-context-store.js';
 import { ChatMcpServer } from '../bridge/chat-mcp-server.js';
 import { ConversationLoop } from '../bridge/conversation-loop.js';
+import { GROUP_SHORT_REPLY_GUIDANCE } from '../bridge/reply-format.js';
 import { ConfigService } from '../infra/config/service.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
@@ -120,12 +121,15 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
         kind: 'message', botId, groupId: scope, userId: admin ? 100000004 : 100000003,
         messageId: 'message-' + index, ts: Date.now(), text, directText: text, segments: [], isAtBot: true,
         mentionedUserIds: [botId], hasForward: false, imageCount: 0, faceIds: [], trust: admin ? 'NORMAL' : 'HIGH',
-      });
+      }, { groupPrompt: '需要协作时请 @{助手甲|20001} 或 @{助手乙|20002} 帮忙' });
       await loop.drain();
       assert.equal(requests.length, index + 1);
       const { input, tools } = requests[index]!;
       const fixed = input.filter(item => item.role === 'developer' && messageText(item).includes('固定聊天配置样本'));
       assert.equal(fixed.length, 1);
+      assert.ok(messageText(fixed[0]!).includes(GROUP_SHORT_REPLY_GUIDANCE));
+      assert.match(messageText(fixed[0]!), /同一问题只转交一次/u);
+      assert.doesNotMatch(messageText(fixed[0]!), /助手甲|助手乙|拆成 2～3/u);
       assert.match(messageText(fixed[0]!), /Lead with the next action[\s\S]*只发三个字「苏苏洛」/u);
       assert.equal(input.at(-2)?.role, 'developer');
       const policy = messageText(input.at(-2)!);
@@ -133,6 +137,9 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
       assert.ok(policy.includes(admin ? '高权限对话：是' : '高权限对话：否'));
       assert.equal(input.at(-1)?.role, 'user');
       assert.ok(messageText(input.at(-1)!).includes(text));
+      assert.ok(messageText(input.at(-1)!).includes(GROUP_SHORT_REPLY_GUIDANCE));
+      assert.match(messageText(input.at(-1)!), /\[群聊特定提示词\]\n需要协作时请 @助手甲\(u\d+\) 或 @助手乙\(u\d+\) 帮忙/u);
+      assert.doesNotMatch(messageText(input.at(-1)!), /20001|20002|拆成 2～3/u);
       assert.doesNotMatch(input.filter(item => item.role === 'user').map(messageText).join(''), /固定聊天配置样本|【自我认知】|\[本轮权限/u);
       assert.equal(input.filter(item => item.role === 'assistant' && messageText(item).includes('fixture reply')).length, index);
       assert.equal(JSON.stringify(tools).includes('get_runtime_status'), admin);

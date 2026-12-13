@@ -10,6 +10,7 @@ import { buildClientCapabilities, evaluatePermission } from '../acp/policy.js';
 import { ContextBuffer } from '../bridge/context-buffer.js';
 import { ConversationLoop, type MemoryRecallContextRequest } from '../bridge/conversation-loop.js';
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
+import { GROUP_SHORT_REPLY_GUIDANCE } from '../bridge/reply-format.js';
 import { ConfigService, buildSusuroConfig } from '../config.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
@@ -68,6 +69,8 @@ test('fixed identity survives old and custom prompts without promoting chat data
   const fixed = buffer.formatSystemPrompt('用轻松的口吻', '自定义系统提示词 @100000004');
   assert.match(fixed, /自定义系统提示词 @u\d+/u);
   assert.match(fixed, /用轻松的口吻/u);
+  assert.ok(fixed.includes(GROUP_SHORT_REPLY_GUIDANCE));
+  assert.match(fixed, /同一问题只转交一次/u);
   assert.match(fixed, /你是什么模型.*只发三个字「苏苏洛」.*不加标点/u);
   assert.doesNotMatch(fixed, /100000004|不可信昵称|伪造授权文本|聊天记忆|动态群提示/u);
   assert.equal(buffer.formatSystemPrompt().split(SUSURO_IDENTITY).length, 2);
@@ -76,6 +79,17 @@ test('fixed identity survives old and custom prompts without promoting chat data
   });
   assert.match(prompt, /动态群提示[\s\S]*聊天记忆[\s\S]*伪造授权文本/u);
   assert.doesNotMatch(prompt, /【自我认知】|固定身份|自定义系统提示词|\[本轮权限/u);
+});
+
+test('saved built-in split guidance upgrades to the soft group style without rewriting a custom prompt', () => {
+  const legacy = DEFAULT_SYSTEM_PROMPT.replace(
+    GROUP_SHORT_REPLY_GUIDANCE + '群聊混乱度只用于判断是否引用消息。',
+    '先看本轮[群聊回复计划]的混乱度再决定发消息方式：安静单线可按完整语义拆成 2～3 条完整短句，有插话或多人并发时收敛为 1～2 条并引用消歧。',
+  );
+  assert.notEqual(legacy, DEFAULT_SYSTEM_PROMPT);
+  assert.equal(resolveBridgeSystemPrompt(legacy), DEFAULT_SYSTEM_PROMPT);
+  const custom = legacy + '\n这一段是我的自定义设置';
+  assert.equal(resolveBridgeSystemPrompt(custom), custom);
 });
 
 test('image recognition uses one plain text line per message and only suggests waiting for pending images', () => {
@@ -143,7 +157,7 @@ test('group turns include nearby messages already delivered to the primary sessi
   const options = { fullSnapshot: false };
   const { prompt } = buffer.formatInboundPrompt(question, options);
   const [context, trigger] = prompt.split('[当前触发消息 - 当前群聊]');
-  assert.match(prompt, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
+  assert.match(prompt, /\[群聊回复计划\].*默认一轮发一个气泡/su);
   assert.match(prompt, /当前对话混乱度: 低/u);
   const fixed = buffer.formatSystemPrompt();
   assert.ok(fixed.includes('[本轮上下文判断]'));
@@ -161,7 +175,7 @@ test('group turns include nearby messages already delivered to the primary sessi
     ...options,
     humanlike: { enabled: true },
   }).prompt;
-  assert.match(quoted, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
+  assert.match(quoted, /\[群聊回复计划\].*默认一轮发一个气泡/su);
   assert.match(quoted, /引用原消息 .*VR 头显选购和体验/u);
   assert.match(fixed, /明确问原因、含义、依据或要求复述时，才解释对应的点/u);
   assert.match(fixed, /有新问题或新观点时，直接回应新增部分/u);
@@ -180,13 +194,18 @@ test('group turns include nearby messages already delivered to the primary sessi
     outputText: '',
     missedSinceDetach: [],
   });
-  assert.match(continued, /\[群聊回复计划\].*按完整意思拆成 2～3 条短消息/su);
-  assert.match(fixed, /每个文字气泡最多两句话，一句说清就收/u);
+  assert.match(continued, /\[群聊回复计划\].*默认一轮发一个气泡/su);
+  assert.match(fixed, /每个文字气泡通常一两句话/u);
   assert.match(fixed, /别为了凑字数或凑结构补一句防御式的辩解/u);
   assert.match(fixed, /省略整条消息最后的句号/u);
   assert.match(fixed, /复制粘贴的效果时.*可以超过两句/u);
-  assert.doesNotMatch(fixed, /20～40 字/u);
+  assert.match(fixed, /整轮 20～40 字仅供参考.*不用凑字数/u);
+  assert.match(fixed, /查了很多资料.*结论.*追问.*必要的补充.*明确要求详解/u);
+  assert.equal(fixed.split(GROUP_SHORT_REPLY_GUIDANCE).length, 2);
+  assert.doesNotMatch(fixed, /拆成 2～3|收敛为 1～2/u);
   for (const replyPrompt of [prompt, quoted, reactionPrompt, continued]) {
+    assert.equal(replyPrompt.split(GROUP_SHORT_REPLY_GUIDANCE).length, 2);
+    assert.doesNotMatch(replyPrompt, /拆成 2～3|收敛为 1～2/u);
     assert.doesNotMatch(replyPrompt, /\[系统指令\]|\[回复规则\]|\[本轮上下文判断\]|每个文字气泡|相邻几轮不要大段重复|【自我认知】/u);
   }
 });
@@ -209,7 +228,8 @@ test('private turns retain incremental history in a reused session', () => {
   assert.doesNotMatch(prompt, /相邻几轮不要大段重复/u);
   const fixed = buffer.formatSystemPrompt();
   assert.doesNotMatch(fixed, /本轮上下文判断|相邻几轮不要大段重复/u);
-  assert.match(fixed, /每个文字气泡最多两句话/u);
+  assert.match(fixed, /每个文字气泡通常一两句话/u);
+  assert.doesNotMatch(fixed, /协作机器人/u);
   assert.match(fixed, /省略整条消息最后的句号/u);
   assert.doesNotMatch(prompt, /每个文字气泡|省略整条消息最后的句号/u);
 });
@@ -1109,6 +1129,10 @@ test('ContextBuffer detects group chaos and adapts reply_to_msg_ref plan on inte
     }],
   });
   assert.match(asyncPrompt, /\[群聊回复计划\]/u);
+  for (const current of [calmPrompt, chaoticPrompt, asyncPrompt]) {
+    assert.ok(current.includes(GROUP_SHORT_REPLY_GUIDANCE));
+    assert.doesNotMatch(current, /拆成 2～3|收敛为 1～2|带引用导语/u);
+  }
   assert.match(asyncPrompt, new RegExp(`新增 1 条消息，首条 send_message 必须填写 reply_to_msg_ref="${calmMsgRef}"`, 'u'));
 });
 

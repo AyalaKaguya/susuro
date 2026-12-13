@@ -9,6 +9,7 @@ import { AcpBridge } from '../bridge/bridge.js';
 import type { ChatMcpServer } from '../bridge/chat-mcp-server.js';
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
 import {
+  GROUP_SHORT_REPLY_GUIDANCE,
   QQ_SINGLE_MESSAGE_MAX_CHARS,
   countGroupPromptMentions,
   resolveGroupPromptMentions,
@@ -178,6 +179,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
     let capturedPrompt = '';
     let capturedSystem = '';
     let sendToolDescription: string | undefined;
+    let forwardToolDescription: string | undefined;
     let rejectLongMsgRes: Record<string, unknown> | undefined;
     let stripMarkdownRes: Record<string, unknown> | undefined;
     let forwardBundleRes: Record<string, unknown> | undefined;
@@ -200,6 +202,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
         const listed = await invokeMcp(mcpUrl, mcpHeaders, 'tools/list', {}, bridge?.chatMcp);
         const tools = listed.result as { tools?: Array<{ name: string; description: string }> };
         sendToolDescription = tools.tools?.find(tool => tool.name === 'send_message')?.description;
+        forwardToolDescription = tools.tools?.find(tool => tool.name === 'send_forward_bundle')?.description;
 
         // 1. Over 100 chars -> rejected, NOT sent
         rejectLongMsgRes = await invokeMcp(mcpUrl, mcpHeaders, 'tools/call', {
@@ -289,7 +292,11 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       );
       assert.equal(resolveBridgeSystemPrompt(v3Legacy), DEFAULT_SYSTEM_PROMPT);
       assert.ok(capturedSystem.includes('不得超过 100 字'));
-      assert.match(sendToolDescription ?? '', /按完整意思拆成 2～3 条短消息.*分别调用一次 send_message/u);
+      assert.ok(sendToolDescription?.includes(GROUP_SHORT_REPLY_GUIDANCE));
+      assert.ok(capturedSystem.includes(GROUP_SHORT_REPLY_GUIDANCE));
+      assert.ok(capturedPrompt.includes(GROUP_SHORT_REPLY_GUIDANCE));
+      assert.match(forwardToolDescription ?? '', /无需另发导语/u);
+      assert.doesNotMatch([sendToolDescription, forwardToolDescription].join('\n'), /拆成 2～3|收敛为 1～2|分条发送/u);
       assert.match(sendToolDescription ?? '', /reply_to_msg_ref/u);
       assert.ok(capturedSystem.includes('严禁使用任何 Markdown 符号'));
       assert.ok(capturedSystem.includes('严禁主动发送链接'));
@@ -305,7 +312,7 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       assert.equal(longResult?.isError, true);
       const longErrText = longResult?.content?.[0]?.text ?? '';
       assert.ok(longErrText.includes('100 字上限'));
-      assert.match(longErrText, /按完整意思拆成 2～3 条短消息.*分别调用一次 send_message/u);
+      assert.ok(longErrText.includes(GROUP_SHORT_REPLY_GUIDANCE));
       assert.ok(longErrText.includes('send_forward_bundle'));
 
       // 2. Markdown auto-stripped & model notified
@@ -512,7 +519,7 @@ test('write_workspace_file supports strict base64 binary payloads and send_messa
   }
 });
 
-test('AcpBridge preserves comma clauses in MCP send_message even when humanlike postprocessing is enabled', async () => {
+test('group reply guidance does not split clauses, truncate long replies or prevent a third send', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-hl-no-split-'));
   try {
     const tomlPath = path.join(tmpDir, 'susuro.toml');
@@ -554,6 +561,8 @@ typo_rate = 0
     const textDelays: number[] = [];
     let sendRes: Record<string, unknown> | undefined;
     let sendRes2: Record<string, unknown> | undefined;
+    const extraText = '这是对方要求的详细说明，保留完整原文。'.repeat(4);
+    assert.ok(extraText.length > 40 && extraText.length <= QQ_SINGLE_MESSAGE_MAX_CHARS);
     let bridge: AcpBridge | undefined;
     let mcpUrl = '';
     let mcpHeaders: Record<string, string> = {};
@@ -579,6 +588,10 @@ typo_rate = 0
           arguments: {
             segments: [{ type: 'text', text: '前两天你还吐槽 DeepSeek 的 OCR 老返回空，聊了 dsh 和 nix shell。' }],
           },
+        }, bridge?.chatMcp);
+        await invokeMcp(mcpUrl, mcpHeaders, 'tools/call', {
+          name: 'send_message',
+          arguments: { segments: [{ type: 'text', text: extraText }] },
         }, bridge?.chatMcp);
         return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
       },
@@ -633,8 +646,11 @@ typo_rate = 0
       const result2 = sendRes2?.result as { isError?: boolean };
       assert.equal(result?.isError, false);
       assert.equal(result2?.isError, false);
-      assert.equal(onebot.sent.length, 2);
-      assert.equal(textDelays.length, 2);
+      assert.equal(onebot.sent.length, 3);
+      const third = onebot.sent[2]!.action;
+      assert.equal(third.action, 'send_group_msg');
+      assert.deepEqual(third.params.message, [{ type: 'text', data: { text: extraText.slice(0, -1) } }]);
+      assert.equal(textDelays.length, 3);
       assert.ok(textDelays[0]! <= 2600, `first bubble delay should be <=2600ms, got ${textDelays[0]}`);
       assert.ok(textDelays[1]! <= 1800, `burst follow-up delay should be <=1800ms, got ${textDelays[1]}`);
       const sent = onebot.sent[0]!.action;
