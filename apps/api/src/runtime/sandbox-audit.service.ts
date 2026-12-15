@@ -1,7 +1,7 @@
-import { lstat, open, readdir } from 'node:fs/promises';
+import { lstat, open, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import type { ConfigService } from '@susuro/core';
+import { toOpaqueSandboxKey, type ConfigService } from '@susuro/core';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
 
 async function measureDir(dir: string): Promise<{ totalBytes: number; fileCount: number }> {
@@ -46,9 +46,9 @@ export class SandboxAuditService {
   ) {}
 
   async listSandboxes() {
-    const cfg = this.runtime.configService.get().sandbox;
+    const { sandbox: cfg, groups } = this.runtime.configService.get();
     const now = Date.now();
-    if (this.sandboxCache && this.sandboxCache.expiresAt > now) {
+    if (this.sandboxCache?.value.config === cfg && this.sandboxCache.expiresAt > now) {
       return this.sandboxCache.value;
     }
 
@@ -60,6 +60,14 @@ export class SandboxAuditService {
         return { config: cfg, items: [] };
       }
       throw error;
+    }
+
+    const salt = await readFile(path.join(cfg.rootDir, '.scope-salt')).catch(() => undefined);
+    const scopesByKey = new Map<string, string>();
+    if (salt?.length === 32) {
+      for (const scopeId of Object.keys(groups)) {
+        scopesByKey.set(toOpaqueSandboxKey(scopeId, salt), scopeId);
+      }
     }
 
     const items = [];
@@ -75,19 +83,20 @@ export class SandboxAuditService {
         : entry.name.startsWith('private_')
           ? `private:${entry.name.slice('private_'.length)}`
           : entry.name;
+      const { maxBytes, maxFiles } = this.runtime.sandbox.workspaces.getQuotaLimits(scopesByKey.get(entry.name) ?? scopeId);
+      const totalBytes = wsStats.totalBytes + tmpStats.totalBytes;
+      const fileCount = wsStats.fileCount + tmpStats.fileCount;
 
       items.push({
         scopeKey: entry.name,
         scopeId,
         workspaceDir: wsDir,
-        totalBytes: wsStats.totalBytes + tmpStats.totalBytes,
-        fileCount: wsStats.fileCount + tmpStats.fileCount,
+        totalBytes,
+        fileCount,
         tmpFileCount: tmpStats.fileCount,
-        maxBytes: cfg.maxWorkspaceBytes,
-        maxFiles: cfg.maxWorkspaceFiles,
-        quotaOk:
-          wsStats.totalBytes + tmpStats.totalBytes <= cfg.maxWorkspaceBytes &&
-          wsStats.fileCount + tmpStats.fileCount <= cfg.maxWorkspaceFiles,
+        maxBytes,
+        maxFiles,
+        quotaOk: totalBytes <= maxBytes && fileCount <= maxFiles,
       });
     }
 

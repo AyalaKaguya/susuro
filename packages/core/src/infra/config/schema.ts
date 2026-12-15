@@ -296,10 +296,12 @@ const HumanlikeTomlSchema = z.object({
   l1_phrases: z.unknown().optional(),
 }).strict().transform(({ l1_phrases: _retiredPhrases, l2_fast_model_enabled: _retiredFastReply, ...config }) => config);
 
+const WorkspaceBytesSchema = z.number().int().min(1024);
+
 const SandboxTomlSchema = z.object({
   root_dir: z.string().min(1).optional(),
   executor: SandboxExecutorTypeSchema.optional(),
-  max_workspace_bytes: z.number().int().min(1024).max(2_147_483_648).optional(),
+  max_workspace_bytes: WorkspaceBytesSchema.max(2_147_483_648).optional(),
   max_workspace_files: z.number().int().min(1).max(50_000).optional(),
   exec_timeout_ms: z.number().int().min(500).max(300_000).optional(),
   max_output_bytes: z.number().int().min(256).max(1_048_576).optional(),
@@ -393,6 +395,8 @@ const GroupOverrideTomlSchema = z.object({
     cleanup_enabled: true,
     file_retention_days: true,
     cleanup_interval_days: true,
+  }).extend({
+    max_workspace_bytes: WorkspaceBytesSchema.optional(),
   }).optional(),
   firewall: FirewallTomlSchema.optional(),
   acp: AcpGroupModelTomlSchema.extend({

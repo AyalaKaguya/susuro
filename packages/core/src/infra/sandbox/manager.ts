@@ -19,7 +19,7 @@ export class SandboxManager {
   readonly workspaces: WorkspaceManager;
 
   constructor(
-    private readonly getConfig: () => SandboxConfig,
+    private readonly getConfig: (scopeId?: string) => SandboxConfig,
     private readonly audit?: AuditLogger,
   ) {
     this.workspaces = new WorkspaceManager(getConfig);

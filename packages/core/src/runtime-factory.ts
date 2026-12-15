@@ -79,7 +79,10 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
     || awareness.roster.hasMemberInGroups(userId, managedGroupIds),
   );
 
-  const sandbox = new SandboxManager(() => configService.get().sandbox, permission.audit);
+  const sandbox = new SandboxManager(
+    scopeId => scopeId === undefined ? configService.get().sandbox : configService.getEffectiveGroupConfig(scopeId).sandbox,
+    permission.audit,
+  );
   const acp = new StdioAcpClient(
     initial.acp,
     (ctx, req) => permission.evaluateToolPermission(ctx, req),

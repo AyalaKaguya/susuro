@@ -6,7 +6,47 @@ import test from 'node:test';
 import { ConflictException, UnprocessableEntityException } from '@nestjs/common';
 import { FirewallConsoleService } from './firewall-console.service.js';
 import { MemoryLabService } from './memory-lab.service.js';
+import { SandboxAuditService } from './sandbox-audit.service.js';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
+
+test('a group workspace can reload a quota above 2 GiB without raising the default', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'susuro-group-quota-'));
+  const config = '[qq]\nurl = "ws://127.0.0.1:3001"\nbot_id = 12345\ngroup_ids = [11111, 22222]\n'
+    + '\n[sandbox]\nmax_workspace_bytes = 1024\n';
+  await writeFile(path.join(dir, 'susuro.toml'), config);
+  const prevRoot = process.env.SUSURO_ROOT;
+  process.env.SUSURO_ROOT = dir;
+  const runtime = new SusuroRuntimeService();
+  const sandboxAudit = new SandboxAuditService(runtime);
+  try {
+    const workspaces = runtime.sandbox.workspaces;
+    const group = await workspaces.ensureWorkspace('11111');
+    const other = await workspaces.ensureWorkspace('22222');
+    await writeFile(path.join(group.workspaceDir, 'data.bin'), Buffer.alloc(2048));
+    assert.equal((await workspaces.checkQuota('11111')).ok, false);
+    assert.equal((await sandboxAudit.listSandboxes()).items.find(item => item.scopeKey === group.scopeKey)?.quotaOk, false);
+
+    const maxBytes = 18 * 1024 ** 3;
+    await runtime.writeAndReloadToml(`${config}\n[groups.11111.sandbox]\nmax_workspace_bytes = ${maxBytes}\n`);
+
+    const workspace = await runtime.sandbox.prepareSessionWorkspace('11111', 'workspace-rw');
+    assert.equal(workspace.cwd, group.workspaceDir);
+    assert.equal(workspace.quota.ok, true);
+    assert.equal(workspace.quota.maxBytes, maxBytes);
+    assert.equal((await workspaces.checkQuota('22222')).maxBytes, 1024);
+
+    const listed = await sandboxAudit.listSandboxes();
+    const listedGroup = listed.items.find(item => item.scopeKey === group.scopeKey);
+    assert.equal(listedGroup?.maxBytes, maxBytes);
+    assert.equal(listedGroup?.quotaOk, true);
+    assert.equal(listed.items.find(item => item.scopeKey === other.scopeKey)?.maxBytes, 1024);
+  } finally {
+    await runtime.onModuleDestroy();
+    if (prevRoot === undefined) delete process.env.SUSURO_ROOT;
+    else process.env.SUSURO_ROOT = prevRoot;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('general settings retain current group prompts across stale edits, explicit resets and group removal', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'susuro-group-prompt-'));

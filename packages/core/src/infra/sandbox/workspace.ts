@@ -83,7 +83,7 @@ async function ensureDirectory(dir: string): Promise<void> {
  * Manages isolated per-conversation directories with path-traversal protection and quotas.
  */
 export class WorkspaceManager {
-  constructor(private readonly getConfig: () => SandboxConfig) {}
+  constructor(private readonly getConfig: (scopeId?: string) => SandboxConfig) {}
 
   async ensureWorkspace(scopeId: string): Promise<SandboxWorkspace> {
     const cfg = this.getConfig();
@@ -159,8 +159,13 @@ export class WorkspaceManager {
     return candidate;
   }
 
+  getQuotaLimits(scopeId: string): Pick<QuotaStatus, 'maxBytes' | 'maxFiles'> {
+    const cfg = this.getConfig(scopeId);
+    return { maxBytes: cfg.maxWorkspaceBytes, maxFiles: cfg.maxWorkspaceFiles };
+  }
+
   async checkQuota(scopeId: string): Promise<QuotaStatus> {
-    const cfg = this.getConfig();
+    const { maxBytes, maxFiles } = this.getQuotaLimits(scopeId);
     const ws = await this.ensureWorkspace(scopeId);
     const stats = { totalBytes: 0, fileCount: 0 };
 
@@ -168,11 +173,11 @@ export class WorkspaceManager {
     await this.walkDir(ws.tmpDir, stats);
 
     return {
-      ok: stats.totalBytes <= cfg.maxWorkspaceBytes && stats.fileCount <= cfg.maxWorkspaceFiles,
+      ok: stats.totalBytes <= maxBytes && stats.fileCount <= maxFiles,
       totalBytes: stats.totalBytes,
       fileCount: stats.fileCount,
-      maxBytes: cfg.maxWorkspaceBytes,
-      maxFiles: cfg.maxWorkspaceFiles,
+      maxBytes,
+      maxFiles,
     };
   }
 
