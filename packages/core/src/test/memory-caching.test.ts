@@ -72,6 +72,23 @@ test('memory gateway keeps the configured reasoning effort when retrying without
   assert.equal(payloads[1]?.response_format, undefined);
 });
 
+test('memory consolidation allows slow graph completions beyond the shared gateway timeout', async t => {
+  const { signal } = new AbortController();
+  const timeout = t.mock.method(AbortSignal, 'timeout', () => signal);
+  t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    assert.equal(init?.signal, signal);
+    return Response.json({ choices: [{ message: { content: '{"entities":[],"relations":[]}' } }] });
+  });
+  const adapter = createGatewayChatAdapter({ baseUrl: 'https://gateway.example/v1', model: 'test' });
+
+  await adapter.complete({
+    stage: 'graph', batchId: 'batch-test', model: 'test',
+    systemPrompt: 'Return JSON.', userPrompt: 'Extract entities and relations.',
+  });
+
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[150_000]]);
+});
+
 test('Iter 1: episodes / graph / social prompts share identical system & batch user prefix for KV cache', () => {
   const sample = BUILTIN_SAMPLE_MESSAGES.slice(0, 6);
   const epBuilt = buildEpisodesPrompt('batch-001', sample);

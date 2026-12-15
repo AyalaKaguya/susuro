@@ -148,6 +148,7 @@ export interface MemoryPromptRecallResult {
   readonly durationMs: number;
 }
 
+const MEMORY_CHAT_TIMEOUT_MS = 150_000;
 const MAX_JSON_RETRIES = 2;
 const NON_RETRYABLE_GATEWAY_STATUSES = new Set([400, 401, 402, 403, 404]);
 
@@ -174,6 +175,7 @@ export function createGatewayChatAdapter(endpoint: MemoryLlmEndpointConfig): Mem
         ...(input.promptCacheKey ? { promptCacheKey: input.promptCacheKey } : {}),
         jsonMode: true,
         reasoningEffort: endpoint.reasoningEffort,
+        timeoutMs: MEMORY_CHAT_TIMEOUT_MS,
       });
       return {
         content: res.content,
