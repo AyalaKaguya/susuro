@@ -56,7 +56,7 @@ export function MemoryGraphCanvas({
   const [minConfidence, setMinConfidence] = useState(0);
   const [debouncedMinConfidence, setDebouncedMinConfidence] = useState(0);
   const [upToBatchId, setUpToBatchId] = useState('');
-  const [showAllNodes, setShowAllNodes] = useState(false);
+  const [showAllNodes, setShowAllNodes] = useState(true);
   const [snapshot, setSnapshot] = useState<{
     readonly scopeId: string;
     readonly queryKey: string;
@@ -86,7 +86,7 @@ export function MemoryGraphCanvas({
   }, [minConfidence]);
 
   useEffect(() => {
-    setShowAllNodes(false);
+    setShowAllNodes(true);
     setEvidenceCache({});
     setFetchedEvidenceIds(new Set());
     setVisibleEvidenceCount(EVIDENCE_PAGE_SIZE);
@@ -401,6 +401,7 @@ export function MemoryGraphCanvas({
       <MemoryGraphStage
         key={scopeId}
         graph={graph}
+        selectedEntityId={selectedNodeId}
         onEntityClick={id => {
           if (snapshot?.queryKey !== queryKey) return;
           setSelectedNodeId(id);
@@ -527,7 +528,7 @@ export function MemoryGraphCanvas({
           ) : bundleRelations.length ? (
             <>
               <SheetHeader className="border-b pr-10">
-                <SheetTitle>组间关系</SheetTitle>
+                <SheetTitle>多重关系</SheetTitle>
                 <SheetDescription>共 {bundleRelations.length} 条关系，选择一条查看原消息。</SheetDescription>
               </SheetHeader>
               <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-4 memory-scroll">

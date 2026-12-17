@@ -1,188 +1,224 @@
-import type { EdgeData, GraphData, NodeData } from '@antv/g6';
 import type { MemoryEntityType, MemoryGraphResponse, MemoryRelationRecord } from '@susuro/contracts';
-import { nodeRadius, type buildMemoryGraphLayout } from './memory-graph-layout';
+import type { CoreViewportHint, MemoryGraphLayout } from './memory-graph-layout';
 
-const GROUP_WIDTH = 140;
-const GROUP_HEIGHT = 46;
-
-function groupName(names: readonly string[]) {
-  const name = names.join(' · ');
-  const characters = Array.from(name);
-  return characters.length > 12 ? `${characters.slice(0, 11).join('')}…` : name;
+export interface RenderNode {
+  readonly entityId: string;
+  readonly canonicalName: string;
+  readonly entityType: MemoryEntityType;
+  readonly color: string;
+  x: number;
+  y: number;
+  readonly radius: number;
+  readonly degree: number;
+  readonly mentionCount: number;
+  readonly importance: number;
+  readonly communityId: string;
 }
 
-export function buildMemoryGraphProjection(
+export interface RenderEdge {
+  readonly id: string;
+  readonly sourceIdx: number;
+  readonly targetIdx: number;
+  readonly relationIds: readonly string[];
+  readonly primaryPredicate: string;
+  readonly weight: number;
+  readonly curveOffset: number;
+}
+
+export interface NodeAdjacency {
+  readonly neighborIndices: ReadonlySet<number>;
+  readonly edgeIndices: ReadonlySet<number>;
+}
+
+export interface SpatialGrid {
+  readonly cellSize: number;
+  readonly cells: Map<number, number[]>;
+}
+
+export interface MemoryGraphScene {
+  readonly nodes: RenderNode[];
+  readonly nodeById: ReadonlyMap<string, RenderNode>;
+  readonly nodeIndexById: ReadonlyMap<string, number>;
+  readonly edges: RenderEdge[];
+  readonly neighborsByNode: ReadonlyMap<number, NodeAdjacency>;
+  readonly spatialGrid: SpatialGrid;
+  readonly bounds: MemoryGraphLayout['bounds'];
+  readonly coreRegion: CoreViewportHint;
+}
+
+const SPATIAL_CELL_SIZE = 120;
+
+export function packGridCell(gx: number, gy: number): number {
+  return ((gx + 32768) << 16) ^ (gy + 32768);
+}
+
+function buildSpatialGrid(nodes: readonly RenderNode[]): SpatialGrid {
+  const cells = new Map<number, number[]>();
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!;
+    const gx = Math.floor(node.x / SPATIAL_CELL_SIZE);
+    const gy = Math.floor(node.y / SPATIAL_CELL_SIZE);
+    const key = packGridCell(gx, gy);
+    const bucket = cells.get(key);
+    if (bucket) bucket.push(i);
+    else cells.set(key, [i]);
+  }
+  return { cellSize: SPATIAL_CELL_SIZE, cells };
+}
+
+export function updateSceneNodePosition(
+  scene: MemoryGraphScene,
+  entityId: string,
+  nextX: number,
+  nextY: number,
+): void {
+  const idx = scene.nodeIndexById.get(entityId);
+  if (idx === undefined) return;
+  const node = scene.nodes[idx]!;
+  const oldGx = Math.floor(node.x / scene.spatialGrid.cellSize);
+  const oldGy = Math.floor(node.y / scene.spatialGrid.cellSize);
+  const newGx = Math.floor(nextX / scene.spatialGrid.cellSize);
+  const newGy = Math.floor(nextY / scene.spatialGrid.cellSize);
+
+  node.x = nextX;
+  node.y = nextY;
+
+  if (oldGx !== newGx || oldGy !== newGy) {
+    const oldKey = packGridCell(oldGx, oldGy);
+    const oldBucket = scene.spatialGrid.cells.get(oldKey);
+    if (oldBucket) {
+      const pos = oldBucket.indexOf(idx);
+      if (pos !== -1) oldBucket.splice(pos, 1);
+      if (oldBucket.length === 0) scene.spatialGrid.cells.delete(oldKey);
+    }
+    const newKey = packGridCell(newGx, newGy);
+    const newBucket = scene.spatialGrid.cells.get(newKey);
+    if (newBucket) newBucket.push(idx);
+    else scene.spatialGrid.cells.set(newKey, [idx]);
+  }
+}
+
+export function buildMemoryGraphScene(
   graph: MemoryGraphResponse,
-  layout: ReturnType<typeof buildMemoryGraphLayout>,
-  expandedGroups: ReadonlySet<string>,
+  layout: MemoryGraphLayout,
   colors: Record<MemoryEntityType, string>,
-  isDark = false,
-) {
-  const palette = isDark
-    ? {
-        groupFill: '#1e293b',
-        groupStroke: '#60a5fa',
-        groupLabelFill: '#f1f5f9',
-        nodeStroke: 'rgba(226, 232, 240, 0.85)',
-        labelFill: '#f8fafc',
-        labelBgFill: 'rgba(15, 23, 42, 0.88)',
-        edgeStroke: '#94a3b8',
-        edgeOpacityCompact: 0.22,
-        edgeOpacityNormal: 0.45,
-        edgeLabelFill: '#f8fafc',
-        edgeLabelBgFill: 'rgba(15, 23, 42, 0.92)',
-      }
-    : {
-        groupFill: '#dbeafe',
-        groupStroke: '#6d9bdb',
-        groupLabelFill: '#183b67',
-        nodeStroke: '#ffffff',
-        labelFill: '#172033',
-        labelBgFill: 'rgba(248, 250, 252, 0.92)',
-        edgeStroke: '#64748b',
-        edgeOpacityCompact: 0.35,
-        edgeOpacityNormal: 0.55,
-        edgeLabelFill: '#172033',
-        edgeLabelBgFill: '#f8fafc',
-      };
-  const nodes: NodeData[] = [];
-  const edges: EdgeData[] = [];
-  const nodeEntities = new Map<string, string>();
-  const nodeGroups = new Map<string, string>();
-  const edgeRelations = new Map<string, string[]>();
-  const visibleNodes = new Map<string, string>();
-  const entities = new Map(graph.entities.map(entity => [entity.entityId, entity]));
+  draggedPositions?: ReadonlyMap<string, { readonly x: number; readonly y: number }>,
+): MemoryGraphScene {
+  const nodes: RenderNode[] = [];
 
-  let estimatedVisibleNodes = 0;
-  for (const group of layout.groups) {
-    estimatedVisibleNodes += group.entityIds.length > 1 && !expandedGroups.has(group.id) ? 1 : group.entityIds.length;
-  }
-  const compactMode = estimatedVisibleNodes > 180;
-
-  for (const group of layout.groups) {
-    const members = group.entityIds.map(id => entities.get(id)!);
-    if (members.length > 1 && !expandedGroups.has(group.id)) {
-      const id = `group:${group.id}`;
-      const ranked = [...members].sort((a, b) => b.mentionCount - a.mentionCount || a.entityId.localeCompare(b.entityId));
-      const names = ranked.slice(0, 2).map(entity => entity.canonicalName);
-      const center = { x: 0, y: 0 };
-      for (const entity of members) {
-        const point = layout.positions.get(entity.entityId)!;
-        center.x += point.x / members.length;
-        center.y += point.y / members.length;
-        visibleNodes.set(entity.entityId, id);
-      }
-      nodeGroups.set(id, group.id);
-      nodes.push({
-        id,
-        type: 'rect',
-        data: { name: names.join(' · '), count: members.length },
-        style: {
-          ...center,
-          size: [GROUP_WIDTH, GROUP_HEIGHT],
-          radius: 9,
-          fill: palette.groupFill,
-          stroke: palette.groupStroke,
-          lineWidth: 1.5,
-          labelText: `${groupName(names)}\n${members.length} 个节点`,
-          labelPlacement: 'center',
-          labelFill: palette.groupLabelFill,
-          labelFontWeight: 600,
-          labelFontSize: 11,
-          labelLineHeight: 15,
-          cursor: 'pointer',
-        },
-      });
-      continue;
-    }
-
-    for (const entity of members) {
-      const id = `entity:${entity.entityId}`;
-      visibleNodes.set(entity.entityId, id);
-      nodeEntities.set(id, entity.entityId);
-      nodes.push({
-        id,
-        type: 'circle',
-        data: { name: entity.canonicalName, mentionCount: entity.mentionCount },
-        style: {
-          ...layout.positions.get(entity.entityId),
-          size: nodeRadius(entity) * 2,
-          fill: colors[entity.entityType],
-          stroke: palette.nodeStroke,
-          lineWidth: compactMode ? 1 : 2,
-          labelText: entity.canonicalName,
-          labelPlacement: 'bottom',
-          labelFontSize: compactMode ? 11 : 12,
-          labelFontWeight: 500,
-          labelWordWrap: true,
-          labelMaxLines: 1,
-          labelMaxWidth: compactMode ? 124 : 144,
-          labelBackground: true,
-          labelBackgroundFill: palette.labelBgFill,
-          labelBackgroundRadius: 4,
-          labelPadding: compactMode ? [1, 3] : [1, 4],
-          labelFill: palette.labelFill,
-          cursor: 'pointer',
-        },
-      });
-    }
-  }
-
-  const groupsByPair = new Map<string, { source: string; target: string; relations: MemoryRelationRecord[] }>();
-  for (const relation of graph.relations) {
-    const source = visibleNodes.get(relation.sourceEntityId);
-    const target = visibleNodes.get(relation.targetEntityId);
-    if (!source || !target) continue;
-    const involvesGroup = nodeGroups.has(source) || nodeGroups.has(target);
-    if (involvesGroup && source === target) continue;
-    const id = involvesGroup ? `bundle:${JSON.stringify([source, target])}` : `relation:${relation.relationId}`;
-    const bundle = groupsByPair.get(id);
-    if (bundle) bundle.relations.push(relation);
-    else groupsByPair.set(id, { source, target, relations: [relation] });
-  }
-
-  const parallel = new Map<string, EdgeData[]>();
-  for (const [id, { source, target, relations }] of groupsByPair) {
-    const text = relations.length === 1 ? relations[0]!.predicate : `${relations.length} 条关系`;
-    const edge: EdgeData = {
-      id,
-      source,
-      target,
-      style: {
-        stroke: palette.edgeStroke,
-        strokeOpacity: compactMode ? palette.edgeOpacityCompact : palette.edgeOpacityNormal,
-        lineWidth: Math.min(3, 1 + Math.log2(relations.length) * 0.5),
-        endArrow: !compactMode || relations.length > 1,
-        endArrowSize: 7,
-        increasedLineWidthForHitTesting: compactMode ? 4 : 7,
-        label: false,
-        labelText: text,
-        labelAutoRotate: false,
-        labelFontSize: 11,
-        labelFill: palette.edgeLabelFill,
-        labelBackground: true,
-        labelBackgroundFill: palette.edgeLabelBgFill,
-        labelBackgroundRadius: 4,
-        cursor: 'pointer',
-      },
-    };
-    edgeRelations.set(id, relations.map(relation => relation.relationId));
-    edges.push(edge);
-    const pair = JSON.stringify([source, target].sort());
-    const siblings = parallel.get(pair);
-    if (siblings) siblings.push(edge);
-    else parallel.set(pair, [edge]);
-  }
-  for (const siblings of parallel.values()) {
-    if (siblings.length <= 1) continue;
-    siblings.sort((a, b) => a.id!.localeCompare(b.id!));
-    siblings.forEach((edge, index) => {
-      const direction = edge.source < edge.target ? 1 : -1;
-      const offset = (index - (siblings.length - 1) / 2) * 22;
-      edge.type = 'quadratic';
-      edge.style = { ...edge.style, curveOffset: direction * offset };
+  for (const entity of graph.entities) {
+    const placement = layout.positions.get(entity.entityId);
+    if (!placement) continue;
+    const override = draggedPositions?.get(entity.entityId);
+    nodes.push({
+      entityId: entity.entityId,
+      canonicalName: entity.canonicalName,
+      entityType: entity.entityType,
+      color: colors[entity.entityType],
+      x: override ? override.x : placement.x,
+      y: override ? override.y : placement.y,
+      radius: placement.radius,
+      degree: placement.degree,
+      mentionCount: entity.mentionCount,
+      importance: placement.importance,
+      communityId: placement.communityId,
     });
   }
-  const data: GraphData = { nodes, edges };
-  return { data, nodeEntities, nodeGroups, edgeRelations, compactMode };
+
+  // Sort ascending by importance so prominent hubs paint on top of peripheral leaves.
+  nodes.sort((a, b) => a.importance - b.importance || a.entityId.localeCompare(b.entityId));
+
+  const nodeById = new Map<string, RenderNode>();
+  const nodeIndexById = new Map<string, number>();
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!;
+    nodeById.set(node.entityId, node);
+    nodeIndexById.set(node.entityId, i);
+  }
+
+  const directedBundles = new Map<string, {
+    sourceIdx: number;
+    targetIdx: number;
+    relations: MemoryRelationRecord[];
+    weight: number;
+    bestRel: MemoryRelationRecord;
+  }>();
+
+  for (const rel of graph.relations) {
+    const sIdx = nodeIndexById.get(rel.sourceEntityId);
+    const tIdx = nodeIndexById.get(rel.targetEntityId);
+    if (sIdx === undefined || tIdx === undefined || sIdx === tIdx) continue;
+    const dirKey = `${sIdx}->${tIdx}`;
+    const existing = directedBundles.get(dirKey);
+    if (existing) {
+      existing.relations.push(rel);
+      existing.weight += rel.weight;
+      if (
+        rel.confidence > existing.bestRel.confidence
+        || (rel.confidence === existing.bestRel.confidence && rel.weight > existing.bestRel.weight)
+      ) {
+        existing.bestRel = rel;
+      }
+    } else {
+      directedBundles.set(dirKey, {
+        sourceIdx: sIdx,
+        targetIdx: tIdx,
+        relations: [rel],
+        weight: rel.weight,
+        bestRel: rel,
+      });
+    }
+  }
+
+  const edges: RenderEdge[] = [];
+  const adjTemp = new Map<number, { neighborIndices: Set<number>; edgeIndices: Set<number> }>();
+  const getAdj = (idx: number) => {
+    let entry = adjTemp.get(idx);
+    if (!entry) {
+      entry = { neighborIndices: new Set<number>(), edgeIndices: new Set<number>() };
+      adjTemp.set(idx, entry);
+    }
+    return entry;
+  };
+
+  for (const [dirKey, bundle] of directedBundles) {
+    const hasReverse = directedBundles.has(`${bundle.targetIdx}->${bundle.sourceIdx}`);
+    const edgeIdx = edges.length;
+    const relationIds = bundle.relations.map(r => r.relationId);
+    const primaryPredicate = bundle.relations.length === 1
+      ? bundle.bestRel.predicate
+      : `${bundle.bestRel.predicate} (+${bundle.relations.length - 1})`;
+
+    edges.push({
+      id: bundle.relations.length === 1 ? bundle.bestRel.relationId : `bundle:${dirKey}`,
+      sourceIdx: bundle.sourceIdx,
+      targetIdx: bundle.targetIdx,
+      relationIds,
+      primaryPredicate,
+      weight: bundle.weight,
+      // Positive offset bends right of travel direction, separating A->B and B->A symmetrically.
+      curveOffset: hasReverse ? 16 : 0,
+    });
+
+    const sAdj = getAdj(bundle.sourceIdx);
+    sAdj.neighborIndices.add(bundle.targetIdx);
+    sAdj.edgeIndices.add(edgeIdx);
+
+    const tAdj = getAdj(bundle.targetIdx);
+    tAdj.neighborIndices.add(bundle.sourceIdx);
+    tAdj.edgeIndices.add(edgeIdx);
+  }
+
+  const spatialGrid = buildSpatialGrid(nodes);
+
+  return {
+    nodes,
+    nodeById,
+    nodeIndexById,
+    edges,
+    neighborsByNode: adjTemp,
+    spatialGrid,
+    bounds: layout.bounds,
+    coreRegion: layout.coreRegion,
+  };
 }
