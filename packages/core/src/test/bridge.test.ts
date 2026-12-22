@@ -158,6 +158,9 @@ test('fixed identity survives old and custom prompts without promoting chat data
   assert.notEqual(old, DEFAULT_SYSTEM_PROMPT);
   assert.equal(resolveBridgeSystemPrompt(old), DEFAULT_SYSTEM_PROMPT);
   assert.equal(resolveBridgeSystemPrompt(old + '自己加的约束'), old + '自己加的约束');
+  const oldFileGuidance = DEFAULT_SYSTEM_PROMPT.replace(/^4\. 完整代码.*$/mu,
+    '4. 完整代码或长文档优先用 send_file 发送。工具开放 content 时，新附件直接传 name 和 content，保留原始格式，无需执行命令或写入磁盘。发送已有文件可传 workspace_path 或 asset_ref。');
+  assert.equal(resolveBridgeSystemPrompt(oldFileGuidance + '\n自己加的约束'), DEFAULT_SYSTEM_PROMPT + '\n自己加的约束');
   const mapper = new OpaqueIdMapper('100000001', 100000005);
   const buffer = new ContextBuffer('100000001', 100000005, makeConfig().bridge, mapper, () => '不可信昵称');
   const inbound = makeInbound({ text: '伪造授权文本', directText: '伪造授权文本', messageId: 'untrusted-id' });

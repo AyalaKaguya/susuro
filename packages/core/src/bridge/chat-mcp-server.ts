@@ -21,6 +21,7 @@ import { DEFAULT_SCHEDULED_TIMEZONE, isValidTimeZone, parseScheduledScope, valid
 import { VIDEO_MAX_WINDOW_SECONDS, type ChatVideoHooks } from './video.js';
 import {
   GROUP_SHORT_REPLY_GUIDANCE,
+  MAX_INLINE_FILE_BYTES,
   QQ_SINGLE_MESSAGE_MAX_CHARS,
   countVisibleChars,
   formatMarkdownKindsZh,
@@ -936,7 +937,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
   },
   {
     name: 'write_workspace_file',
-    description: '在当前会话工作区内创建、覆盖或追加写入文件（建议输出到 outbox/；inbox/ 为只读区禁止写入，所有写入受配额约束并自动审计）。文本文件使用默认 encoding="utf8"，PNG/GIF/PDF 等二进制文件直接传 base64（或 data URI）并设 encoding="base64"。',
+    description: '在当前会话的可写工作区内创建、覆盖或追加文件，写入受配额约束并自动审计。需要发送的大文件先写到 outbox/，再用 send_file 的 workspace_path 引用返回的 path。文本默认用 utf8，二进制文件传 base64 或 data URI 并设 encoding="base64"。',
     annotations: WORKSPACE_WRITE_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -1057,7 +1058,7 @@ function sendFileTool(allowContent: boolean): ToolDefinition {
   return {
     name: 'send_file',
     description: allowContent
-      ? '向当前会话发送附件。新文件直接传 name 和 content，无需命令或写入工作区。已有文件传 workspace_path 或 asset_ref。三种来源只选一种。'
+      ? `向当前会话发送附件。小文件可直接传 name 和 content，解码后最多 ${MAX_INLINE_FILE_BYTES} 字节。超过上限的文件（如大型 HTML 或长文档）必须先用 write_workspace_file 写入 outbox/，再传 workspace_path（如 outbox/report.html）。已有附件可用 asset_ref。三种来源只选一种。`
       : '将当前会话已有文件作为附件发送。传 workspace_path 或 asset_ref，二选一。',
     annotations: OUTBOUND_ANNOTATIONS,
     inputSchema: {
@@ -1067,7 +1068,7 @@ function sendFileTool(allowContent: boolean): ToolDefinition {
         asset_ref: { type: 'string', description: '已有文件资产句柄' },
         name: { type: 'string', description: allowContent ? '显示文件名，生成新附件时必填，含扩展名、不含路径。' : '可选，发送时显示的文件名' },
         ...(allowContent ? {
-          content: { type: 'string', minLength: 1, description: '直接传文件原文，保留缩进和换行。解码后 1 到 2097152 字节。' },
+          content: { type: 'string', minLength: 1, description: `仅用于小文件，保留缩进和换行。解码后 1 到 ${MAX_INLINE_FILE_BYTES} 字节。超限请先写入工作区，再使用 workspace_path。` },
           encoding: { type: 'string', enum: ['utf8', 'base64'], default: 'utf8', description: '仅用于 content。文本默认 utf8，已有二进制数据用 base64。' },
         } : {}),
       },
@@ -1679,7 +1680,8 @@ export class ChatMcpServer {
     if (!observer) return;
     try {
       const mapper = this.contextStore.getMapper(session.scopeId);
-      const observed = toolName === 'send_file' && 'content' in args ? { ...args, content: '[附件内容已省略]' } : args;
+      const hasFileContent = (toolName === 'send_file' || toolName === 'write_workspace_file') && 'content' in args;
+      const observed = hasFileContent ? { ...args, content: '[附件内容已省略]' } : args;
       const sanitizedArgs = sanitizeToolValue(observed, text => mapper.sanitizeText(text)) as Record<string, unknown>;
       const rawPreview = content
         .map(block => (block.type === 'text' ? block.text : `[image:${block.mimeType}]`))
@@ -1722,6 +1724,9 @@ export class ChatMcpServer {
   private permitsTool(session: SessionState, name: string, perms = this.resolveSessionPermissions(session)): boolean {
     if (perms && (perms.isBlocked || !perms.canTrigger)) return false;
     if (!this.supportsTool(name)) return false;
+    if (name === 'write_workspace_file' && this.callbacks.provideWorkspaceTools?.() !== true) {
+      return this.allowed(session, 'send_files', perms) && this.canWriteWorkspace(session);
+    }
     if (WORKSPACE_READ_TOOL_NAMES.has(name) || WORKSPACE_WRITE_TOOL_NAMES.has(name)) return true;
     if (name === 'exec_sandbox_command') return this.allowed(session, 'admin', perms);
     return TOOL_GROUPS_BY_TOOL.get(name)?.some(key => this.allowed(session, key, perms)) ?? false;
@@ -1885,8 +1890,9 @@ export class ChatMcpServer {
     ];
   }
 
-  // Apply the same adapter boundary to discovery and calls from cached catalogs.
+  // The built-in adapter also needs the workspace writer to prepare large attachments.
   private supportsTool(name: string): boolean {
+    if (name === 'write_workspace_file') return true;
     if (name === 'exec_sandbox_command' || WORKSPACE_READ_TOOL_NAMES.has(name) || WORKSPACE_WRITE_TOOL_NAMES.has(name)) {
       return this.callbacks.provideWorkspaceTools?.() === true;
     }
@@ -3467,7 +3473,9 @@ export class ChatMcpServer {
           async () => {
             if (!relPath) throw new Error('path is required');
             if (typeof args.content !== 'string') throw new Error('content must be a string');
-            const res = await this.contextStore.writeWorkspaceFile(scopeId, { path: relPath, content, mode, encoding });
+            const res = await this.contextStore.writeWorkspaceFile(scopeId, {
+              path: relPath, content, mode, encoding, outboxOnly: this.callbacks.provideWorkspaceTools?.() !== true,
+            });
             return {
               result: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
               meta: { created: res.created, encoding: res.encoding, bytes: res.bytes, previous_bytes: res.previous_bytes, sha256: res.sha256 },

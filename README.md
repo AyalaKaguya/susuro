@@ -34,7 +34,7 @@ susuro/
    - 提供路径穿越/符号链接逃逸校验与工作区字节/文件数配额守卫，并内置可插拔执行器（默认 `none`，支持 `node-permission`、`codex-sandbox` 与 `docker`）。
 5. **群出入站防火墙模块（`packages/core/src/infra/firewall/`）**
    - 上游消息依次经过准入、黑白名单、全文匹配、语义匹配、社交媒体解析、上下文、协议匹配、记忆、群提示词和输入重写，再交给 Agent。全文和语义匹配可命中多条规则，并在阶段轨迹中显示规则和匹配目标。
-   - Agent 的输出先按 `outbound_rewrite_rules` 重写，再分别执行全文和语义匹配。全文阶段检查动作、`@全体成员`、链接和 DLP（包括运行期 `ONEBOT_ACCESS_TOKEN`），语义阶段检查主题与跨消息上下文。匹配覆盖富文本、转发内容和发送的文件名。输出处理检查时段、频率、重复消息和长度，并可通过 `outbound_trim_whitespace` 和 `outbound_drop_empty` 配置去除首尾空白和丢弃空文本。
+   - Agent 的输出先按 `outbound_rewrite_rules` 重写，再分别执行全文和语义匹配。全文阶段检查动作、`@全体成员`、链接和 DLP（包括运行期 `ONEBOT_ACCESS_TOKEN`），语义阶段检查主题与跨消息上下文。匹配覆盖富文本、转发内容、文件名和附件的 UTF-8 正文。输出处理检查时段、频率、重复消息和长度，并可通过 `outbound_trim_whitespace` 和 `outbound_drop_empty` 配置去除首尾空白和丢弃空文本。
    - 重写规则按配置顺序应用，每条规则包含正则 `pattern` 和字面替换文本 `replacement`，可在全局或按群配置。
 6. **会话 Loop 与自动异步续接（`packages/core/src/bridge/` & `packages/core/src/acp/`）**
    - 每个群聊/私聊各自独立运行 `ConversationLoop`，群间完全不阻塞。
@@ -59,9 +59,9 @@ susuro/
 
 聊天会话从只读模式开始。仅当本轮管理员同时具备 `exec-sandboxed`、原生命令功能簇与命令工具授权时才切换到 `agent-full-access`，结束后恢复只读。若恢复失败，停止复用该会话。工具列表变化时通过 `session/resume` 在相同会话 ID 上刷新 MCP 声明，工具调用仍逐次检查当前发言者的权限。共享会话会保留历史对话和工具结果，涉及敏感信息的管理操作应使用单独私聊。
 
-内置 Codex 用原生工具操作当前会话的工作区。查看图片可以用 `view_image`，列目录、查找和读写文本使用本轮明确授权的 `exec_command`。普通成员仍可用 `list_group_files` 按名称搜索或按目录翻页，用 `read_chat_asset` 获取附件和文本预览。只有自定义 ACP 适配器保留苏苏洛提供的通用文件和沙箱命令工具，具体可用范围取决于当前角色。
+内置 Codex 可用 `view_image` 查看工作区图片。有工作区写入和文件发送权限时，可用 `write_workspace_file` 准备附件。列目录、查找等操作可用本轮明确授权的 `exec_command`。普通成员可用 `list_group_files` 按名称搜索或按目录翻页，用 `read_chat_asset` 获取附件和文本预览。自定义 ACP 适配器提供通用文件和沙箱命令工具，具体可用范围取决于当前角色。
 
-普通成员默认可以让苏苏洛生成并发送附件。`send_file(name, content)` 在内存中打包文件，保留 UTF-8 文本的缩进和换行，已有二进制数据可指定 `encoding="base64"`。新附件解码后最多 2 MiB，需同时拥有文件发送和工作区写权限。此操作不执行命令，工作区里也不会留下文件。发送已有文件时仍用 `workspace_path` 或 `asset_ref`。
+普通成员默认可以让苏苏洛生成并发送附件。解码后不超过 16 KiB 的小文件可直接用 `send_file(name, content)`，保留 UTF-8 文本的缩进和换行，二进制数据可指定 `encoding="base64"`。大文件先用 `write_workspace_file` 写入 `outbox/`，然后用 `send_file(workspace_path=...)` 发送。已有附件可通过 `asset_ref` 发送。内联和引用发送都会检查附件的 UTF-8 正文及文件名。
 
 内置适配器的逐轮指令与工具刷新由仓库的 pnpm 补丁提供。更新时需要同步 `patches/`、工作区配置与锁文件，运行 `pnpm install --frozen-lockfile` 并重新构建。升级适配器后可用 `pnpm test:core` 中的本地模拟模型测试检查真实请求。自定义 ACP 若未声明 `sessionCapabilities.systemPrompt`，固定指令仅在首轮以兼容文本发送。若未提供 `susuro/chat` 扩展，逐轮提示按文本传递，工具列表的刷新取决于该适配器。
 

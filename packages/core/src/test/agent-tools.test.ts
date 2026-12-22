@@ -12,6 +12,7 @@ import { ChatMcpServer } from '../bridge/chat-mcp-server.js';
 import { ContextBuffer } from '../bridge/context-buffer.js';
 import type { MemoryRecallContextRequest } from '../bridge/conversation-loop.js';
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
+import { MAX_INLINE_FILE_BYTES } from '../bridge/reply-format.js';
 import { ConfigService } from '../infra/config/service.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
@@ -994,21 +995,25 @@ test('PermissionEngine permits built-in susuro_chat MCP for non-blocked roles wh
   }
 });
 
-test('members export files in memory with send_file, subject to current permissions and the outbound firewall', async t => {
+test('members send small inline files and stage larger files under the same outbound firewall', async t => {
   const baseDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-file-export-'));
   const configPath = path.join(baseDir, 'susuro.toml');
   const scopeId = '100000001';
+  const gatewaySecret = 'test-onebot-token-for-attachments';
   const config = new ConfigService({ baseDir, configPath, env: {
     ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005', QQ_GROUP_IDS: scopeId, QQ_PRIVATE_ENABLED: '1',
+    ONEBOT_ACCESS_TOKEN: gatewaySecret,
   } });
   const onebot = new MockOneBot();
   const permission = new PermissionEngine(config);
   const sandbox = new SandboxManager(() => config.get().sandbox);
+  const firewall = new FirewallEngine(config, permission.audit);
   const bridge = new AcpBridge(config, onebot as unknown as OneBotClient, {
     async createSession() { return { sessionId: 'file-test' }; },
     async promptSession() { throw new Error('unexpected model call'); },
     async cancelSession() {}, async closeSession() {}, async stop() {},
-  }, new AwarenessEngine(config, onebot as unknown as OneBotClient), permission, sandbox);
+  }, new AwarenessEngine(config, onebot as unknown as OneBotClient), permission, sandbox, firewall);
+  firewall.setSensitiveIdentityProvider(() => ['3']);
   const server = bridge.chatMcp;
   t.after(async () => {
     await bridge.stop();
@@ -1020,19 +1025,22 @@ test('members export files in memory with send_file, subject to current permissi
   const token = server.registerSession(scopeId, actor);
   const observed: Record<string, unknown>[] = [];
   server.setToolCallObserver(event => observed.push(event.args));
-  const rpc = async (session: string, args?: Record<string, unknown>) => {
+  const rpc = async (session: string, args?: Record<string, unknown>, name = 'send_file') => {
     const decl = server.getMcpDeclaration(session);
     const headers = Object.fromEntries(decl.headers.map(h => [h.name, h.value]));
     const response = await callMcpHttp(decl.url, headers, args ? 'tools/call' : 'tools/list',
-      args ? { name: 'send_file', arguments: args } : {}, server);
+      args ? { name, arguments: args } : {}, server);
     return response.body.result as {
       isError: boolean; content: { text: string }[];
-      tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[];
+      tools: { name: string; description: string; inputSchema: { properties: Record<string, unknown> } }[];
     };
   };
   const canExport = async () => 'content' in (await rpc(token)).tools.find(tool => tool.name === 'send_file')!.inputSchema.properties;
   const before = server.toolCatalogKey(token, actor);
   assert.ok(await canExport());
+  const tools = (await rpc(token)).tools;
+  assert.match(tools.find(tool => tool.name === 'send_file')!.description, /16384.*write_workspace_file.*workspace_path/u);
+  assert.ok(tools.some(tool => tool.name === 'write_workspace_file'));
   const ws = await sandbox.workspaces.ensureWorkspace(scopeId);
   const existing = path.join(ws.workspaceDir, 'outbox', '清单.csv');
   await mkdir(path.dirname(existing), { recursive: true });
@@ -1048,13 +1056,50 @@ test('members export files in memory with send_file, subject to current permissi
   assert.deepEqual(await readdir(path.dirname(existing)), ['清单.csv']);
   const priv = 'private:20001';
   const privateToken = server.registerSession(priv, { ...actor, scopeId: priv, privateSubType: 'group', sourceGroupId: Number(scopeId) });
-  const data = Buffer.from([0, 255, 1, 2, 3]).toString('base64');
+  const data = Buffer.alloc(MAX_INLINE_FILE_BYTES, 255).toString('base64');
   const binary = await rpc(privateToken, { name: 'data.bin', content: data, encoding: 'base64' });
   assert.equal(binary.isError, false, binary.content[0]?.text);
   assert.deepEqual(onebot.sent[1]?.action, {
     action: 'upload_private_file', params: { user_id: actor.userId, name: 'data.bin', file: 'base64://' + data },
   });
   assert.ok(observed.length >= 2 && observed.every(event => event.content === '[附件内容已省略]'));
+  const html = '<!doctype html><script src="https://cdn.example.test/npm/widget@3.2.1/widget.js"></script>'
+    + `<main>${'你好'.repeat(4200)}</main>`;
+  assert.ok(html.length < MAX_INLINE_FILE_BYTES && Buffer.byteLength(html) > MAX_INLINE_FILE_BYTES);
+  for (const encoding of ['utf8', 'base64']) {
+    const content = encoding === 'base64' ? Buffer.from(html).toString('base64') : html;
+    const tooLarge = await rpc(token, { name: 'report.html', content, encoding });
+    assert.equal(tooLarge.isError, true);
+    assert.match(tooLarge.content[0]!.text, /write_workspace_file.*workspace_path/u);
+  }
+  assert.equal(onebot.sent.length, 2);
+  const staged = await rpc(token, { path: 'outbox/report.html', content: html }, 'write_workspace_file');
+  assert.equal(staged.isError, false, staged.content[0]?.text);
+  assert.equal(observed.at(-1)?.content, '[附件内容已省略]');
+  const reportPath = JSON.parse(staged.content[0]!.text).path;
+  const uploaded = await rpc(token, { workspace_path: reportPath });
+  assert.equal(uploaded.isError, false, uploaded.content[0]?.text);
+  assert.deepEqual(onebot.sent[2]?.action, {
+    action: 'upload_group_file', params: { group_id: Number(scopeId), name: 'report.html', file: 'base64://' + Buffer.from(html).toString('base64') },
+  });
+  for (const [suffix, rule] of [
+    ['<p>@3</p>', 'outbound_identity_blocked'],
+    [`<p>${gatewaySecret}</p>`, 'outbound_dlp_blocked'],
+  ]) {
+    const workspacePath = 'outbox/blocked.html';
+    const write = await rpc(token, { path: workspacePath, content: html + suffix }, 'write_workspace_file');
+    assert.equal(write.isError, false, write.content[0]?.text);
+    const denied = await rpc(token, { workspace_path: workspacePath });
+    assert.equal(denied.isError, true);
+    assert.equal(denied.content[0]!.text, `firewall_${rule}`);
+  }
+  await symlink(ws.workspaceDir, path.join(ws.workspaceDir, 'outbox', 'alias'), 'dir');
+  await symlink(path.join(ws.workspaceDir, 'draft.html'), path.join(ws.workspaceDir, 'outbox', 'draft.html'), 'file');
+  for (const filePath of ['draft.html', 'outbox/alias/draft.html', 'outbox/draft.html']) {
+    const denied = await rpc(token, { path: filePath, content: html }, 'write_workspace_file');
+    assert.equal(denied.isError, true);
+    assert.match(denied.content[0]!.text, /outbox\//u);
+  }
   const stranger = server.registerSession('private:90909', { scopeId: 'private:90909', userId: 90909, privateSubType: 'friend' });
   assert.ok((await rpc(stranger, { name: 'test.txt', content: 'test' })).isError);
   for (const invalid of [
@@ -1062,7 +1107,6 @@ test('members export files in memory with send_file, subject to current permissi
     { name: 'test', content: 'a', workspace_path: 'outbox/清单.csv' }, { name: 'test', content: 'a', asset_ref: 'a1' },
     { name: 'test', content: 'bad!', encoding: 'base64' }, { name: 'test', content: 'a', encoding: 'invalid' },
     { name: 'test', content: 'a', group_id: 123 }, { name: 'test', content: false },
-    { name: 'test', content: 'a'.repeat(2 * 1024 * 1024 + 1) },
   ]) assert.equal((await rpc(token, invalid)).isError, true);
   for (const encoding of ['utf8', 'base64']) {
     const raw = 'group_id=' + scopeId;
@@ -1076,13 +1120,19 @@ test('members export files in memory with send_file, subject to current permissi
   await writeFile(configPath, '[permissions.roles.member]\nsandbox_level = "workspace-ro"\n');
   assert.ok(config.reload().ok);
   assert.equal(await canExport(), false);
+  assert.ok(!(await rpc(token)).tools.some(tool => tool.name === 'write_workspace_file'));
   assert.notEqual(server.toolCatalogKey(token, actor), before);
   assert.ok((await rpc(token, { name: 'test.txt', content: 'test' })).isError);
-  assert.equal(onebot.sent.length, 2);
-  assert.equal(server.getTurnSentCount(token), 1);
+  assert.ok((await rpc(token, { path: 'outbox/report.html', content: html }, 'write_workspace_file')).isError);
+  await writeFile(configPath, '[permissions.roles.member.tool_groups]\nsend_files = false\n');
+  assert.ok(config.reload().ok);
+  assert.ok(!(await rpc(token)).tools.some(tool => ['send_file', 'write_workspace_file'].includes(tool.name)));
+  assert.ok((await rpc(token, { path: 'outbox/report.html', content: html }, 'write_workspace_file')).isError);
+  assert.equal(onebot.sent.length, 3);
+  assert.equal(server.getTurnSentCount(token), 2);
 });
 
-test('Codex hides workspace MCP tools and keeps chat search, forwarded messages and rich outbound composition', async () => {
+test('Codex offers the attachment writer alongside chat search, forwarded messages and rich outbound composition', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-mcp-'));
   let bridge: AcpBridge | undefined;
   let perm: PermissionEngine | undefined;
@@ -1151,12 +1201,12 @@ test('Codex hides workspace MCP tools and keeps chat search, forwarded messages 
         const listed = await invokeMcp('tools/list');
         assert.equal(listed.status, 200);
         const tools = ((listed.body.result as Record<string, unknown>).tools as Array<{ name: string }>).map(t => t.name);
-        assert.equal(tools.length, 14);
+        assert.equal(tools.length, 15);
         assert.ok(tools.includes('poke_member') && tools.includes('react_to_message'));
         assert.ok(tools.includes('send_message'));
         assert.ok(tools.includes('send_forward_bundle'));
         assert.ok(tools.includes('send_file'));
-        assert.ok(!tools.some(name => name.includes('workspace') || name === 'exec_sandbox_command'));
+        assert.deepEqual(tools.filter(name => name.includes('workspace') || name === 'exec_sandbox_command'), ['write_workspace_file']);
         assert.doesNotMatch(createdSessionOpts?.systemPrompt ?? '', /write_workspace_file/u);
         assert.ok(tools.includes('get_chat_member_profile'));
         assert.ok(tools.includes('get_chat_group_info'));
@@ -1205,7 +1255,7 @@ test('Codex hides workspace MCP tools and keeps chat search, forwarded messages 
 
         // 5. A cached tool name cannot restore access through tools/call.
         for (const name of ['list_workspace_files', 'find_workspace_files', 'search_workspace_files', 'read_workspace_file',
-          'stat_workspace_file', 'write_workspace_file', 'edit_workspace_file', 'make_workspace_dir', 'delete_workspace_file']) {
+          'stat_workspace_file', 'edit_workspace_file', 'make_workspace_dir', 'delete_workspace_file']) {
           const call = await invokeMcp('tools/call', { name, arguments: { path: 'report.txt' } });
           assert.equal((call.body.result as Record<string, unknown>).isError, true);
           assert.match(JSON.stringify(call.body), /原生工作区工具/u);

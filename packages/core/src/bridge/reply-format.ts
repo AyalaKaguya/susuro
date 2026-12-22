@@ -7,6 +7,7 @@ import {
 export { countGroupPromptMentions };
 
 export const QQ_SINGLE_MESSAGE_MAX_CHARS = 100;
+export const MAX_INLINE_FILE_BYTES = 16 * 1024;
 
 // A style preference shared by the system prompt, turn plan and MCP descriptions.
 export const GROUP_SHORT_REPLY_GUIDANCE =

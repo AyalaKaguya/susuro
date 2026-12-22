@@ -65,6 +65,7 @@ import {
   type NormalizedGroupFile,
   type NormalizedGroupHonorMember,
 } from './qq-profile.js';
+import { MAX_INLINE_FILE_BYTES } from './reply-format.js';
 import {
   MAX_VIDEO_BYTES, detectVideoMime, downloadVideo, videoFileMime,
   type ChatVideoAsset, type ChatVideoEvidence, type LocalVideoFile,
@@ -2649,7 +2650,7 @@ export class ChatContextStore {
     }
   }
 
-  private async ensureWritablePath(scopeId: string, relativePath: string): Promise<{ absPath: string; relPath: string }> {
+  private async ensureWritablePath(scopeId: string, relativePath: string, requiredSubdir?: 'outbox'): Promise<{ absPath: string; relPath: string }> {
     if (!this.deps.sandbox) {
       throw new Error('Sandbox workspace manager is unavailable');
     }
@@ -2660,7 +2661,7 @@ export class ChatContextStore {
     if (isProtectedInboxPath(clean)) {
       throw new Error('inbox/ is read-only and cannot be modified or deleted');
     }
-    const absPath = await this.deps.sandbox.resolveSafePath(scopeId, clean);
+    const absPath = await this.deps.sandbox.resolveSafePath(scopeId, clean, requiredSubdir);
     const ws = await this.deps.sandbox.workspaces.ensureWorkspace(scopeId);
     const relPath = normalizeWorkspaceRelPath(ws.workspaceDir, absPath);
     if (!relPath || isProtectedInboxPath(relPath)) {
@@ -2676,6 +2677,7 @@ export class ChatContextStore {
       readonly content: string;
       readonly mode?: 'overwrite' | 'create_only' | 'append';
       readonly encoding?: 'utf8' | 'base64';
+      readonly outboxOnly?: boolean;
     },
   ): Promise<WriteWorkspaceFileResult> {
     const mode = input.mode ?? 'overwrite';
@@ -2690,7 +2692,7 @@ export class ChatContextStore {
       throw new Error(`Write payload exceeds ${MAX_WORKSPACE_WRITE_BYTES} byte limit`);
     }
 
-    const { absPath, relPath } = await this.ensureWritablePath(scopeId, input.path);
+    const { absPath, relPath } = await this.ensureWritablePath(scopeId, input.path, input.outboxOnly ? 'outbox' : undefined);
     let existingBuf: Buffer | undefined;
     try {
       const st = await stat(absPath);
@@ -3091,8 +3093,9 @@ export class ChatContextStore {
       const fileName = sanitizeFilenameSegment(input.name, '');
       if (!fileName) throw new Error('请提供有效的附件文件名。');
       const buf = input.encoding === 'base64' ? decodeStrictBase64(input.content) : Buffer.from(input.content, 'utf8');
-      if (!buf.length || buf.length > MAX_WORKSPACE_WRITE_BYTES) {
-        throw new Error(`新附件必须为 1 到 ${MAX_WORKSPACE_WRITE_BYTES} 字节（解码后）。`);
+      if (!buf.length) throw new Error('附件内容不能为空。');
+      if (buf.length > MAX_INLINE_FILE_BYTES) {
+        throw new Error(`内联附件解码后最多 ${MAX_INLINE_FILE_BYTES} 字节。请先用 write_workspace_file 写入 outbox/，再调用 send_file 并传入 workspace_path。`);
       }
       return {
         base64DataUri: `base64://${buf.toString('base64')}`,
@@ -3116,15 +3119,16 @@ export class ChatContextStore {
     const absPath = await this.deps.sandbox.resolveSafePath(scopeId, relPath);
     const st = await stat(absPath);
     if (!st.isFile()) throw new Error('Target path is not a file');
-    if (st.size <= 0 || st.size > MAX_OUTBOUND_FILE_BYTES) {
-      throw new Error(`File size must be between 1 byte and ${MAX_OUTBOUND_FILE_BYTES} bytes`);
-    }
+    const sizeError = `File size must be between 1 byte and ${MAX_OUTBOUND_FILE_BYTES} bytes`;
+    if (st.size > MAX_OUTBOUND_FILE_BYTES) throw new Error(sizeError);
     const buf = await readFile(absPath);
+    if (!buf.byteLength || buf.byteLength > MAX_OUTBOUND_FILE_BYTES) throw new Error(sizeError);
     const fileName = sanitizeFilenameSegment(input.name ?? defaultName ?? 'attachment.bin', 'attachment.bin');
     return {
       base64DataUri: `base64://${buf.toString('base64')}`,
       fileName,
       bytes: buf.byteLength,
+      attachmentText: isUtf8(buf) ? buf.toString('utf8') : undefined,
     };
   }
 

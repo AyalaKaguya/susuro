@@ -39,8 +39,8 @@ export class SandboxManager {
     };
   }
 
-  async resolveSafePath(scopeId: string, relativePath: string): Promise<string> {
-    return await this.workspaces.resolveSafePath(scopeId, relativePath);
+  async resolveSafePath(scopeId: string, relativePath: string, requiredSubdir?: 'outbox'): Promise<string> {
+    return await this.workspaces.resolveSafePath(scopeId, relativePath, requiredSubdir);
   }
 
   async execute(

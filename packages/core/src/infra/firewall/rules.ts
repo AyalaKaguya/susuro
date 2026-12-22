@@ -13,7 +13,13 @@ export function redactKnownIdentities(text: string, ids: ReadonlySet<string>): s
   // An ID marker disambiguates short numbers that could be dates, times, or counts in prose.
   const explicitIds = text.replace(
     /(@|(?:\[(?:回复|CQ:reply,id)|(?<![\w-])(?:QQ(?:号)?|群号|scope|private|(?:user|sender|person|bot|group|msg|message)_id|reply_to))["']?[ \t]*[:：=][ \t]*["']?)(-?\d+)(?![\w])/giu,
-    (token, prefix: string, id: string) => isKnown(id) ? prefix + hidden : token,
+    (token, prefix: string, id: string, offset: number) => {
+      if (!isKnown(id)) return token;
+      // A dependency specifier such as package@3.2.1 uses @ to introduce a version.
+      if (prefix === '@' && id.length < MIN_BARE_ID_DIGITS && !id.startsWith('-') && /[\w.-]/u.test(text[offset - 1] ?? '')
+        && /^\.\d+\.\d+/u.test(text.slice(offset + token.length))) return token;
+      return prefix + hidden;
+    },
   );
   const redactBareNumber = (id: string) =>
     id.replace(/^-/u, '').length >= MIN_BARE_ID_DIGITS && isKnown(id) ? hidden : id;

@@ -99,7 +99,7 @@ export interface OutboundFirewallRequest {
   readonly scopeId: string;
   readonly action: QQAction['action'];
   readonly text: string;
-  /** Immutable text of a newly generated attachment. The upload's display name stays in text. */
+  /** Immutable UTF-8 attachment content. The upload's display name stays in text. */
   readonly attachmentText?: string;
   readonly segments?: readonly QQSendSegment[];
   readonly forwardNodes?: readonly ForwardNode[];

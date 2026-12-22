@@ -152,12 +152,16 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
       assert.doesNotMatch(input.filter(item => item.role === 'user').map(messageText).join(''), /固定聊天配置样本|【自我认知】|\[本轮权限/u);
       assert.equal(input.filter(item => item.role === 'assistant' && messageText(item).includes('fixture reply')).length, index);
       assert.equal(JSON.stringify(tools).includes('get_runtime_status'), admin);
-      const names = (tools as { name: string }[]).map(tool => tool.name);
+      const catalog = tools as { name: string; tools?: { name: string }[] }[];
+      const names = catalog.map(tool => tool.name);
       assert.equal(names.includes('exec_command'), admin);
       assert.equal(names.includes('write_stdin'), admin);
       assert.ok(names.includes('collaboration'));
       assert.match(JSON.stringify(tools), /"send_file".*?"content".*?"encoding"/u);
-      assert.doesNotMatch(JSON.stringify(tools), /(?:list|find|search|stat|read|write|edit|delete|make)_workspace_|exec_sandbox_command/u);
+      const workspaceTools = catalog.flatMap(tool => [tool, ...(tool.tools ?? [])])
+        .map(tool => tool.name)
+        .filter(name => /(?:list|find|search|stat|read|write|edit|delete|make)_workspace_|exec_sandbox_command/u.test(name));
+      assert.deepEqual(workspaceTools, ['write_workspace_file']);
       assert.equal(acp.getSessionModes(sessionIds[index]!)?.currentModeId, 'read-only');
     }
     assert.equal(new Set(sessionIds).size, 1);

@@ -124,7 +124,7 @@ export class WorkspaceManager {
    * Resolve a relative path strictly inside the conversation's workspace directory,
    * blocking traversal (`..`), drive/UNC/absolute paths, and symlink/junction escapes.
    */
-  async resolveSafePath(scopeId: string, relativePath: string): Promise<string> {
+  async resolveSafePath(scopeId: string, relativePath: string, requiredSubdir?: 'outbox'): Promise<string> {
     if (!relativePath || relativePath.includes('\0')) {
       throw new Error('Invalid sandbox path');
     }
@@ -137,6 +137,10 @@ export class WorkspaceManager {
     if (!isWithinDir(ws.workspaceDir, candidate)) {
       throw new Error('Path escapes sandbox workspace');
     }
+    const boundary = requiredSubdir ? path.join(ws.workspaceDir, requiredSubdir) : ws.workspaceDir;
+    if (requiredSubdir && (candidate === boundary || !isWithinDir(boundary, candidate))) {
+      throw new Error(`请将附件写入 ${requiredSubdir}/。`);
+    }
 
     // Walk up to nearest existing ancestor and verify realpath containment to block symlink escapes.
     let probe = candidate;
@@ -146,10 +150,16 @@ export class WorkspaceManager {
         if (!isWithinDir(ws.workspaceDir, probeReal)) {
           throw new Error('Symlink or junction escapes sandbox workspace');
         }
+        if (requiredSubdir && probe !== ws.workspaceDir && !isWithinDir(boundary, probeReal)) {
+          throw new Error(`附件路径必须位于 ${requiredSubdir}/。`);
+        }
         break;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== 'ENOENT') throw err;
+        if (requiredSubdir && (await existsStat(probe))?.isSymbolicLink()) {
+          throw new Error(`附件路径必须位于 ${requiredSubdir}/。`);
+        }
         const parent = path.dirname(probe);
         if (parent === probe) break;
         probe = parent;
