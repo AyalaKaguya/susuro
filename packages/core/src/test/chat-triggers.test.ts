@@ -99,7 +99,7 @@ test('a repeat requires distinct speakers, recent unique events and an uninterru
   chain('撤回', 15, 20003);
   tracker.reset(group, '14');
   assert.equal(chain('结束', 16).broken, undefined);
-  for (const text of ['https://example.org', '[CQ:at,qq=100000005] 嗨', '[CQ:image,file=other]', '123456789']) {
+  for (const text of ['https://example.org', '[CQ:at,qq=all] 嗨', '@全体成员 嗨', '[CQ:image,file=other]', '123456789']) {
     for (let i = 0; i < 4; i++) assert.equal(chain(text, 20 + i, 20001 + i).join, undefined);
   }
   const img = (key: string, n: number) => tracker.observe(msg('[CQ:image,file=' + key.repeat(32) + '.jpg]', n, n + 1000), all, 'a' + n);
@@ -115,6 +115,19 @@ test('a repeat requires distinct speakers, recent unique events and an uninterru
   assert.equal(repeated.join, true);
   assert.equal(repeated.repeated?.message.stickerFile, 'a'.repeat(32));
   assert.equal(repeated.repeated?.message.imageRef, undefined);
+});
+
+test('an unresolved mention repeats with a generic label and keeps distinct targets separate', () => {
+  const tracker = new GroupChatTriggers();
+  const observe = (target: number, id: number) => tracker.observe(msg(`[CQ:at,qq=${target}] 你唱`, id, 20000 + id), all);
+  const target = 100000006;
+  observe(target, 1);
+  observe(target + 1, 2);
+  assert.equal(observe(target, 3).join, undefined);
+  assert.equal(observe(target, 4).join, undefined);
+  const repeat = observe(target, 5);
+  assert.equal(repeat.join, true);
+  assert.deepEqual(repeat.repeated?.message.segments, [{ type: 'text', data: { text: '@群友 你唱' } }]);
 });
 
 async function setup(t: TestContext, extra = '') {
@@ -152,7 +165,7 @@ async function setup(t: TestContext, extra = '') {
   bridge.start();
   let seq = 0;
   return {
-    config, sent, prompts, logs, bridge,
+    config, sent, prompts, logs, bridge, awareness,
     async emit(text: string, scope = group) {
       const n = ++seq;
       onebot.emit('inbound', msg(text, n, 20000 + n, scope));
@@ -174,6 +187,36 @@ test('a group can repeat once and pass the break to the primary model without du
   assert.match(prompts[0]!, /复读被打断[\s\S]*6 位群友连续复读了 6 条[\s\S]*你也跟读过一次[\s\S]*今日份快乐！[\s\S]*换个话题/u);
   assert.doesNotMatch(prompts[0]!, /2000[1-7]|100000001/u);
   assert.equal(logs.mock.calls.filter(c => c.arguments[0].triggerMode === 'repeat_break').length, 1);
+});
+
+test('group repeats match real and typed mentions and only send the member name as text', async t => {
+  const { emit, sent, prompts, awareness } = await setup(t, 'repeat_percent=100\nrepeat_break_percent=0\n');
+  const target = 100000006;
+  awareness.roster.observeSender(group, target, { card: '数字饭团', nickname: '饭团', role: 'admin' }, Date.now());
+  const mention = `[CQ:at,qq=${target}]`;
+  const plain = '@数字饭团 你唱';
+  await emit(`${mention} 你唱`);
+  await emit(plain);
+  assert.equal(sent.length, 0);
+  await emit(plain);
+  assert.equal(sent.length, 1);
+  await emit(plain);
+  assert.deepEqual(sent, [{ action: 'send_group_msg', params: {
+    group_id: Number(group), message: [{ type: 'text', data: { text: plain } }],
+  } }]);
+
+  const face = '[CQ:face,id=14]';
+  await emit(`快看${mention} ${face}`);
+  await emit(`快看@数字饭团 ${face}`);
+  await emit(`快看${mention} ${face}`);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], { action: 'send_group_msg', params: {
+    group_id: Number(group), message: [
+      { type: 'text', data: { text: '快看@数字饭团 ' } },
+      { type: 'face', data: { id: '14' } },
+    ],
+  } });
+  assert.equal(prompts.length, 0);
 });
 
 test('a missed repeat can trigger a break without a wake word; a missed break starts no extra dialog', async t => {

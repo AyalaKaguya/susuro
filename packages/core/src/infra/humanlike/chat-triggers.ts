@@ -1,4 +1,4 @@
-import type { QQInbound, QQSendSegment } from '../../onebot/protocol.js';
+import { parseMessageContent, positiveId, type QQInbound } from '../../onebot/protocol.js';
 import type { HumanlikeConfig } from '../config/schema.js';
 import { createSeededRng } from './rng.js';
 
@@ -29,10 +29,16 @@ export function suggestReaction(inbound: QQInbound): string | undefined {
   return reactions.find(([pattern]) => pattern.test(text))?.[1];
 }
 
+type RepeatSegment =
+  | { type: 'text'; data: { text: string } }
+  | { type: 'face'; data: { id: string } };
+
+type MentionNameResolver = (scope: string, userId: number) => string | undefined;
+
 type RepeatMessage = {
   key: string;
   text: string;
-  segments?: readonly QQSendSegment[];
+  segments?: readonly RepeatSegment[];
   imageRef?: string;
   stickerFile?: string;
 };
@@ -47,37 +53,70 @@ export interface RepeatRun {
   delivery: 'none' | 'pending' | 'sent' | 'failed';
 }
 
-function repeatMessage(inbound: QQInbound, imageRef?: string): RepeatMessage | undefined {
-  if (inbound.mentionedUserIds.length || inbound.replyToMsgId || inbound.hasForward
+function isRepeatableText(text: string): boolean {
+  return text.length > 0 && [...text].length <= 100 && !/(?:https?:\/\/|www\.|\[CQ:|@全体成员|^[/!！#]|\d{7,})/iu.test(text);
+}
+
+function repeatMessage(inbound: QQInbound, imageRef?: string, getMentionName?: MentionNameResolver): RepeatMessage | undefined {
+  if (inbound.replyToMsgId || inbound.hasForward
     || inbound.socialLinks?.length || inbound.audios?.length || inbound.files?.length) return;
-  const text = inbound.text.trim();
-  if (!text || [...text].length > 100 || /(?:https?:\/\/|www\.|\[CQ:|@全体成员|^[/!！#]|\d{7,})/iu.test(text)) return;
   if (inbound.imageCount) {
     // Placeholder text such as [图片] alone cannot establish image equality.
     const fileKey = inbound.images?.[0]?.file?.match(/^([a-f\d]{32})(?:\.\w+)?$/iu)?.[1];
-    if (inbound.imageCount !== 1 || !imageRef || !fileKey || inbound.directText.trim() || inbound.faceIds.length
+    if (!isRepeatableText(inbound.text.trim()) || inbound.imageCount !== 1 || !imageRef || !fileKey
+      || inbound.directText.trim() || inbound.faceIds.length || inbound.mentionedUserIds.length
       || inbound.segments.some(s => !['text', 'image', 'mface'].includes(s.type))) return;
     const sticker = inbound.segments.some(s => s.type === 'mface' || (s.type === 'image' && Number(s.data.sub_type) === 1));
     return sticker ? { key: 'sticker:' + fileKey.toLowerCase(), text: '[同一张表情包]', stickerFile: fileKey.toLowerCase() }
       : { key: 'image:' + fileKey.toLowerCase(), text: '[同一张图片]', imageRef };
   }
-  if (inbound.segments.some(s => s.type !== 'text' && s.type !== 'face')) return;
-  if (!inbound.faceIds.length) {
-    return { key: 'text:' + text, text, segments: [{ type: 'text', data: { text } }] };
+  const hasMentions = inbound.mentionedUserIds.length > 0;
+  const hasFaces = inbound.faceIds.length > 0;
+  if (!hasMentions && !hasFaces) {
+    const text = inbound.text.trim();
+    if (isRepeatableText(text) && inbound.segments.every(s => s.type === 'text')) {
+      return { key: 'text:' + text, text, segments: [{ type: 'text', data: { text } }] };
+    }
+    return;
   }
   if (inbound.segments.length > 30) return;
-  const segments: QQSendSegment[] = [];
+  const segments: RepeatSegment[] = [];
+  const unnamedMentions: number[] = [];
   for (const { type, data } of inbound.segments) {
-    if (type === 'text' && typeof data.text === 'string') segments.push({ type, data: { text: data.text } });
-    else if (type === 'face' && /^\d{1,5}$/u.test(String(data.id))) segments.push({ type, data: { id: String(data.id) } });
-    else return;
+    if (type === 'face' && /^\d{1,5}$/u.test(String(data.id))) {
+      segments.push({ type, data: { id: String(data.id) } });
+      continue;
+    }
+    let text: string;
+    if (type === 'text' && typeof data.text === 'string') text = data.text;
+    else if (type === 'at') {
+      const userId = positiveId(data.qq);
+      if (!userId) return;
+      const name = getMentionName?.(inbound.groupId, userId)?.trim();
+      if (!name) unnamedMentions.push(userId);
+      text = `@${name || '群友'}`;
+    } else return;
+
+    // A copied mention and the rendered mention may have different text segment boundaries.
+    const previous = segments.at(-1);
+    if (previous?.type === 'text') previous.data.text += text;
+    else segments.push({ type: 'text', data: { text } });
   }
-  return { key: JSON.stringify(segments), text, segments };
+  const text = hasMentions ? parseMessageContent(segments, inbound.botId).text : inbound.text.trim();
+  if (!isRepeatableText(text)) return;
+  const contentKey = hasFaces ? JSON.stringify(segments) : 'text:' + text;
+  return {
+    key: unnamedMentions.length ? JSON.stringify([contentKey, unnamedMentions]) : contentKey,
+    text,
+    segments: hasFaces ? segments : [{ type: 'text', data: { text } }],
+  };
 }
 
 export class GroupChatTriggers {
   private readonly runs = new Map<string, RepeatRun>();
   private readonly lastReaction = new Map<string, number>();
+
+  constructor(private readonly getMentionName?: MentionNameResolver) {}
 
   clear() {
     this.runs.clear();
@@ -114,7 +153,7 @@ export class GroupChatTriggers {
     const prev = this.runs.get(scope);
     const live = prev && ts >= prev.lastAt && ts - prev.lastAt <= cfg.repeatWindowSeconds * 1000 ? prev : undefined;
     if (live?.ids.has(id)) return {};
-    const message = repeatMessage(inbound, imageRef);
+    const message = repeatMessage(inbound, imageRef, this.getMentionName);
     if (message && live && live.message.key === message.key) {
       live.lastAt = ts;
       live.count++;

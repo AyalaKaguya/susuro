@@ -128,7 +128,10 @@ export class AcpBridge {
   private audioHooks?: ChatAudioHooks;
   private imageHooks?: ChatImageHooks;
   private stickers?: StickerHooks;
-  private readonly chatTriggers = new GroupChatTriggers();
+  private readonly chatTriggers = new GroupChatTriggers((scope, userId) => {
+    const member = this.awareness.roster.getMember(scope, userId);
+    return member?.card || member?.nickname;
+  });
   private readonly lastPoke = new Map<string, number>();
   private readonly lastPokeWake = new Map<string, number>();
   private videoHooks?: ChatVideoHooks;
@@ -1268,7 +1271,7 @@ export class AcpBridge {
         && ![...run.ids].some(id => this.contextStore.isMessageRecalled(scope, id));
     };
     try {
-      let segments = run.message.segments;
+      let segments: readonly QQSendSegment[] | undefined = run.message.segments;
       if (run.message.stickerFile) {
         const ref = this.stickers?.refForFile?.(run.message.stickerFile);
         if (!ref || !canSend() || !canUseGroup(this.permission.resolvePermissions(actor), 'stickers')) return;
