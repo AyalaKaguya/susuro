@@ -1,3 +1,4 @@
+import type { ChatTrigger } from './chat-triggers.js';
 import type { HumanlikeConfig } from '../config/schema.js';
 import type { ActivityMetrics, TriggerMode } from '../awareness/types.js';
 import type { QQInbound } from '../../onebot/protocol.js';
@@ -60,13 +61,13 @@ export interface DecisionLogRecord {
   readonly ts: number;
   readonly scopeId: string;
   readonly seed: string;
-  readonly triggerMode: TriggerMode | 'peek_hot_chat';
+  readonly triggerMode: TriggerMode | 'peek_hot_chat' | ChatTrigger;
   readonly mode: AgentMode;
   readonly style: StyleClusterId;
   readonly effort: EffortLevel | 'L1';
   readonly intention: string | null;
   readonly utility: number | null;
-  readonly bypass: 'none' | 'l0_drop' | 'l1_pool' | 'l2_fast_reply';
+  readonly bypass: 'interaction' | 'none' | 'l0_drop' | 'l1_pool' | 'l2_fast_reply';
   readonly delayMs: number;
   readonly note?: string;
 }

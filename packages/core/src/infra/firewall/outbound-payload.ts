@@ -48,6 +48,8 @@ export function prepareOutboundPayload(request: OutboundFirewallRequest) {
 
   const isFile = request.action === 'upload_group_file' || request.action === 'upload_private_file';
   const plain = !request.segments && !request.forwardNodes ? addPart(isFile ? 'filename' : 'text', request.text) : undefined;
+  // Inspect the bytes' text without rewriting, trimming, or counting it against the chat message limit.
+  if (isFile && request.attachmentText) addPart('attachment', request.attachmentText, false);
   const buildSegments = request.segments && prepareSegments(request.segments);
   const buildNodes = request.forwardNodes?.map((node, index): (() => ForwardNode | undefined) => {
     const target = `forward_node:${index + 1}`;

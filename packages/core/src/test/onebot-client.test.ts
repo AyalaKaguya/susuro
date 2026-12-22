@@ -87,3 +87,60 @@ test('group file listings can arrive after the ordinary OneBot action timeout', 
   assert.deepEqual(root, { files: [], folders: [] });
   assert.deepEqual(folder, root);
 });
+
+test('QQ custom faces use a single targeted native frame, with no fallback on missing confirmation', { timeout: 4000 }, async t => {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const client = new OneBotClient({
+    url: `ws://127.0.0.1:` + address.port + '/', botId: 1,
+    groupIds: [2, 3], readOnlyGroupIds: [3], highPrivilegeIds: [], privateEnabled: true,
+    reconnectMs: 250, actionTimeoutMs: 1000, pokeAction: 'send_poke',
+  });
+  t.after(async () => {
+    await client.stop();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  const frames: unknown[] = [];
+  server.on('connection', socket => socket.on('message', raw => {
+    const { action, params, echo } = JSON.parse(raw.toString());
+    frames.push({ action, params });
+    const data = action === 'fetch_custom_face_detail' ? [{ emoji_id: 'abc' }]
+      : action === 'add_custom_face' ? { emoji_id: 'abc' }
+      : action === 'send_custom_face' && params.emoji_id === 'abc' ? { message_id: params.user_id ? 43 : 42 }
+      : null;
+    socket.send(JSON.stringify({ status: 'ok', retcode: 0, echo, data }));
+  }));
+  const connected = once(client, 'connection');
+  client.start();
+  assert.equal((await connected)[0]?.state, 'open');
+  assert.deepEqual(await client.query('fetch_custom_face_detail', { count: 100 }), [{ emoji_id: 'abc' }]);
+  assert.equal(await client.addCustomFace(Buffer.from('sample')), 'abc');
+  assert.equal(await client.modifyCustomFace('abc', '挥手'), true);
+  assert.equal(await client.deleteCustomFace('abc'), true);
+  assert.deepEqual(frames, [
+    { action: 'fetch_custom_face_detail', params: { count: 100 } },
+    { action: 'add_custom_face', params: { file: 'base64://c2FtcGxl' } },
+    { action: 'modify_custom_face', params: { emoji_id: 'abc', desc: '挥手' } },
+    { action: 'delete_custom_face', params: { emoji_id: 'abc' } },
+  ]);
+  frames.length = 0;
+  const group = { action: 'send_custom_face', params: { group_id: 2, emoji_id: 'abc' } } as const;
+  const dm = { action: 'send_custom_face', params: { user_id: 5, emoji_id: 'abc' } } as const;
+  await assert.rejects(client.send('3', { action: group.action, params: { group_id: 3, emoji_id: 'abc' } }));
+  await assert.rejects(client.send('private:6', dm));
+  await assert.rejects(client.send('private:2', group));
+  await assert.rejects(client.send('2', dm));
+  for (const extra of [{ message: [] }, { user_id: 5 }, { reply: 5 }, { emoji_id: ['abc'] }, { emoji_id: '' }]) {
+    await assert.rejects(client.send('2', { ...group, params: { ...group.params, ...extra } } as QQAction));
+  }
+  assert.equal((await client.send('2', group)).messageId, '42');
+  assert.equal((await client.send('private:5', dm)).messageId, '43');
+  const recall = { action: 'delete_msg', params: { message_id: 42 } } as const;
+  await assert.rejects(client.send('private:5', recall));
+  assert.equal((await client.send('2', recall)).outcome, 'confirmed');
+  const unconfirmed = { action: group.action, params: { group_id: 2, emoji_id: 'no_ack' } };
+  assert.equal((await client.send('2', unconfirmed)).outcome, 'unknown');
+  assert.deepEqual(frames, [group, dm, recall, unconfirmed]);
+});

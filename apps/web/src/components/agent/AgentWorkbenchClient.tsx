@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
+import { ACP_SESSION_REASONING_EFFORTS } from '@susuro/contracts';
 import type {
   AgentScopeRuntimeSnapshot,
   AgentSessionActionResponse,
@@ -860,11 +861,9 @@ export function AgentWorkbenchClient() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__default__">跟随默认</SelectItem>
-                    <SelectItem value="low">low</SelectItem>
-                    <SelectItem value="medium">medium</SelectItem>
-                    <SelectItem value="high">high</SelectItem>
-                    <SelectItem value="xhigh">xhigh</SelectItem>
-                    <SelectItem value="ultra">ultra</SelectItem>
+                    {ACP_SESSION_REASONING_EFFORTS.map(effort => (
+                      <SelectItem key={effort} value={effort}>{effort}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
@@ -958,11 +957,9 @@ export function AgentWorkbenchClient() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="__default__">跟随默认</SelectItem>
-                    <SelectItem value="low">low</SelectItem>
-                    <SelectItem value="medium">medium</SelectItem>
-                    <SelectItem value="high">high</SelectItem>
-                    <SelectItem value="xhigh">xhigh</SelectItem>
-                    <SelectItem value="ultra">ultra</SelectItem>
+                    {ACP_SESSION_REASONING_EFFORTS.map(effort => (
+                      <SelectItem key={effort} value={effort}>{effort}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>

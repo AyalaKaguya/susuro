@@ -46,12 +46,10 @@ export class FirewallConsoleService {
     ): FirewallScopeSummary => {
       const fw = scopeType === 'global'
         ? cfg.firewall
-        : this.runtime.configService.getEffectiveGroupConfig(scopeType === 'private' ? 'private:0' : scopeId).firewall;
+        : this.runtime.configService.getEffectiveGroupConfig(scopeId === 'private' ? 'private:0' : scopeId).firewall;
       const overrideRaw = scopeType === 'global'
         ? undefined
-        : scopeType === 'private'
-          ? cfg.groups['private']?.firewall
-          : cfg.groups[scopeId]?.firewall;
+        : cfg.groups[scopeId]?.firewall;
       const overrideMap = firewallConfigToTomlMap(overrideRaw);
       const overrideFieldCount = Object.keys(overrideMap).length;
       const statsMap = this.runtime.firewall.getScopeStageStats(scopeId);
@@ -83,6 +81,10 @@ export class FirewallConsoleService {
         return summarizeScope(id, 'group', rosterName ? `${rosterName} (${id})` : `群 ${id}`);
       }),
       summarizeScope('private', 'private', '私聊默认'),
+      ...[...new Set([
+        ...this.runtime.awareness.knownPrivateScopes(),
+        ...Object.keys(cfg.groups).filter(id => /^private:[1-9]\d*$/u.test(id)),
+      ])].map(id => summarizeScope(id, 'private', '私聊 ' + id.slice(8))),
     ];
 
     const defaultScopeId = cfg.qq.groupIds[0] ? String(cfg.qq.groupIds[0]) : 'global';
@@ -305,6 +307,18 @@ export class FirewallConsoleService {
       ),
       makeStage(
         6,
+        'social_media',
+        '社交媒体解析',
+        'inbound',
+        inboundActive && fw.socialMediaEnabled,
+        ['social_media_enabled'],
+        [
+          { label: '分享解析', value: fw.socialMediaEnabled ? '开启' : '关闭' },
+          { label: '记忆摄取', value: fw.memoryIngestEnabled ? '开启' : '关闭' },
+        ],
+      ),
+      makeStage(
+        7,
         'group_context',
         '上下文',
         'inbound',
@@ -317,7 +331,7 @@ export class FirewallConsoleService {
         ],
       ),
       makeStage(
-        7,
+        8,
         'protocol_match',
         '协议匹配',
         'inbound',
@@ -338,12 +352,13 @@ export class FirewallConsoleService {
         ],
       ),
       makeStage(
-        8,
+        9,
         'memory_ingest',
         '记忆',
         'inbound',
         inboundActive && (fw.memoryIngestEnabled || fw.memoryRecallEnabled || fw.scheduledTaskAgentEnabled),
-        ['memory_ingest_enabled', 'memory_auto_consolidate', 'memory_recall_enabled', 'scheduled_task_agent_enabled'],
+        ['memory_ingest_enabled', 'memory_auto_consolidate', 'memory_recall_enabled', 'scheduled_task_agent_enabled',
+          ...(meta.scopeType === 'group' ? ['memory_private_recall_enabled'] : [])],
         (() => {
           const statBadges = this.runtime.getMemoryPipelineBadges(scopeId);
           const modeBadge: FirewallStageBadge = fw.memoryIngestEnabled && fw.memoryRecallEnabled
@@ -365,13 +380,14 @@ export class FirewallConsoleService {
           };
           return [
             modeBadge, recallBadge, autoBadge,
+            ...(meta.scopeType === 'group' ? [{ label: '成员私聊召回', value: fw.memoryPrivateRecallEnabled ? '允许' : '关闭' }] : []),
             { label: '用户提醒', value: fw.scheduledTaskAgentEnabled ? '开启' : '关闭' },
             ...statBadges,
           ];
         })(),
       ),
       makeStage(
-        9,
+        10,
         'group_prompt',
         '群聊特定提示词',
         'inbound',
@@ -392,7 +408,7 @@ export class FirewallConsoleService {
         })(),
       ),
       makeStage(
-        10,
+        11,
         'inbound_rewrite',
         '输入重写',
         'inbound',
@@ -401,7 +417,7 @@ export class FirewallConsoleService {
         [{ label: '重写规则', value: String(fw.inboundRewriteRules.length) }],
       ),
       makeStage(
-        11,
+        12,
         'humanlike',
         '拟人化',
         'inbound',
@@ -411,7 +427,7 @@ export class FirewallConsoleService {
         humanlikeHasOverride,
       ),
       makeStage(
-        12,
+        13,
         'agent_downstream',
         '下游',
         'downstream',
@@ -426,7 +442,7 @@ export class FirewallConsoleService {
         ],
       ),
       makeStage(
-        13,
+        14,
         'outbound_rewrite',
         '输出重写',
         'outbound',
@@ -435,7 +451,7 @@ export class FirewallConsoleService {
         [{ label: '重写规则', value: String(fw.outboundRewriteRules.length) }],
       ),
       makeStage(
-        14,
+        15,
         'outbound_fulltext',
         '全文匹配',
         'outbound',
@@ -456,7 +472,7 @@ export class FirewallConsoleService {
         ],
       ),
       makeStage(
-        15,
+        16,
         'outbound_semantic',
         '语义匹配',
         'outbound',
@@ -473,7 +489,7 @@ export class FirewallConsoleService {
         ],
       ),
       makeStage(
-        16,
+        17,
         'outbound_processing',
         '输出处理',
         'outbound',

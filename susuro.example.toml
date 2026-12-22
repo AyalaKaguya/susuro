@@ -22,6 +22,23 @@ allowed_tools = []
 allowed_mcp_servers = []
 request_timeout_ms = 120000
 
+# "*" 表示已接入的群聊，私聊按 "private:123456" 单独开启，"private:*" 表示所有已接入的私聊。
+[browser]
+enabled = true
+allowed_scopes = ["*"]
+
+[social_media]
+max_chars = 8000
+timeout_ms = 10000
+cache_hours = 24
+concurrency = 2
+
+# 平台模式可选 off、identify、manual、prefetch。
+[social_media.platforms]
+bilibili = "manual"
+wechat = "manual"
+generic = "off"
+
 # 聊天增强模型与 ACP 分开，按实际部署填写 Provider 与模型名称。
 # [gateway_models.providers.local]
 # name = "本地模型"
@@ -106,6 +123,48 @@ memory_access = true
 scheduled_tasks = true
 admin_actions = false
 
+# 在「权限 → 功能簇」中逐项授权。以下可选键未设置时沿用原角色策略。
+# [permissions.roles.member.tool_groups]
+# group_files = true
+# chat_assets = true
+# send_files = true
+# messages = true
+# history = true
+# reply = true
+# poke = true
+# reactions = true
+# stickers = true
+# forward = true
+# voice = true
+# members = true
+# member_info = true
+# group_info = true
+# profiles = false
+# memory = true
+# personas = true
+# media = true
+# video = true
+# image_generation = true
+# social = true
+# browser = false
+# scheduled_tasks = true
+# codex_images = true
+# codex_web = true
+# codex_agents = true
+# codex_resources = false
+# codex_goals = true
+#
+# [permissions.roles.admin.tool_groups]
+# admin_tasks = true
+# admin = true
+# codex_shell = true
+#
+# [groups."100000001".permissions.roles.member.tool_groups]
+# group_files = false
+#
+# [groups.private.permissions.roles.member.tool_groups]
+# voice = false
+
 [permissions.roles.stranger]
 can_trigger = true
 can_proactive_target = false
@@ -141,6 +200,14 @@ persona_wake_words = []
 # [humanlike]
 # enabled = false
 # coalesce_window_ms = 2800
+# 群聊互动。概率为 0–100 的整数，0 关闭对应行为。「学习」还需开启 bridge.async_notice。
+# auto_reaction_percent = 20
+# auto_reaction_cooldown_seconds = 60
+# busy_reaction_percent = 20
+# repeat_percent = 50
+# repeat_break_percent = 50
+# repeat_threshold = 3
+# repeat_window_seconds = 60
 # proactive_peek_enabled = false
 # bot_name = "苏苏洛"
 
@@ -165,6 +232,8 @@ max_inbound_chars = 2000
 inbound_oversize_action = "truncate"
 max_inbound_mentions = 10
 block_inbound_forward = false
+# 在防火墙 06 按群聊或私聊覆盖，09 控制记忆摄取。
+social_media_enabled = true
 inbound_dedup_window_ms = 5000
 builtin_prompt_injection_guard = true
 prompt_injection_action = "block"
@@ -184,7 +253,10 @@ outbound_rewrite_rules = []
 # outbound_rewrite_rules = [{ pattern = "内部简称", replacement = "对外名称" }]
 outbound_trim_whitespace = false
 outbound_drop_empty = false
-allowed_outbound_actions = ["send_group_msg", "send_private_msg"]
+# 使用 group_poke 的网关需把 send_poke 替换为 group_poke。
+allowed_outbound_actions = ["send_group_msg", "send_private_msg", "send_custom_face", "send_poke", "set_msg_emoji_like"]
+# 仅在群覆盖中开启后，成员才可在私聊按需召回这个群的记忆。
+# memory_private_recall_enabled = false
 
 # 按群覆盖示例：
 # [groups."100000001"]

@@ -1,3 +1,4 @@
+import type { ChatTrigger } from './chat-triggers.js';
 import type { AwarenessEngine } from '../awareness/engine.js';
 import type { ActivityMetrics } from '../awareness/types.js';
 import type { HumanlikeConfig } from '../config/schema.js';
@@ -199,6 +200,19 @@ export class HumanlikeEngine {
 
   recordProactiveReply(scopeId: string, cfg: HumanlikeConfig): void {
     this.states.recordProactiveReply(scopeId, Date.now(), cfg.timezoneOffsetHours);
+  }
+
+  logInteraction(scopeId: string, cfg: HumanlikeConfig, triggerMode: ChatTrigger, action: string, success: boolean): void {
+    if (!cfg.decisionLogEnabled) return;
+    const state = this.states.getSnapshot(scopeId);
+    const ts = Date.now();
+    this.logger.record({
+      ts, scopeId, triggerMode, seed: triggerMode + '-' + ts + '-' + ++this.turnSeq,
+      mode: state?.mode ?? 'lurking', style: state?.styleCluster ?? 'casual',
+      effort: triggerMode === 'repeat_break' ? 'L3' : success ? 'L1' : 'L0',
+      intention: action, utility: null, delayMs: 0,
+      bypass: !success ? 'l0_drop' : triggerMode === 'repeat_break' ? 'none' : 'interaction',
+    });
   }
 
   logDecision(params: {

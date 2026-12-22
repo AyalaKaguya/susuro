@@ -404,7 +404,7 @@ export class AwarenessEngine {
         timeSec !== undefined && timeSec > 0 && timeSec <= Number.MAX_SAFE_INTEGER / 1000
           ? timeSec * 1000
           : Date.now();
-      const parsedContent = parseMessageContent(msgRec?.message, botId);
+      const parsedContent = parseMessageContent(msgRec?.message ?? msgRec?.raw_message, botId);
       const text = parsedContent.text;
       if (!text) continue;
       const senderInfo = parseSender(msgRec?.sender);
@@ -423,6 +423,9 @@ export class AwarenessEngine {
             .filter(marker => text.includes(marker) && !existing.text.includes(marker));
           if (parsedContent.audios.length && !text.includes('[语音]')
             && !/\[(?:语音|音频|文件:)/u.test(existing.text)) markers.push('[音频]');
+          if ((!existing.text.trim() || existing.text === '[链接卡片]') && parsedContent.socialLinks.some(link => link.source !== 'text')) {
+            markers.push(text);
+          }
           const imageCount = Math.max(existing.imageCount, parsedContent.imageCount);
           if (markers.length || imageCount !== existing.imageCount || (parsedContent.hasForward && !existing.hasForward)) {
             const updatedText = [existing.text, ...markers].filter(Boolean).join(' ');
@@ -674,6 +677,10 @@ export class AwarenessEngine {
       }
     }
     return undefined;
+  }
+
+  knownPrivateScopes(): string[] {
+    return [...this.states.keys()].filter(scope => /^private:[1-9]\d*$/u.test(scope));
   }
 
   getTimelineCount(scopeId: string): number {

@@ -96,6 +96,41 @@ test('native Codex settings take precedence over legacy Susuro model fields and 
   }
 });
 
+test('native max reasoning effort survives saving, reading and preparing the isolated ACP runtime', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-acp-effort-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cfg = buildSusuroConfig({
+    baseDir: dir, configPath: path.join(dir, 'susuro.toml'), env: { ...env, ACP_CODEX_SOURCE_HOME: 'source' },
+  }).acp;
+
+  await updateCodexNativeSettings(cfg, { reasoning_effort: 'max' });
+  const status = await inspectCodexNativeSettings(cfg);
+  assert.equal(parse(await readFile(status.sourceConfig, 'utf8')).model_reasoning_effort, 'max');
+  assert.partialDeepStrictEqual(status.config, { reasoning_effort: 'max' });
+  assert.equal(status.effective.reasoning_effort, 'max');
+  assert.equal(status.effective.sources.reasoning_effort, 'codex');
+  const runtime = await prepareCodexRuntime(cfg);
+  assert.equal(parse(await readFile(path.join(runtime.home, 'config.toml'), 'utf8')).model_reasoning_effort, 'max');
+  await assert.rejects(updateCodexNativeSettings(cfg, { reasoning_effort: 'inherit' }), /Invalid native Codex/);
+});
+
+test('ACP accepts max in global, group and environment settings and rejects unknown efforts', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-acp-fallback-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = { baseDir: dir, configPath: path.join(dir, 'susuro.toml') };
+  const fromEnv = buildSusuroConfig({ ...options, env: { ...env, ACP_CODEX_REASONING_EFFORT: ' max ' } });
+  assert.equal(fromEnv.acp.reasoningEffort, 'max');
+  assert.throws(() => buildSusuroConfig({ ...options, env: { ...env, ACP_CODEX_REASONING_EFFORT: 'unknown' } }),
+    /Invalid ACP_CODEX_REASONING_EFFORT/);
+
+  const acp = { reasoning_effort: 'max' };
+  await writeFile(options.configPath, stringify({ acp, groups: { '123': { acp } } }));
+  const cfg = buildSusuroConfig({ ...options, env });
+  assert.equal(cfg.acp.reasoningEffort, 'max');
+  assert.equal(cfg.groups['123']?.acp?.reasoningEffort, 'max');
+  assert.equal(AcpModelTomlSchema.safeParse({ reasoning_effort: 'unknown' }).success, false);
+});
+
 test('inherited bearer and auth data never appear in generated TOML or credential status', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-codex-runtime-'));
   try {

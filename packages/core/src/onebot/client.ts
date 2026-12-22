@@ -24,6 +24,7 @@ export type OneBotQueryAction =
   | 'get_friend_msg_history'
   | 'get_friend_list'
   | 'get_login_info'
+  | 'fetch_custom_face_detail'
   | 'get_msg'
   | 'get_forward_msg'
   | 'get_image'
@@ -99,7 +100,9 @@ const ownTtlMs = 120_000;
 const maxPending = 256;
 const maxFrameBytes = 16 * 1024 * 1024;
 type OneBotReadAction = OneBotQueryAction | 'get_cookies';
+type CustomFaceMutation = 'add_custom_face' | 'modify_custom_face' | 'delete_custom_face';
 const supportedActions: ReadonlySet<QQAction['action']> = new Set([
+  'send_custom_face',
   'send_group_msg',
   'send_private_msg',
   'send_group_forward_msg',
@@ -124,6 +127,7 @@ const supportedQueries: ReadonlySet<OneBotQueryAction> = new Set([
   'get_friend_msg_history',
   'get_friend_list',
   'get_login_info',
+  'fetch_custom_face_detail',
   'get_msg',
   'get_forward_msg',
   'get_image',
@@ -202,16 +206,31 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
     if (!supportedQueries.has(action)) {
       throw new Error(`Unsupported read-only OneBot query: ${action}`);
     }
-    return this.requestQuery<T>(action, params, signal);
+    return this.requestData<T>(action, params, signal);
   }
 
   /** The QQ group file website needs its own domain's authenticated session. */
   async getGroupFileWebCookies(signal?: AbortSignal): Promise<string | undefined> {
-    const data = asRecord(await this.requestQuery('get_cookies', { domain: 'qun.qq.com' }, signal));
+    const data = asRecord(await this.requestData('get_cookies', { domain: 'qun.qq.com' }, signal));
     return typeof data?.cookies === 'string' ? data.cookies : undefined;
   }
 
-  private async requestQuery<T>(action: OneBotReadAction, params: RecordData, signal?: AbortSignal): Promise<T | undefined> {
+  // Account operations have no chat target. Keep them out of the read-only query allowlist.
+  async addCustomFace(bytes: Buffer, signal?: AbortSignal): Promise<string | undefined> {
+    if (!bytes.length || bytes.length > 8 * 1024 * 1024) throw new Error('收藏文件大小无效');
+    const data = asRecord(await this.requestData('add_custom_face', { file: 'base64://' + bytes.toString('base64') }, signal));
+    return typeof data?.emoji_id === 'string' && data.emoji_id.trim() ? data.emoji_id : undefined;
+  }
+
+  async modifyCustomFace(emojiId: string, desc: string, signal?: AbortSignal): Promise<boolean> {
+    return (await this.requestData('modify_custom_face', { emoji_id: emojiId, desc }, signal)) !== undefined;
+  }
+
+  async deleteCustomFace(emojiId: string, signal?: AbortSignal): Promise<boolean> {
+    return (await this.requestData('delete_custom_face', { emoji_id: emojiId }, signal)) !== undefined;
+  }
+
+  private async requestData<T>(action: OneBotReadAction | CustomFaceMutation, params: RecordData, signal?: AbortSignal): Promise<T | undefined> {
     if (signal?.aborted) return undefined;
     const socket = this.connections.get('universal') ?? this.connections.get('api');
     if (this.stopped || socket?.readyState !== WebSocket.OPEN || this.pending.size >= maxPending) {
@@ -220,7 +239,9 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
 
     const echo = randomUUID();
     const frame = JSON.stringify({ action, params, echo });
-    const timeout = action === 'get_group_root_files' || action === 'get_group_files_by_folder'
+    const timeout = action.endsWith('_custom_face') || action === 'fetch_custom_face_detail'
+      ? Math.max(this.config.actionTimeoutMs, 15_000)
+      : action === 'get_group_root_files' || action === 'get_group_files_by_folder'
       ? Math.max(this.config.actionTimeoutMs, ONEBOT_GROUP_FILE_LIST_TIMEOUT_MS)
       : this.config.actionTimeoutMs;
 
@@ -422,6 +443,14 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
     const group = positiveId(groupId);
     const peer = /^private:([1-9]\d*)$/u.exec(groupId)?.[1];
     const params = action.params;
+    if (action.action === 'send_custom_face') {
+      const face = action.params;
+      if (typeof face.emoji_id !== 'string' || !face.emoji_id.trim() || Object.keys(face).length !== 2
+          || (peer ? !('user_id' in face) || face.user_id !== Number(peer)
+            : !('group_id' in face) || face.group_id !== group)) {
+        throw new Error('OneBot sticker requires exactly one matching target and one emoji ID');
+      }
+    }
     if (peer) {
       const user = positiveId(peer);
       if (!this.config.privateEnabled || !user || 'group_id' in params || ('user_id' in params && params.user_id !== user)) {
@@ -483,7 +512,7 @@ export class OneBotClient extends EventEmitter<OneBotEvents> {
         : requested.params;
     const echo = randomUUID();
     const frame = JSON.stringify({ action, params, echo });
-    const isMessage = action === 'send_group_msg' || action === 'send_private_msg';
+    const isMessage = action === 'send_group_msg' || action === 'send_private_msg' || action === 'send_custom_face';
 
     return await new Promise<QQActionResult>(resolve => {
       const abort = () => finish();

@@ -6,6 +6,8 @@ import {
   DEFAULT_ROLE_POLICIES,
   AcpModelTomlSchema,
   TomlConfigSchema,
+  BrowserTomlSchema,
+  SocialMediaTomlSchema,
   defaultBaseDirs,
   resolveBridgeSystemPrompt,
   toPlainObject,
@@ -117,6 +119,7 @@ type TomlRolePolicyPatch = {
   allowed_tools?: readonly string[];
   allowed_mcp_servers?: readonly string[];
   max_requests_per_min?: number;
+  tool_groups?: RolePolicy['toolGroups'];
   chat_capabilities?: {
     rich_outbound?: boolean;
     memory_access?: boolean;
@@ -149,6 +152,7 @@ function mergeRolePolicy(base: RolePolicy, patch?: TomlRolePolicyPatch): RolePol
     allowedMcpServers: patch.allowed_mcp_servers ? Object.freeze([...patch.allowed_mcp_servers]) : base.allowedMcpServers,
     maxRequestsPerMin: patch.max_requests_per_min ?? base.maxRequestsPerMin,
     chatCapabilities: mergeChatCapabilities(base.chatCapabilities, patch.chat_capabilities),
+    toolGroups: Object.freeze({ ...base.toolGroups, ...patch.tool_groups }),
   });
 }
 
@@ -162,6 +166,7 @@ function toRolePolicyPatch(patch: TomlRolePolicyPatch): RolePolicyPatch {
       ? { allowedMcpServers: Object.freeze([...patch.allowed_mcp_servers]) }
       : {}),
     ...(patch.max_requests_per_min !== undefined ? { maxRequestsPerMin: patch.max_requests_per_min } : {}),
+    ...(patch.tool_groups ? { toolGroups: Object.freeze({ ...patch.tool_groups }) } : {}),
     ...(patch.chat_capabilities
       ? {
           chatCapabilities: {
@@ -246,6 +251,13 @@ function mapHumanlikeSection(raw?: NonNullable<TomlConfig['humanlike']>): Partia
     ...(raw.typo_rate !== undefined ? { typoRate: raw.typo_rate } : {}),
     ...(raw.few_shot_enabled !== undefined ? { fewShotEnabled: raw.few_shot_enabled } : {}),
     ...(raw.few_shot_count !== undefined ? { fewShotCount: raw.few_shot_count } : {}),
+    ...(raw.auto_reaction_percent !== undefined ? { autoReactionPercent: raw.auto_reaction_percent } : {}),
+    ...(raw.auto_reaction_cooldown_seconds !== undefined ? { autoReactionCooldownSeconds: raw.auto_reaction_cooldown_seconds } : {}),
+    ...(raw.busy_reaction_percent !== undefined ? { busyReactionPercent: raw.busy_reaction_percent } : {}),
+    ...(raw.repeat_percent !== undefined ? { repeatPercent: raw.repeat_percent } : {}),
+    ...(raw.repeat_break_percent !== undefined ? { repeatBreakPercent: raw.repeat_break_percent } : {}),
+    ...(raw.repeat_threshold !== undefined ? { repeatThreshold: raw.repeat_threshold } : {}),
+    ...(raw.repeat_window_seconds !== undefined ? { repeatWindowSeconds: raw.repeat_window_seconds } : {}),
     ...(raw.proactive_peek_enabled !== undefined ? { proactivePeekEnabled: raw.proactive_peek_enabled } : {}),
     ...(raw.peek_heat_enter !== undefined ? { peekHeatEnter: raw.peek_heat_enter } : {}),
     ...(raw.peek_heat_exit !== undefined ? { peekHeatExit: raw.peek_heat_exit } : {}),
@@ -325,9 +337,11 @@ function mapFirewallSection(raw?: NonNullable<TomlConfig['firewall']>): Partial<
     ...(raw.allowed_inbound_kinds !== undefined
       ? { allowedInboundKinds: Object.freeze([...raw.allowed_inbound_kinds]) }
       : {}),
+    ...(raw.social_media_enabled !== undefined ? { socialMediaEnabled: raw.social_media_enabled } : {}),
     ...(raw.memory_ingest_enabled !== undefined ? { memoryIngestEnabled: raw.memory_ingest_enabled } : {}),
     ...(raw.memory_auto_consolidate !== undefined ? { memoryAutoConsolidate: raw.memory_auto_consolidate } : {}),
     ...(raw.memory_recall_enabled !== undefined ? { memoryRecallEnabled: raw.memory_recall_enabled } : {}),
+    ...(raw.memory_private_recall_enabled !== undefined ? { memoryPrivateRecallEnabled: raw.memory_private_recall_enabled } : {}),
     ...(raw.scheduled_task_agent_enabled !== undefined ? { scheduledTaskAgentEnabled: raw.scheduled_task_agent_enabled } : {}),
     ...(raw.group_prompt_enabled !== undefined ? { groupPromptEnabled: raw.group_prompt_enabled } : {}),
     ...(raw.group_prompt !== undefined ? { groupPrompt: raw.group_prompt } : {}),
@@ -452,18 +466,9 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     throw new Error('ACP_AGENT_COMMAND is required when ACP_AGENT_PRESET=custom');
   }
 
-  const reasoningEffort = env.ACP_CODEX_REASONING_EFFORT?.trim();
-  if (
-    reasoningEffort !== undefined &&
-    reasoningEffort !== 'low' &&
-    reasoningEffort !== 'medium' &&
-    reasoningEffort !== 'high' &&
-    reasoningEffort !== 'xhigh' &&
-    reasoningEffort !== 'ultra' &&
-    reasoningEffort !== 'inherit'
-  ) {
-    throw new Error('Invalid ACP_CODEX_REASONING_EFFORT');
-  }
+  const effort = AcpModelTomlSchema.shape.reasoning_effort.safeParse(env.ACP_CODEX_REASONING_EFFORT?.trim());
+  if (!effort.success) throw new Error('Invalid ACP_CODEX_REASONING_EFFORT');
+  const reasoningEffort = effort.data;
 
   const sandboxMode = (env.ACP_CODEX_SANDBOX_MODE ?? toml.acp?.sandbox_mode ?? 'read-only').trim();
   if (sandboxMode !== 'read-only' && sandboxMode !== 'workspace-write') {
@@ -523,6 +528,13 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     typoRate: 0.02,
     fewShotEnabled: true,
     fewShotCount: 6,
+    autoReactionPercent: 20,
+    autoReactionCooldownSeconds: 60,
+    busyReactionPercent: 20,
+    repeatPercent: 50,
+    repeatBreakPercent: 50,
+    repeatThreshold: 3,
+    repeatWindowSeconds: 60,
     proactivePeekEnabled: false,
     peekHeatEnter: 8,
     peekHeatExit: 4,
@@ -583,9 +595,11 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     maxEventSkewSec: 0,
     allowedTimeWindows: Object.freeze([]),
     allowedInboundKinds: Object.freeze(['message', 'recall', 'poke'] as const),
+    socialMediaEnabled: true,
     memoryIngestEnabled: true,
     memoryAutoConsolidate: false,
     memoryRecallEnabled: true,
+    memoryPrivateRecallEnabled: false,
     scheduledTaskAgentEnabled: false,
     groupPromptEnabled: true,
     groupPrompt: '',
@@ -601,6 +615,10 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
     allowedOutboundActions: Object.freeze([
       'send_group_msg',
       'send_private_msg',
+      'send_custom_face',
+      'send_poke',
+      'group_poke',
+      'set_msg_emoji_like',
       'send_group_forward_msg',
       'send_private_forward_msg',
       'upload_group_file',
@@ -754,6 +772,8 @@ export function buildSusuroConfig(options: ConfigServiceOptions = {}): SusuroCon
       return value === undefined ? [] : [[key, value]];
     }))),
     gatewayModels: Object.freeze(toml.gateway_models ?? {}),
+    browser: Object.freeze(toml.browser ?? BrowserTomlSchema.parse({})),
+    socialMedia: Object.freeze(toml.social_media ?? SocialMediaTomlSchema.parse({})),
     bridge: Object.freeze({
       systemPrompt: env.ACP_SYSTEM_PROMPT?.trim() || resolveBridgeSystemPrompt(toml.bridge?.system_prompt),
       contextMaxMessages: env.ACP_CONTEXT_MAX_MESSAGES !== undefined
@@ -856,8 +876,9 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
       ?? (numericGroup !== undefined && cfg.qq.readOnlyGroupIds.includes(numericGroup));
 
     const mergedRoles = { ...cfg.permissions.roles } as Record<RoleName, RolePolicy>;
-    if (override?.permissions?.roles) {
-      for (const [roleKey, patch] of Object.entries(override.permissions.roles)) {
+    const roleLayers = scopeId.startsWith('private:') ? [cfg.groups.private, override] : [override];
+    for (const layer of roleLayers) {
+      for (const [roleKey, patch] of Object.entries(layer?.permissions?.roles ?? {})) {
         if (!patch) continue;
         const role = roleKey as RoleName;
         const base = mergedRoles[role];
@@ -869,6 +890,7 @@ export class ConfigService extends EventEmitter<ConfigServiceEvents> {
           allowedMcpServers: patch.allowedMcpServers ?? base.allowedMcpServers,
           maxRequestsPerMin: patch.maxRequestsPerMin ?? base.maxRequestsPerMin,
           chatCapabilities: mergeChatCapabilities(base.chatCapabilities, patch.chatCapabilities),
+          toolGroups: Object.freeze({ ...base.toolGroups, ...patch.toolGroups }),
         });
       }
     }

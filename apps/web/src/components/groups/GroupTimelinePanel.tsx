@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { GroupTestMessageResponse, GroupTimelineItem } from '@susuro/contracts';
-import { Send, X } from 'lucide-react';
+import { ExternalLink, Send, X } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -152,6 +152,19 @@ function TimelineRow({
           >
             JSON
           </Button>
+          {item.kind === 'message' && !item.recalled && item.messageId
+            && (!item.text.trim() || /https?:\/\/|\[分享|BV[a-zA-Z0-9]{10}/iu.test(item.text)) ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              nativeButton={false}
+              render={<a href={`/social-media?scope=${encodeURIComponent(scopeId)}&messageId=${encodeURIComponent(item.messageId)}`} />}
+            >
+              <ExternalLink className="size-3" />
+              社交解析
+            </Button>
+          ) : null}
         </div>
       </div>
 

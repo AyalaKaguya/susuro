@@ -25,6 +25,13 @@ interface HumanlikeFormValues {
   readonly typo_rate: string;
   readonly few_shot_enabled: boolean;
   readonly few_shot_count: number;
+  readonly auto_reaction_percent: number;
+  readonly auto_reaction_cooldown_seconds: number;
+  readonly busy_reaction_percent: number;
+  readonly repeat_percent: number;
+  readonly repeat_break_percent: number;
+  readonly repeat_threshold: number;
+  readonly repeat_window_seconds: number;
   readonly proactive_peek_enabled: boolean;
   readonly peek_heat_enter: number;
   readonly peek_heat_exit: number;
@@ -53,6 +60,13 @@ function buildValues(source: PlainRecord, fallback?: PlainRecord): HumanlikeForm
     typo_rate: toFloatValue(merged.typo_rate, 0.02),
     few_shot_enabled: asBool(merged.few_shot_enabled, true),
     few_shot_count: asNum(merged.few_shot_count, 6) ?? 6,
+    auto_reaction_percent: asNum(merged.auto_reaction_percent, 20) ?? 20,
+    auto_reaction_cooldown_seconds: asNum(merged.auto_reaction_cooldown_seconds, 60) ?? 60,
+    busy_reaction_percent: asNum(merged.busy_reaction_percent, 20) ?? 20,
+    repeat_percent: asNum(merged.repeat_percent, 50) ?? 50,
+    repeat_break_percent: asNum(merged.repeat_break_percent, 50) ?? 50,
+    repeat_threshold: asNum(merged.repeat_threshold, 3) ?? 3,
+    repeat_window_seconds: asNum(merged.repeat_window_seconds, 60) ?? 60,
     proactive_peek_enabled: asBool(merged.proactive_peek_enabled, false),
     peek_heat_enter: asNum(merged.peek_heat_enter, 8) ?? 8,
     peek_heat_exit: asNum(merged.peek_heat_exit, 4) ?? 4,
@@ -196,6 +210,13 @@ export function HumanlikeSettings({
       typo_rate: Number(values.typo_rate),
       few_shot_enabled: values.few_shot_enabled,
       few_shot_count: values.few_shot_count,
+      auto_reaction_percent: values.auto_reaction_percent,
+      auto_reaction_cooldown_seconds: values.auto_reaction_cooldown_seconds,
+      busy_reaction_percent: values.busy_reaction_percent,
+      repeat_percent: values.repeat_percent,
+      repeat_break_percent: values.repeat_break_percent,
+      repeat_threshold: values.repeat_threshold,
+      repeat_window_seconds: values.repeat_window_seconds,
       proactive_peek_enabled: values.proactive_peek_enabled,
       peek_heat_enter: values.peek_heat_enter,
       peek_heat_exit: values.peek_heat_exit,
@@ -361,7 +382,54 @@ export function HumanlikeSettings({
             </fieldset>
 
             <fieldset className="space-y-3 rounded-lg border p-4">
-              <legend className="px-1 text-sm font-medium">4. 主动看一眼（滞回阈值与预算护栏）</legend>
+              <legend className="px-1 text-sm font-medium">4. 群聊贴表情</legend>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                群友自嘲犯迷糊时可用「㊗️」接“猪”的谐音梗，报喜时鼓掌，分享八卦时吃瓜。只对符合场景的群消息抽取，受贴表情权限与防火墙限制。
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <NumberField
+                  label="主动贴表情（%）" value={effectiveShown.auto_reaction_percent}
+                  min={0} max={100} onChange={v => updatePatch({ auto_reaction_percent: v ?? 20 })}
+                />
+                <NumberField
+                  label="同群贴表情冷却（秒）" value={effectiveShown.auto_reaction_cooldown_seconds}
+                  min={0} max={3600} onChange={v => updatePatch({ auto_reaction_cooldown_seconds: v ?? 60 })}
+                />
+                <NumberField
+                  label="忙碌时贴「学习」（%）" value={effectiveShown.busy_reaction_percent}
+                  min={0} max={100} onChange={v => updatePatch({ busy_reaction_percent: v ?? 20 })}
+                />
+              </div>
+              <p className="text-xs text-muted-foreground">「学习」只在慢任务达到等待阈值时抽取一次，任务结束自动取消。需要开启异步提示。</p>
+            </fieldset>
+
+            <fieldset className="space-y-3 rounded-lg border p-4">
+              <legend className="px-1 text-sm font-medium">5. 群聊复读</legend>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                至少两位群友连续发出相同消息才算复读。每串只抽一次跟读，第一条不同消息出现时独立抽取一次主对话。概率设为 0 可单独关闭。
+              </p>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <NumberField
+                  label="跟读（%）" value={effectiveShown.repeat_percent}
+                  min={0} max={100} onChange={v => updatePatch({ repeat_percent: v ?? 50 })}
+                />
+                <NumberField
+                  label="打断后触发主对话（%）" value={effectiveShown.repeat_break_percent}
+                  min={0} max={100} onChange={v => updatePatch({ repeat_break_percent: v ?? 50 })}
+                />
+                <NumberField
+                  label="连续相同消息数（条）" value={effectiveShown.repeat_threshold}
+                  min={2} max={20} onChange={v => updatePatch({ repeat_threshold: v ?? 3 })}
+                />
+                <NumberField
+                  label="相邻消息最大间隔（秒）" value={effectiveShown.repeat_window_seconds}
+                  min={1} max={600} onChange={v => updatePatch({ repeat_window_seconds: v ?? 60 })}
+                />
+              </div>
+            </fieldset>
+
+            <fieldset className="space-y-3 rounded-lg border p-4">
+              <legend className="px-1 text-sm font-medium">6. 主动看一眼（滞回阈值与预算护栏）</legend>
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                 <SwitchField
                   label="proactive_peek_enabled"

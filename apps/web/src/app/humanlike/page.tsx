@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { Sticker } from 'lucide-react';
 import { useCallback, useId, useState } from 'react';
 import type {
   HumanlikeDecisionRow,
@@ -42,6 +43,7 @@ const MODE_LABELS: Readonly<Record<string, string>> = {
 };
 
 const BYPASS_LABELS: Readonly<Record<string, { label: string; className: string }>> = {
+  interaction: { label: '群聊互动', className: 'status-badge-ok' },
   l0_drop: { label: 'L0 静默', className: 'bg-muted text-muted-foreground' },
   l1_pool: { label: '历史短句池', className: 'status-badge-ok' },
   l2_fast_reply: { label: '历史快速回答', className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300' },
@@ -121,7 +123,7 @@ function HumanlikeContent() {
     intervalMs: 15_000,
   });
 
-  const summary = statusData?.todaySummary ?? { total: 0, l0_drop: 0, l1_pool: 0, l2_fast_reply: 0, none: 0 };
+  const summary = statusData?.todaySummary ?? { total: 0, interaction: 0, l0_drop: 0, l1_pool: 0, l2_fast_reply: 0, none: 0 };
   const silentRate = summary.total > 0 ? Math.round((summary.l0_drop / summary.total) * 100) : 0;
 
   const dateItems = [
@@ -138,6 +140,7 @@ function HumanlikeContent() {
   const bypassItems = [
     { label: '全部结果', value: '__all__' },
     { label: 'L0 静默', value: 'l0_drop' },
+    { label: '群聊互动', value: 'interaction' },
     { label: '历史短句池', value: 'l1_pool' },
     { label: '历史快速回答', value: 'l2_fast_reply' },
     { label: '主模型 ACP', value: 'none' },
@@ -172,6 +175,9 @@ function HumanlikeContent() {
           <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/models" />}>
             模型列表配置
           </Button>
+          <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/humanlike/stickers" />}>
+            <Sticker className="size-4" />表情包
+          </Button>
           <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/firewall/humanlike?scope=global" />}>
             防火墙流程配置
           </Button>
@@ -205,6 +211,7 @@ function HumanlikeContent() {
           <CardContent className="text-xs text-muted-foreground tabular-nums">
             {[
               `L0 静默 ${summary.l0_drop} 次`,
+              ...(summary.interaction ? [`群聊互动 ${summary.interaction} 次`] : []),
               ...(summary.l1_pool ? [`历史短句池 ${summary.l1_pool} 次`] : []),
               ...(summary.l2_fast_reply ? [`历史快速回答 ${summary.l2_fast_reply} 次`] : []),
             ].join(' · ')}
@@ -428,7 +435,7 @@ function HumanlikeContent() {
                     label: '触发 / 意图',
                     render: row => (
                       <span className="text-xs">
-                        {row.triggerMode}
+                        {({ auto_reaction: '主动贴表情', busy_reaction: '忙碌提示', repeat: '复读', repeat_break: '打破复读' } as Record<string, string>)[row.triggerMode] ?? row.triggerMode}
                         {row.intention ? <span className="text-muted-foreground"> · {row.intention}</span> : null}
                       </span>
                     ),
@@ -478,7 +485,7 @@ function HumanlikeContent() {
             <div className="space-y-4">
               <Alert>
                 <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                  <span>拟人化现已接入防火墙处理链路（第 11 阶段）。如需为单个群覆盖规则或核对上下游防火墙顺序，请前往防火墙流程页。</span>
+                  <span>拟人化现已接入防火墙处理链路（第 12 阶段）。如需为单个群覆盖规则或核对上下游防火墙顺序，请前往防火墙流程页。</span>
                   <Button
                     nativeButton={false}
                     size="sm"

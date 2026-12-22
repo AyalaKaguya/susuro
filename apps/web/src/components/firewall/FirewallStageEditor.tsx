@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useState } from 'react';
 import type { FirewallStageId, FirewallStageStatus } from '@susuro/contracts';
 import { ListField, NumberField, SelectField, SwitchField, TextField } from '@/components/ConfigFields';
@@ -365,6 +366,30 @@ export function FirewallStageEditor({
         </div>
       );
 
+    case 'social_media':
+      return (
+        <div className="space-y-4">
+          <SwitchField
+            label="启用社交媒体解析"
+            checked={asBool(fw.social_media_enabled, true)}
+            onChange={value => onUpdateField('social_media_enabled', value, true)}
+          />
+          <p className="text-sm leading-relaxed text-muted-foreground">
+            识别分享卡片和聊天文字中的链接。通过全部入站检查后，按平台设置预取或等待主 Agent 读取。
+            已读取的资料会进入对话上下文，开启记忆摄取后还会随原消息归档。
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button nativeButton={false} variant="outline" size="sm" render={<Link href="/social-media" />}>
+              平台设置与调试
+            </Button>
+            <Button nativeButton={false} variant="outline" size="sm"
+              render={<Link href={`/firewall/memory_ingest?scope=${encodeURIComponent(scopeId ?? 'global')}`} />}>
+              09 记忆策略
+            </Button>
+          </div>
+        </div>
+      );
+
     case 'group_context':
       return (
         <div className="grid gap-4 sm:grid-cols-3">
@@ -449,6 +474,13 @@ export function FirewallStageEditor({
             checked={asBool(fw.memory_recall_enabled, true)}
             onChange={v => onUpdateField('memory_recall_enabled', v, true)}
           />
+          {scopeId && /^[1-9]\d*$/u.test(scopeId) ? (
+            <SwitchField
+              label="允许成员在私聊召回本群记忆"
+              checked={asBool(fw.memory_private_recall_enabled, false)}
+              onChange={v => onUpdateField('memory_private_recall_enabled', v, true)}
+            />
+          ) : null}
           <SwitchField
             label="允许用户请求的定时任务"
             checked={asBool(fw.scheduled_task_agent_enabled, false)}

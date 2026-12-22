@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,6 +32,8 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
   const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-codex-chat-'));
   const requests: ModelRequest[] = [];
   const delivered: string[] = [];
+  const attachments: string[] = [];
+  const code = 'def hello():\n    return "你好"\n';
   const statusActors: number[] = [];
   let responseSeq = 0;
   const server = createServer(async (req, res) => {
@@ -53,10 +55,12 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
     if (firstRequest) requests.push(body);
     const seq = ++responseSeq;
     const checkAdmin = requests.length === 2;
-    const message = firstRequest && requests.length <= 3
+    const exportFile = requests.length === 4;
+    const message = firstRequest
       ? { type: 'function_call', id: 'fc_' + seq, call_id: 'call_' + seq, namespace: 'mcp__susuro_chat',
-          name: checkAdmin ? 'get_runtime_status' : 'send_message',
-          arguments: JSON.stringify(checkAdmin ? {} : { segments: [{ type: 'text', text: '苏苏洛' }] }) }
+          name: checkAdmin ? 'get_runtime_status' : exportFile ? 'send_file' : 'send_message',
+          arguments: JSON.stringify(checkAdmin ? {} : exportFile ? { name: 'hello.py', content: code }
+            : { segments: [{ type: 'text', text: '苏苏洛' }] }) }
       : { type: 'message', id: 'msg_' + seq, role: 'assistant',
           content: [{ type: 'output_text', text: 'fixture reply ' + requests.length }] };
     const response = { id: 'resp_' + seq, status: 'completed', object: 'response', output: [message] };
@@ -87,7 +91,9 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
   const acp = new StdioAcpClient({
     ...cfg.acp, cwd: dir, model: 'gpt-5.4', modelProvider: 'offline', globalSkills: ['i-have-adhd'],
     modelProviders: { offline: { name: 'offline', base_url: `http://127.0.0.1:${address.port}/v1`, wire_api: 'responses' } },
-  }, (ctx, request) => permission.evaluateToolPermission(ctx, request));
+  }, (ctx, request) => permission.evaluateToolPermission(ctx, request), {
+    getFeatureAllowedTools: () => cfg.permissions.roles.admin.allowedTools,
+  });
   const store = new ChatContextStore({ botId });
   const chatMcp = new ChatMcpServer(store, {
     resolvePermissions: (_scope, actor) => actor && permission.resolvePermissions(actor),
@@ -100,7 +106,10 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
       return { sent: true, messageId: 'local-reply-' + delivered.length };
     },
     sendForwardBundle: async () => ({ sent: false }),
-    sendFile: async () => ({ sent: false }),
+    sendFile: async ({ fileName, fileDataUri }) => {
+      attachments.push(fileName, fileDataUri);
+      return { sent: true };
+    },
   });
   const sessionIds: string[] = [];
   const activeModes: Array<string | undefined> = [];
@@ -114,7 +123,7 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
     permission, chatMcp, mapper: store.getMapper(scope), sandbox: new SandboxManager(() => cfg.sandbox),
   });
   try {
-    const texts = ['你是什么模型？', '继续上一句', '换我问，你是 Codex 吗？', '再说一次'];
+    const texts = ['你是什么模型？', '继续上一句', '换我问，你是 Codex 吗？', '给我一份 hello.py 文件'];
     for (const [index, text] of texts.entries()) {
       const admin = index === 1;
       loop.enqueueInbound({
@@ -143,12 +152,37 @@ test('Codex sends fixed and per-turn developer instructions with one thread and 
       assert.doesNotMatch(input.filter(item => item.role === 'user').map(messageText).join(''), /固定聊天配置样本|【自我认知】|\[本轮权限/u);
       assert.equal(input.filter(item => item.role === 'assistant' && messageText(item).includes('fixture reply')).length, index);
       assert.equal(JSON.stringify(tools).includes('get_runtime_status'), admin);
+      const names = (tools as { name: string }[]).map(tool => tool.name);
+      assert.equal(names.includes('exec_command'), admin);
+      assert.equal(names.includes('write_stdin'), admin);
+      assert.ok(names.includes('collaboration'));
+      assert.match(JSON.stringify(tools), /"send_file".*?"content".*?"encoding"/u);
+      assert.doesNotMatch(JSON.stringify(tools), /(?:list|find|search|stat|read|write|edit|delete|make)_workspace_|exec_sandbox_command/u);
       assert.equal(acp.getSessionModes(sessionIds[index]!)?.currentModeId, 'read-only');
     }
     assert.equal(new Set(sessionIds).size, 1);
     assert.deepEqual(activeModes, ['read-only', 'agent-full-access', 'read-only', 'read-only']);
     assert.deepEqual(statusActors, [100000004]);
     assert.deepEqual(delivered, ['苏苏洛', '苏苏洛']);
+    assert.deepEqual(attachments, ['hello.py', 'base64://' + Buffer.from(code).toString('base64')]);
+
+    await writeFile(config.configPath, [
+      '[permissions.roles.member.tool_groups]', 'codex_agents = false', 'codex_images = false',
+      'codex_web = false', 'codex_goals = false', 'group_files = false', 'history = false',
+    ].join('\n'));
+    assert.ok(config.reload().ok);
+    loop.enqueueInbound({
+      kind: 'message', botId, groupId: scope, userId: 100000003, messageId: 'after-update',
+      ts: Date.now(), text: '再看看权限', directText: '再看看权限', segments: [], isAtBot: true,
+      mentionedUserIds: [botId], hasForward: false, imageCount: 0, faceIds: [], trust: 'HIGH',
+    });
+    await loop.drain();
+    assert.equal(requests.length, 5);
+    assert.notEqual(sessionIds[4], sessionIds[3]);
+    const after = requests[4]!;
+    assert.doesNotMatch(JSON.stringify(after.tools), /"name":"(?:exec_command|view_image|collaboration|list_group_files|get_goal)"|"type":"web_search"/u);
+    assert.match(JSON.stringify(after.tools), /"name":"send_file"/u);
+    assert.match(messageText(after.input.at(-1)!), /hello\.py/u);
   } finally {
     await loop.stop();
     await acp.stop();

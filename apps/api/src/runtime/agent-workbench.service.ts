@@ -11,7 +11,8 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
-import { Observable, Subject, concat, finalize, from, map, merge, share, timer } from 'rxjs';
+import { Observable, Subject, concat, endWith, finalize, from, ignoreElements, map, merge, share, takeUntil, timer } from 'rxjs';
+import { ACP_SESSION_REASONING_EFFORTS } from '@susuro/contracts';
 import type {
   AcpCapabilitiesSummary,
   AgentContextMessageItem,
@@ -121,17 +122,9 @@ export function inferScopeFromCwd(cwd?: string, cwdScopeIndex?: ReadonlyMap<stri
   return undefined;
 }
 
-function toAcpReasoningEffort(raw?: string): 'low' | 'medium' | 'high' | 'xhigh' | 'ultra' | undefined {
-  switch (raw?.trim().toLowerCase()) {
-    case 'low':
-    case 'medium':
-    case 'high':
-    case 'xhigh':
-    case 'ultra':
-      return raw.trim().toLowerCase() as 'low' | 'medium' | 'high' | 'xhigh' | 'ultra';
-    default:
-      return undefined;
-  }
+function toAcpReasoningEffort(raw?: string) {
+  const normalized = raw?.trim().toLowerCase();
+  return ACP_SESSION_REASONING_EFFORTS.find(effort => effort === normalized);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -268,6 +261,8 @@ export class AgentWorkbenchService implements OnModuleInit, OnModuleDestroy {
         type: 'heartbeat',
         data: { ts: Date.now(), state: this.runtime.acp.getRuntimeStatus().state },
       })),
+      // A pending SSE heartbeat must finish along with the event stream on shutdown.
+      takeUntil(this.traceSubject.pipe(ignoreElements(), endWith(true))),
       share(),
     );
   }

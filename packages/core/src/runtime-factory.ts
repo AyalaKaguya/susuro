@@ -1,3 +1,4 @@
+import { BrowserService } from './browser/service.js';
 import path from 'node:path';
 import { StdioAcpClient } from './acp/client.js';
 import { collectRuntimeAllowedMcpServers, collectRuntimeAllowedTools } from './acp/codex-home.js';
@@ -11,6 +12,7 @@ import { HumanlikeEngine } from './infra/humanlike/engine.js';
 import { PermissionEngine } from './infra/permission/engine.js';
 import { MemberPersonaStore } from './infra/personas/store.js';
 import { SandboxManager } from './infra/sandbox/manager.js';
+import { SocialService } from './social/service.js';
 import { OneBotClient } from './onebot/client.js';
 
 export interface CoreRuntimeOptions {
@@ -104,6 +106,9 @@ export function createCoreRuntime(options: CoreRuntimeOptions): CoreRuntimeBundl
     undefined,
     humanlike,
     personas,
+    new SocialService(path.join(rootDir, '.run', 'social'), configService, undefined,
+      (scope, text) => firewall.filterDerivedText(scope, text)),
+    new BrowserService(path.join(rootDir, '.run'), () => configService.get()),
   );
 
   return {

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useId, useRef, useState } from 'react';
-import type { AcpConfigStatusResponse, AcpModelConfig } from '@susuro/contracts';
+import { ACP_MODEL_REASONING_EFFORTS, type AcpConfigStatusResponse, type AcpModelConfig } from '@susuro/contracts';
 import { RotateCw } from 'lucide-react';
 import { NumberField, SelectField, TextField } from '@/components/ConfigFields';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -24,7 +24,7 @@ const RUNTIME_META = {
 };
 const REASONING_OPTIONS = [
   { value: '', label: '由 Codex 决定' },
-  ...(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'ultra'] as const).map(value => ({ value, label: value })),
+  ...ACP_MODEL_REASONING_EFFORTS.map(value => ({ value, label: value })),
 ] as const;
 
 type AcpCredential = NonNullable<AcpConfigStatusResponse['credential']>;

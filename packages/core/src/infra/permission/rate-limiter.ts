@@ -12,7 +12,7 @@ const MAX_BUCKETS = 4096;
 export class SlidingWindowRateLimiter {
   private readonly buckets = new Map<string, number[]>();
 
-  consume(key: string, limit: number, windowMs = 60_000, now = Date.now()): RateLimitConsumeResult {
+  consume(key: string, limit: number, windowMs = 60_000, now = Date.now(), dryRun = false): RateLimitConsumeResult {
     if (limit <= 0) {
       return { allowed: false, remaining: 0, retryAfterMs: windowMs };
     }
@@ -23,8 +23,10 @@ export class SlidingWindowRateLimiter {
 
     if (active.length >= limit) {
       // Refresh LRU position without adding a new hit.
-      this.buckets.delete(key);
-      this.buckets.set(key, active);
+      if (!dryRun) {
+        this.buckets.delete(key);
+        this.buckets.set(key, active);
+      }
       const oldest = active[0] ?? now;
       return {
         allowed: false,
@@ -33,6 +35,7 @@ export class SlidingWindowRateLimiter {
       };
     }
 
+    if (dryRun) return { allowed: true, remaining: limit - active.length, retryAfterMs: 0 };
     active.push(now);
     this.buckets.delete(key);
     this.buckets.set(key, active);

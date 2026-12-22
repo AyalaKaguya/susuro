@@ -243,10 +243,20 @@ async function createWorkbenchFixture(t: TestContext) {
     await rm(dir, { recursive: true, force: true });
   });
   return {
-    service, store, dir, bridge, sandbox, emit, liveSessions, busySessions, discovered, registrations, controls,
+    service, store, dir, bridge, sandbox, acp, emit, liveSessions, busySessions, discovered, registrations, controls,
     createdSandboxFlags, forkedCalls, loadedCalls, resumedCalls, promptCalls, systemPrompts, turnInputs,
   };
 }
+
+test('workbench forwards max reasoning effort to ACP for new and forked sessions', async t => {
+  const { service, acp } = await createWorkbenchFixture(t);
+  const create = t.mock.method(acp, 'createSession');
+  const fork = t.mock.method(acp, 'forkSession');
+  const direct = await service.createConsoleSession({ mode: 'console_direct', reasoningEffort: 'max' });
+  assert.equal(create.mock.calls[0]?.arguments[0]?.reasoningEffort, 'max');
+  await service.forkSession(direct.session.sessionId, { reasoningEffort: ' MAX ' });
+  assert.equal(fork.mock.calls[0]?.arguments[0].reasoningEffort, 'max');
+});
 
 test('AgentWorkbenchService isolates live QQ sessions and applies the read-only sandbox to shadow and forked sessions', async t => {
   const fixture = await createWorkbenchFixture(t);

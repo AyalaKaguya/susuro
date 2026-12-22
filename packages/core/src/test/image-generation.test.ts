@@ -7,9 +7,12 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import type { AcpDriver, AcpMcpServerDeclaration } from '../acp/client.js';
+import { ChatContextStore } from '../bridge/chat-context-store.js';
+import { ChatMcpServer } from '../bridge/chat-mcp-server.js';
+import { ConversationLoop } from '../bridge/conversation-loop.js';
 import { AcpBridge } from '../bridge/bridge.js';
 import { QQ_SINGLE_MESSAGE_MAX_CHARS } from '../bridge/reply-format.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
@@ -136,8 +139,8 @@ test('background image generation leaves the chat turn free, previews the saved 
         assert.equal(bytes.toString('base64'), images[0]?.data);
         assert.equal(images[0]?.mimeType, 'image/png');
         assert.match(prompt, /把杯子画成蓝色/u);
-        assert.match(prompt, /后台执行期间的会话新消息[\s\S]*另一条消息/u);
-        assert.match(prompt, /reply_to_msg_ref="m\d+"/u);
+        assert.doesNotMatch(prompt, /另一条消息/u);
+        assert.match(prompt, /只处理触发消息 m\d+.*send_message 会自动引用本轮触发消息/u);
         previews.push(file);
         assert.equal(sent.length, 0);
         if (previews.length === 1) {
@@ -149,9 +152,8 @@ test('background image generation leaves the chat turn free, previews the saved 
         } else {
           assert.doesNotMatch(instructions, /敏感符号|旭日旗/u);
           assert.deepEqual(bytes, edited);
-          const originalRef = bridge.contextStore.getMapper(scopeId).toMsgRef('500000001');
           const result = await call('send_message', {
-            reply_to_msg_ref: originalRef, segments: [{ type: 'image', workspace_path: file }],
+            segments: [{ type: 'image', workspace_path: file }],
           });
           assert.equal(result.isError, false);
           editedSent.resolve();
@@ -225,6 +227,7 @@ test('background image generation leaves the chat turn free, previews the saved 
     await waitFor(editedSent.promise);
     assert.equal(requests.length, 2);
     assert.equal(previews.length, 2);
+    assert.deepEqual([...mcp.keys()], ['image-1'], 'both previews must run on the existing group thread');
     assert.notEqual(previews[0], previews[1]);
     const workspace = await sandbox.workspaces.ensureWorkspace(scopeId);
     assert.equal((await readdir(path.join(workspace.workspaceDir, 'outbox'))).length, 2);
@@ -241,6 +244,148 @@ test('background image generation leaves the chat turn free, previews the saved 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+const previewCases = ['idle', 'busy', 'busy-with-chat', 'already-sent', 'turn-limit', 'recalled', 'revoked', 'stopped'] as const;
+
+async function privateImageRequest(t: TestContext, timing: typeof previewCases[number]) {
+  const scopeId = 'private:20001';
+  const dir = await mkdtemp(path.join(tmpdir(), 'susuro-private-preview-'));
+  const cfg = new ConfigService({ baseDir: dir, env: {
+    ONEBOT_URL: 'ws://127.0.0.1:1/', QQ_BOT_ID: '100000005', QQ_PRIVATE_ENABLED: '1', HIGH_PRIV_QQ_SET: '20001',
+  } });
+  const store = new ChatContextStore({ botId: 100000005 });
+  const permission = new PermissionEngine(cfg);
+  const sent: string[][] = [];
+  const server = new ChatMcpServer(store, {
+    resolvePermissions: (_, actor) => actor && permission.resolvePermissions(actor),
+    canGenerateImage: () => true,
+    async sendSegments({ segments }) {
+      sent.push(segments.map(s => s.type));
+      return { sent: true, messageId: 'receipt-' + sent.length };
+    },
+    async sendFile() { return { sent: false }; },
+    async sendForwardBundle() { return { sent: false }; },
+  });
+  const file = 'outbox/generated-test.png';
+  t.mock.method(store, 'readWorkspaceRasterImage', async () => ({ bytes: png, mimeType: 'image/png' as const }));
+  t.mock.method(store, 'resolveOutboundImage', async () => ({ base64DataUri: 'base64://' + png.toString('base64'), label: file }));
+  const sessions = new Map<string, AcpMcpServerDeclaration>();
+  const receipts: string[] = [];
+  const slowToolStarted = deferred();
+  const releaseTool = deferred();
+  const otherChat = deferred();
+  const previewSessions: string[] = [];
+  const chatSessions: string[] = [];
+  const detached = timing !== 'idle' && timing !== 'turn-limit';
+  let continuationCount = 0;
+  let queued = '';
+  const loop = new ConversationLoop(scopeId, 100000005, {
+    async createSession(options) {
+      const sessionId = 'session-' + sessions.size;
+      sessions.set(sessionId, options!.mcpServers![0]!);
+      return { sessionId };
+    },
+    async promptSession(id, prompt, callbacks) {
+      const declaration = sessions.get(id)!;
+      const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
+      const call = async (name: string, args: object) => {
+        const res = await server.handleRpcEnvelope({
+          authorization: headers.Authorization, sessionToken: headers['X-Susuro-Session'],
+          rawBody: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        });
+        const reply = (res.body as { result: { isError: boolean; content: { text: string }[] } }).result;
+        return reply.content[0]!.text;
+      };
+      const image = { type: 'image', workspace_path: file };
+      if (prompt.includes('[工作区图片已生成]')) {
+        previewSessions.push(id);
+        receipts.push(await call('send_message', { segments: [image] }));
+      } else if (prompt.includes('异步后台任务完成通知')) {
+        continuationCount++;
+      } else if (prompt.endsWith('另一条消息')) {
+        chatSessions.push(id);
+        otherChat.resolve();
+      } else if (prompt.endsWith('再发一次')) {
+        receipts.push(await call('send_message', { segments: [image] }));
+      } else {
+        queued = await call('generate_image', { prompt: '画一只杯子' });
+        if (detached) {
+          callbacks?.onToolCall?.({ toolCallId: 'slow', title: 'exec_command', kind: 'execute', status: 'in_progress' });
+          slowToolStarted.resolve();
+          await releaseTool.promise;
+        }
+        if (timing === 'already-sent') {
+          receipts.push(await call('send_message', { segments: [image, { type: 'text', text: '画好了' }] }));
+        }
+      }
+      return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {}, async closeSession() {}, async stop() {},
+  }, { ...cfg.get().bridge, asyncThresholdMs: 10, sessionMaxTurns: timing === 'turn-limit' ? 1 : 40 }, async () => undefined, {
+    chatMcp: server, contextStore: store, mapper: store.getMapper(scopeId), permission,
+    imageGeneration: { enabled: actor => permission.resolvePermissions(actor).toolGroups.image_generation, generate: async () => file },
+  });
+  t.after(async () => {
+    releaseTool.resolve();
+    await loop.stop();
+    await server.stop();
+    await permission.audit.flush();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const ask = (text: string, messageId: string): QQInbound => ({
+    ...parseMessageContent(text, 100000005), kind: 'message', groupId: scopeId, userId: 20001,
+    messageId, botId: 100000005, trust: 'NORMAL', ts: Date.now(),
+  });
+  if (detached) t.mock.timers.enable({ apis: ['setTimeout'] });
+  loop.enqueueInbound(ask('画一只杯子', '101'));
+  if (detached) {
+    await slowToolStarted.promise;
+    t.mock.timers.tick(11);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.reset();
+    assert.ok(loop.getStatus().busy);
+    assert.equal(loop.getStatus().activeTaskCount, 1);
+    assert.equal(loop.getStatus().queueLength, 1, 'the image result waits for the primary turn');
+    assert.deepEqual(previewSessions, []);
+    assert.equal(sessions.size, 1);
+    if (timing === 'busy-with-chat') {
+      loop.enqueueInbound(ask('另一条消息', '103'));
+      await otherChat.promise;
+      assert.deepEqual(chatSessions, ['session-1']);
+      assert.equal(previewSessions.length, 0);
+    }
+    if (timing === 'recalled') t.mock.method(store, 'isMessageRecalled', () => true);
+    if (timing === 'revoked') {
+      await writeFile(cfg.configPath, '[permissions.roles.admin.tool_groups]\nimage_generation = false\n');
+      assert.ok(cfg.reload().ok);
+    }
+    if (timing === 'stopped') await loop.stop();
+    releaseTool.resolve();
+  }
+  await loop.drain();
+  assert.equal(sessions.size, timing === 'busy-with-chat' ? 2 : 1);
+  assert.equal(continuationCount, 0);
+  if (timing === 'recalled' || timing === 'revoked' || timing === 'stopped') {
+    assert.deepEqual(previewSessions, []);
+    assert.deepEqual(sent, []);
+    assert.equal(loop.getStatus().queueLength, 0);
+    return;
+  }
+  assert.deepEqual(previewSessions, timing === 'already-sent' ? [] : ['session-0']);
+  const first = timing === 'already-sent' ? ['image', 'text'] : ['image'];
+  assert.deepEqual(sent, [first]);
+  assert.equal(receipts.length, 1);
+  assert.match(queued, /不.*轮询/u);
+  loop.enqueueInbound(ask('再发一次', '102'));
+  await loop.drain();
+  assert.deepEqual(sent, [first, ['image']]);
+  if (timing === 'turn-limit') assert.equal(sessions.size, 2, 'rotate on the next user request');
+}
+
+for (const timing of previewCases) {
+  test(`private image preview uses only the primary session and delivers at most once (${timing})`, { timeout: 6000 },
+    t => privateImageRequest(t, timing));
+}
 
 test('image configuration supports the main provider and rejects an unknown override', () => {
   assert.deepEqual(GatewayModelTomlSchema.parse({ image_generation: { model: 'gpt-image-2' } }).image_generation,

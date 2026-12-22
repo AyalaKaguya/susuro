@@ -34,6 +34,8 @@ import {
   SandboxManager,
   StdioAcpClient,
   TomlConfigSchema,
+  TOOL_GROUPS,
+  type RoleName,
   collectRuntimeAllowedTools,
   createCoreRuntime,
   getGlobalAcpSkillCatalog,
@@ -63,6 +65,8 @@ import type {
   GatewayModelSettingsResponse,
   GatewayProviderTestResponse,
   MessageTrafficResponse,
+  PermissionsOverview,
+  PermissionToolScope,
 } from '@susuro/contracts';
 import { AudioPipeline, audioMessageId } from './audio-pipeline.js';
 import { ChatVideoTool } from './chat-video-tool.js';
@@ -76,6 +80,7 @@ export type { ConsoleStreamEvent };
 
 const SIMULATION_GROUP_ID = '10001';
 const MESSAGE_SEND_ACTIONS = new Set([
+  'send_custom_face',
   'send_group_msg',
   'send_private_msg',
   'send_group_forward_msg',
@@ -90,11 +95,36 @@ function record(value: unknown): Record<string, unknown> {
 
 type Toml = ReturnType<typeof TomlConfigSchema.parse>;
 
+const PERMISSION_ROLES = ['admin', 'member', 'stranger'] as const;
+
+// The matrix saves individual cells. A stale settings form must not restore a revoked grant.
+function preserveToolGroups(draft: Toml, stored: Toml, removedGroup?: string) {
+  function restore(target: Pick<Toml, 'permissions'>, source: Pick<Toml, 'permissions'> | undefined) {
+    for (const role of PERMISSION_ROLES) {
+      const saved = source?.permissions?.roles?.[role]?.tool_groups;
+      const submitted = target.permissions?.roles?.[role];
+      if (saved) {
+        const roles = (target.permissions ??= {}).roles ??= {};
+        (roles[role] ??= {}).tool_groups = saved;
+      } else if (submitted) delete submitted.tool_groups;
+    }
+  }
+  restore(draft, stored);
+  for (const id of new Set([...Object.keys(stored.groups ?? {}), ...Object.keys(draft.groups ?? {})])) {
+    if (id === removedGroup && !draft.groups?.[id]) continue;
+    const group = draft.groups?.[id] ?? {};
+    restore(group, stored.groups?.[id]);
+    if (group.permissions) (draft.groups ??= {})[id] = group;
+  }
+}
+
 // General settings forms submit a snapshot. Only the firewall editor or an
-// explicit config replacement should change the latest group prompt fields.
-function preserveGroupPrompts(draft: Toml, stored: Toml, removedGroup?: string): void {
+// explicit config replacement should change the latest prompt and share policy fields.
+function preserveFirewallSettings(draft: Toml, stored: Toml, removedGroup?: string): void {
   const restore = (target: Pick<Toml, 'firewall'>, current?: Toml['firewall']) => {
     const fw = target.firewall ?? {};
+    if (current?.social_media_enabled === undefined) delete fw.social_media_enabled;
+    else fw.social_media_enabled = current.social_media_enabled;
     if (current?.group_prompt === undefined) delete fw.group_prompt;
     else fw.group_prompt = current.group_prompt;
     if (current?.group_prompt_enabled === undefined) delete fw.group_prompt_enabled;
@@ -272,6 +302,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
   async onModuleInit(): Promise<void> {
     this.audio.start();
     this.images.start();
+    this.bridge.setStickerHooks(this.images.stickers);
     this.bridge.setVideoHooks(this.video);
     this.bridge.setImageHooks({
       ingest: inbound => this.images.register(inbound),
@@ -319,6 +350,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.unsubscribeAudio = undefined;
     this.bridge.setVideoHooks(undefined);
     this.video.stop();
+    this.bridge.setStickerHooks(undefined);
     this.bridge.setImageHooks(undefined);
     await this.images.stop();
     await this.audio.stop();
@@ -326,6 +358,9 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     if (this.bridgeStarted) {
       await this.bridge.stop();
       this.bridgeStarted = false;
+    } else {
+      await this.bridge.social?.stop();
+      await this.bridge.browser?.stop();
     }
     await this.acp.stop();
     if (this.onebotStarted) {
@@ -379,6 +414,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       this.eventBus.emit({ type: 'onebot.connection', ts: Date.now(), event });
       this.pushEvent('connection', `OneBot ${event.role} ${event.state}`, { ...event });
       if (event.state === 'open') {
+        if (event.role !== 'event') void this.images.qqFavorites?.refresh();
         void this.syncAllGroupRosters().catch(() => {});
         void this.syncDirectory().catch(() => {});
       }
@@ -564,6 +600,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         sandbox_level: policy.sandboxLevel,
         allowed_tools: [...policy.allowedTools],
         allowed_mcp_servers: [...policy.allowedMcpServers],
+        tool_groups: policy.toolGroups,
         chat_capabilities: {
           rich_outbound: policy.chatCapabilities.richOutbound,
           memory_access: policy.chatCapabilities.memoryAccess,
@@ -700,6 +737,8 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
       },
       firewall: firewallConfigToTomlMap(cfg.firewall),
       gateway_models: cfg.gatewayModels,
+      browser: cfg.browser,
+      social_media: cfg.socialMedia,
       groups,
     }) as Record<string, unknown>;
   }
@@ -894,6 +933,16 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     this.consoleEvents.emitMemory(summary, data);
   }
 
+  webScopes() {
+    const { qq, groups, browser } = this.configService.get();
+    const privateScopes = qq.privateEnabled ? [
+      ...this.awareness.knownPrivateScopes(), ...Object.keys(groups), ...browser.allowed_scopes,
+    ].filter(id => /^private:[1-9]\d*$/u.test(id)) : [];
+    return [...new Set([...qq.groupIds.map(String), ...privateScopes])].map(id => ({
+      id, label: this.getDirectoryGroupLabel(id) || (id.startsWith('private:') ? '私聊 ' + id.slice(8) : '群 ' + id),
+    }));
+  }
+
   getConfiguredScopeIds(): string[] {
     const cfg = this.configService.get();
     return [
@@ -1066,7 +1115,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
         return this.saveStructuredConfig(config);
       }
       const stored = await this.readValidatedToml();
-      const submitted: Record<string, unknown> = { ...config, gateway_models: stored.gateway_models };
+      const submitted: Record<string, unknown> = { ...config, gateway_models: stored.gateway_models, social_media: stored.social_media, browser: stored.browser };
       const acp = submitted.acp;
       const globalSkills = record(stored.acp).global_skills;
       if (acp !== null && typeof acp === 'object' && !Array.isArray(acp)) {
@@ -1094,7 +1143,10 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     try {
       const cleaned = stripUndefined(config);
       validated = TomlConfigSchema.parse(cleaned);
-      if (stored) preserveGroupPrompts(validated, stored, removedGroup);
+      if (stored) {
+        preserveFirewallSettings(validated, stored, removedGroup);
+        preserveToolGroups(validated, stored, removedGroup);
+      }
       rawToml = `${stringifyToml(validated)}\n`;
       // Round-trip sanity check
       TomlConfigSchema.parse(toPlainObject(parseToml(rawToml)));
@@ -1172,9 +1224,64 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  getPermissionsOverview() {
+  private permissionScopes(): PermissionToolScope[] {
+    const cfg = this.configService.get();
+    const ids = ['global', 'private', ...cfg.qq.groupIds.map(String)];
+    return ids.map(id => {
+      const label = id === 'global' ? '全局默认' : id === 'private' ? '私聊默认'
+        : (this.awareness.roster.getRoster(id)?.groupName ?? '群聊') + ' · ' + id;
+      const scopeId = id === 'private' ? 'private:0' : id;
+      const roles = {} as Record<RoleName, PermissionToolScope['roles'][RoleName]>;
+      for (const role of PERMISSION_ROLES) {
+        const resolved = this.permission.resolvePermissions({ scopeId, userId: 0, syntheticRole: role });
+        const local = id === 'global' ? cfg.permissions.roles[role] : cfg.groups[id]?.permissions?.roles?.[role];
+        roles[role] = { grants: resolved.toolGroups, overrides: local?.toolGroups ?? {}, canTrigger: resolved.canTrigger };
+      }
+      return { id, label, roles };
+    });
+  }
+
+  async updateToolGroup(input: unknown): Promise<PermissionsOverview> {
+    const obj = record(input);
+    const role = PERMISSION_ROLES.find(r => r === obj.role);
+    const group = TOOL_GROUPS.find(g => g.id === obj.group);
+    const { scope, value } = obj;
+    if (!group || !role || typeof scope !== 'string' || (value !== null && typeof value !== 'boolean')
+        || Object.keys(obj).some(k => !['role', 'group', 'scope', 'value'].includes(k))) {
+      throw new BadRequestException('无效的作用域、角色、功能簇或开关值');
+    }
+    if (value === true && ((group.adminOnly && role !== 'admin') || (group.groupOnly && scope === 'private'))) {
+      throw new BadRequestException('该角色或会话不能授予此功能簇');
+    }
+    return this.serializeConfigMutation(async () => {
+      if (scope !== 'global' && scope !== 'private' && !this.configService.get().qq.groupIds.map(String).includes(scope)) {
+        throw new BadRequestException('请选择受管群或默认作用域');
+      }
+      const data = await this.readValidatedToml();
+      const target = scope === 'global' ? data : ((data.groups ??= {})[scope] ??= {});
+      const roles = (target.permissions ??= {}).roles ??= {};
+      const policy = roles[role] ??= {};
+      const patch = policy.tool_groups ??= {};
+      if (value === null) {
+        delete patch[group.id];
+        if (!Object.keys(patch).length) delete policy.tool_groups;
+        if (!Object.keys(policy).length) delete roles[role];
+        if (!Object.keys(roles).length) delete target.permissions.roles;
+        if (!Object.keys(target.permissions).length) delete target.permissions;
+        if (scope !== 'global' && !Object.keys(target).length) delete data.groups![scope];
+      } else {
+        patch[group.id] = value;
+      }
+      await this.saveStructuredConfig(data);
+      return this.getPermissionsOverview();
+    });
+  }
+
+  getPermissionsOverview(): PermissionsOverview {
     const cfg = this.configService.get();
     return {
+      toolGroups: TOOL_GROUPS,
+      scopes: this.permissionScopes(),
       auditEnabled: cfg.permissions.auditEnabled,
       auditDir: cfg.permissions.auditDir,
       rateLimit: cfg.permissions.rateLimit,
@@ -1206,7 +1313,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     };
 
     const resolvedPermissions = this.permission.resolvePermissions(actor);
-    const trigger = this.permission.checkTrigger(actor, input.triggerMode ?? 'explicit');
+    const trigger = this.permission.checkTrigger(actor, input.triggerMode ?? 'explicit', Date.now(), true);
     const simulatedToolCall = input.toolKind
       ? input.toolKind === 'web_search'
         ? {
@@ -1273,6 +1380,7 @@ export class SusuroRuntimeService implements OnModuleInit, OnModuleDestroy {
     return {
       actor,
       resolvedPermissions,
+      tools: this.bridge.chatMcp.inspectTools(actor),
       trigger: { allowed: trigger.allowed, reason: trigger.reason, retryAfterMs: trigger.retryAfterMs },
       toolDecision: toolDecision
         ? { allowed: toolDecision.allowed, reason: toolDecision.reason }

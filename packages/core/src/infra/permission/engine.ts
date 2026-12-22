@@ -1,3 +1,4 @@
+import { nativeToolPolicy, roleToolGroups, TOOL_GROUP_IDS, TOOL_GROUPS_BY_TOOL, type ToolGroupFlags } from './tool-groups.js';
 import type { RequestPermissionRequest } from '@agentclientprotocol/sdk';
 import { evaluatePermission, type PermissionDecision } from '../../acp/policy.js';
 import type { ChatCapabilities, EffectiveGroupConfig, RoleName, SusuroConfig } from '../config/schema.js';
@@ -12,6 +13,8 @@ export interface ConfigProvider {
 }
 
 export type GroupMembershipResolver = (userId: number, managedGroupIds: readonly number[]) => boolean;
+
+const BLOCKED_TOOL_GROUPS = Object.freeze(Object.fromEntries(TOOL_GROUP_IDS.map(id => [id, false]))) as ToolGroupFlags;
 
 const BLOCKED_CHAT_CAPABILITIES: ChatCapabilities = Object.freeze({
   richOutbound: false,
@@ -42,6 +45,26 @@ function extractMcpServerName(request: RequestPermissionRequest): string | undef
     if (colonMatch?.[1]) return colonMatch[1];
   }
   return undefined;
+}
+
+function nativeDecision(request: RequestPermissionRequest, perms: EffectivePermissions): PermissionDecision | undefined {
+  const call = request.toolCall;
+  const input = call.rawInput as { type?: unknown } | undefined;
+  const labels = [call.name, call.title, input?.type].filter((v): v is string => typeof v === 'string')
+    .map(label => label.trim().toLowerCase().replace(/^collaboration[.]/u, ''));
+  const policy = nativeToolPolicy(perms, 'chat');
+  const matches = (rule: RegExp) => labels.some(label => rule.test(label));
+  let allowed: boolean;
+  if (call.kind === 'execute' || matches(/^(exec_command|write_stdin|shell|shell_tool)$/u)) allowed = policy.shell;
+  else if (matches(/^(view_image|viewimage|view image\b)/u)) allowed = policy.images;
+  else if (matches(/^(web_search|websearch|web search\b|open page:|find in page)/u)) allowed = policy.web;
+  else if (matches(/^(subagent|multi_agent|collab|spawn_?agent|send_input|list_?agents|interrupt_?agent|followup_?task|wait_?agent|close_?agent|resume_?agent|start subagent |interact with subagent |interrupt subagent |complete subagent )/u)
+      || call.name === 'collaboration.send_message') allowed = policy.agents;
+  else if (matches(/^(get|update|create)_goal$/u)) allowed = policy.goals;
+  else if (matches(/^(list_mcp_resources|list_mcp_resource_templates|read_mcp_resource)$/u)) allowed = policy.servers.length > 0;
+  else return undefined;
+  return allowed ? allowPermissionDecision(request, '角色已授权该原生功能簇')
+    : denyPermissionDecision(request, '当前角色未授权该原生功能簇或不符合沙箱要求');
 }
 
 function isMcpServerAllowed(serverName: string, allowedMcpServers: readonly string[]): boolean {
@@ -154,6 +177,7 @@ export class PermissionEngine {
         allowedTools: Object.freeze([]),
         allowedMcpServers: Object.freeze([]),
         chatCapabilities: BLOCKED_CHAT_CAPABILITIES,
+        toolGroups: BLOCKED_TOOL_GROUPS,
         userRatePerMin: 0,
         groupRatePerMin: effective.permissions.rateLimit.groupPerMinute,
         adminExempt: false,
@@ -169,6 +193,7 @@ export class PermissionEngine {
       ? Object.freeze([...new Set(policy.allowedMcpServers)])
       : Object.freeze([...new Set([...effective.acp.allowedMcpServers, ...policy.allowedMcpServers])]);
 
+    const toolGroups = roleToolGroups(role, policy, allowedTools, allowedMcpServers);
     return Object.freeze({
       role,
       isBlocked: false,
@@ -176,7 +201,8 @@ export class PermissionEngine {
       canProactiveTarget: policy.canProactiveTarget,
       sandboxLevel: policy.sandboxLevel,
       allowedTools,
-      allowedMcpServers,
+      allowedMcpServers: toolGroups.codex_resources ? allowedMcpServers : [],
+      toolGroups,
       chatCapabilities: policy.chatCapabilities,
       userRatePerMin: policy.maxRequestsPerMin ?? effective.permissions.rateLimit.userPerMinute,
       groupRatePerMin: effective.permissions.rateLimit.groupPerMinute,
@@ -188,11 +214,12 @@ export class PermissionEngine {
     actor: ActorIdentity,
     triggerMode: Exclude<TriggerMode, 'none'>,
     now = Date.now(),
+    dryRun = false,
   ): TriggerCheckResult {
     const permissions = this.resolvePermissions(actor);
 
     if (permissions.isBlocked) {
-      this.audit.record({
+      if (!dryRun) this.audit.record({
         kind: 'trigger',
         scopeId: actor.scopeId,
         userId: actor.userId,
@@ -205,7 +232,7 @@ export class PermissionEngine {
     }
 
     if (!permissions.canTrigger) {
-      this.audit.record({
+      if (!dryRun) this.audit.record({
         kind: 'trigger',
         scopeId: actor.scopeId,
         userId: actor.userId,
@@ -218,7 +245,7 @@ export class PermissionEngine {
     }
 
     if (triggerMode !== 'explicit' && !permissions.canProactiveTarget) {
-      this.audit.record({
+      if (!dryRun) this.audit.record({
         kind: 'trigger',
         scopeId: actor.scopeId,
         userId: actor.userId,
@@ -239,9 +266,10 @@ export class PermissionEngine {
       permissions.userRatePerMin,
       60_000,
       now,
+      dryRun,
     );
     if (!userQuota.allowed) {
-      this.audit.record({
+      if (!dryRun) this.audit.record({
         kind: 'rate_limit',
         scopeId: actor.scopeId,
         userId: actor.userId,
@@ -264,9 +292,10 @@ export class PermissionEngine {
       permissions.groupRatePerMin,
       60_000,
       now,
+      dryRun,
     );
     if (!groupQuota.allowed) {
-      this.audit.record({
+      if (!dryRun) this.audit.record({
         kind: 'rate_limit',
         scopeId: actor.scopeId,
         userId: actor.userId,
@@ -297,12 +326,19 @@ export class PermissionEngine {
     let decision: PermissionDecision;
     if (!permissions || permissions.isBlocked) {
       decision = denyPermissionDecision(request, permissions?.isBlocked ? 'Blocked user' : 'Missing actor');
+    } else if (!permissions.canTrigger) {
+      decision = denyPermissionDecision(request, 'Role cannot trigger');
     } else if (mcpServer === 'susuro_chat') {
-      decision = permissions.canTrigger
+      const input = request.toolCall.rawInput as { tool?: string } | undefined;
+      const name = input?.tool ?? request.toolCall.title?.split('.').at(-1) ?? '';
+      const groups = TOOL_GROUPS_BY_TOOL.get(name);
+      decision = !groups || groups.some(id => permissions.toolGroups[id])
         ? allowPermissionDecision(request, 'Builtin susuro_chat MCP (per-tool enforcement active)')
-        : denyPermissionDecision(request, 'Role cannot trigger');
+        : denyPermissionDecision(request, '角色未授权聊天功能簇');
     } else if (mcpServer) {
-      if (isMcpServerAllowed(mcpServer, permissions.allowedMcpServers)) {
+      if (!permissions.toolGroups.codex_resources) {
+        decision = denyPermissionDecision(request, '外部 MCP 服务未授权');
+      } else if (isMcpServerAllowed(mcpServer, permissions.allowedMcpServers)) {
         decision = allowPermissionDecision(request, `Matched allowed_mcp_servers (${mcpServer})`);
       } else {
         const fallback = evaluatePermission(request, permissions.allowedTools);
@@ -311,7 +347,7 @@ export class PermissionEngine {
           : denyPermissionDecision(request, `MCP server not allowed (${mcpServer})`);
       }
     } else {
-      decision = evaluatePermission(request, permissions.allowedTools);
+      decision = nativeDecision(request, permissions) ?? evaluatePermission(request, permissions.allowedTools);
     }
 
     this.audit.record({

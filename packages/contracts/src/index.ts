@@ -26,7 +26,9 @@ export interface MessageTrafficResponse {
   readonly buckets: readonly MessageTrafficBucket[];
 }
 
-export type AcpModelReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'ultra';
+export const ACP_SESSION_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+export const ACP_MODEL_REASONING_EFFORTS = ['none', 'minimal', ...ACP_SESSION_REASONING_EFFORTS] as const;
+export type AcpModelReasoningEffort = typeof ACP_MODEL_REASONING_EFFORTS[number];
 
 export interface AcpModelProvider {
   readonly name: string;
@@ -560,7 +562,39 @@ export interface RolePolicyRow {
   readonly chatCapabilities: ChatCapabilitiesRow;
 }
 
+export type PermissionRole = 'admin' | 'member' | 'stranger';
+
+export interface PermissionToolGroup {
+  readonly id: string;
+  readonly section: string;
+  readonly label: string;
+  readonly tools: readonly string[];
+  readonly note: string;
+  readonly adminOnly?: boolean;
+  readonly groupOnly?: boolean;
+}
+
+export interface PermissionToolScope {
+  readonly id: string;
+  readonly label: string;
+  readonly roles: Readonly<Record<PermissionRole, {
+    readonly grants: Readonly<Record<string, boolean>>;
+    readonly overrides: Readonly<Record<string, boolean>>;
+    readonly canTrigger: boolean;
+  }>>;
+}
+
+export interface PermissionToolChange {
+  readonly scope: string;
+  readonly role: PermissionRole;
+  readonly group: string;
+  /** null removes just this override. */
+  readonly value: boolean | null;
+}
+
 export interface PermissionsOverview {
+  readonly toolGroups: readonly PermissionToolGroup[];
+  readonly scopes: readonly PermissionToolScope[];
   readonly auditEnabled: boolean;
   readonly auditDir?: string;
   readonly rateLimit: {
@@ -629,6 +663,7 @@ export type FirewallStageId =
   | 'user_blacklist'
   | 'inbound_fulltext'
   | 'inbound_semantic'
+  | 'social_media'
   | 'group_context'
   | 'protocol_match'
   | 'memory_ingest'
@@ -958,6 +993,7 @@ export interface ScheduledTasksResponse {
 }
 
 export interface HumanlikeBypassCounts {
+  readonly interaction: number;
   readonly total: number;
   readonly l0_drop: number;
   readonly l1_pool: number;
@@ -1003,7 +1039,7 @@ export interface HumanlikeDecisionRow {
   readonly effort: string;
   readonly intention: string | null;
   readonly utility: number | null;
-  readonly bypass: 'none' | 'l0_drop' | 'l1_pool' | 'l2_fast_reply';
+  readonly bypass: 'interaction' | 'none' | 'l0_drop' | 'l1_pool' | 'l2_fast_reply';
   readonly delayMs: number;
   readonly note?: string;
 }
@@ -1203,3 +1239,63 @@ export interface PromptAgentSessionResponse {
   readonly outputText?: string;
   readonly stopReason?: string;
 }
+
+export type SocialPlatform = 'bilibili' | 'wechat' | 'generic';
+export interface BrowserSettings {
+  enabled: boolean;
+  allowed_scopes: string[];
+}
+export interface SocialSettings {
+  platforms: Record<SocialPlatform, 'off' | 'identify' | 'manual' | 'prefetch'>;
+  max_chars: number;
+  timeout_ms: number;
+  cache_hours: number;
+  concurrency: number;
+}
+export interface SocialRecord {
+  linkRef: string;
+  messageId?: string;
+  source: string;
+  platform: SocialPlatform;
+  url: string;
+  resolvedUrl?: string;
+  title?: string;
+  description?: string;
+  author?: string;
+  duration?: number;
+  parts?: string[];
+  content?: string;
+  reason?: string;
+  status: 'identified' | 'pending' | 'ready' | 'restricted' | 'failed';
+  createdAt: number;
+  elapsedMs?: number;
+  cached?: boolean;
+}
+
+export interface StickerItem {
+  readonly ref: string;
+  readonly label: string;
+  readonly thumb: string;
+  readonly slot: number | null;
+  readonly sent: number;
+  readonly seen: number;
+  readonly added: number;
+  readonly mime: string;
+}
+
+export interface StickerLibrary {
+  readonly sync: { lastSync: number; syncing: boolean; pending: number; warning?: string };
+  readonly autoCollect: boolean;
+  readonly visionModel?: string;
+  readonly total: number;
+  readonly skipped: number;
+  readonly page: number;
+  readonly items: readonly StickerItem[];
+  readonly slots: readonly (StickerItem | null)[];
+}
+
+export type StickerChange =
+  | { action: 'collect'; enabled: boolean }
+  | { action: 'pin'; ref: string; slot: number | null }
+  | { action: 'remove'; ref: string; confirmQQ?: boolean }
+  | { action: 'rename'; ref: string; label: string };

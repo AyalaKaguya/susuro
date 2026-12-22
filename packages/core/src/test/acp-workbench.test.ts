@@ -519,6 +519,7 @@ test('ChatMcpServer virtual & replay_readonly modes isolate outbound & side-effe
     const toolEvents: McpToolCallObservedEvent[] = [];
 
     server = new ChatMcpServer(contextStore, {
+      provideWorkspaceTools: () => true,
       resolvePermissions: (_scopeId, actor) => (actor ? perm.resolvePermissions(actor) : undefined),
       sendSegments: async () => { realSends += 1; return { sent: true, messageId: 'm-real' }; },
       sendForwardBundle: async () => { realSends += 1; return { sent: true }; },

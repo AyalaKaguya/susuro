@@ -194,7 +194,7 @@ function FirewallStageContent() {
             ) : currentDescriptor.stageId === 'memory_ingest' ? (
               <div className="space-y-4">
                 <p className="text-sm text-muted-foreground">
-                  位于「07 协议匹配」之后、「09 群聊特定提示词 / 10 输入重写」之前。通过准入与内容安全检查的群聊消息可在重写前入库。可分别控制记忆摄取、自动梳理、主动召回和用户请求的定时提醒。
+                  位于「08 协议匹配」之后、「10 群聊特定提示词 / 11 输入重写」之前。通过准入与内容安全检查的群聊消息可在重写前入库。可分别控制记忆摄取、自动梳理、主动召回和用户请求的定时提醒。
                 </p>
                 <FirewallStageEditor
                   key={`${effectiveScope}:memory_ingest`}
@@ -229,7 +229,7 @@ function FirewallStageContent() {
             ) : currentDescriptor.stageId === 'humanlike' ? (
               <div className="space-y-4">
                 <p className="text-sm text-muted-foreground">
-                  入站检查通过后，显式 @ 和可触发的引用回复直接进入主 Agent。群聊拟人化负责合并其余触发并判断是否介入，选中的回合也由主 Agent 处理。回复须经过「13–16 输出处理与 DLP 检查」。
+                  入站检查通过后，显式 @ 和可触发的引用回复直接进入主 Agent。群聊拟人化负责合并其余触发并判断是否介入，选中的回合也由主 Agent 处理。回复须经过「14–17 输出处理与 DLP 检查」。
                 </p>
                 {pipeline.scopeType === 'private' ? (
                   <Alert>
@@ -311,13 +311,20 @@ function FirewallStageContent() {
                 </div>
               </div>
             ) : (
-              <FirewallStageEditor
-                key={`${effectiveScope}:${stageId}`}
-                scopeId={effectiveScope}
-                stageId={stageId}
-                fw={pipeline.effectiveFirewall}
-                onUpdateField={handleUpdateField}
-              />
+              <>
+                {stageId === 'social_media' && effectiveScope !== 'global' && currentDescriptor.hasOverride && (
+                  <Button variant="ghost" size="sm" className="mb-3" onClick={() => handleUpdateField('social_media_enabled', null, true)}>
+                    <RotateCcw />仅恢复分享解析的继承设置
+                  </Button>
+                )}
+                <FirewallStageEditor
+                  key={`${effectiveScope}:${stageId}`}
+                  scopeId={effectiveScope}
+                  stageId={stageId}
+                  fw={pipeline.effectiveFirewall}
+                  onUpdateField={handleUpdateField}
+                />
+              </>
             )}
           </CardContent>
         </Card>

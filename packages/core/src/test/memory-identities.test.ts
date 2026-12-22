@@ -299,6 +299,17 @@ test('MCP returns exact full profiles, archive pages beyond 500, alias matches, 
     assert.deepEqual(profile.episodes.map((row: { title: string }) => row.title), ['当前成员参与']);
     assert.equal(profile.relations[0].target.name, 'Beacon');
     assert.equal(profile.sample_messages.length, 8);
+    assert.match(await invoke('get_person_profile', { sample_messages: 31 }, true), /sample_messages.*0～30/u);
+    const search = { source: 'archive', after_date: '2020-01-02T01:00:00+08:00', before_date: '2020-01-02T02:00:00+08:00' };
+    const limitError = await invoke('search_chat_messages', { ...search, limit: 100 }, true);
+    assert.match(limitError, /limit.*1～50.*整数.*next_offset.*offset/u);
+    const page = await invoke('search_chat_messages', { ...search, limit: 50 });
+    assert.equal(page.count, 50);
+    assert.equal(page.next_offset, 50);
+    const next = await invoke('search_chat_messages', { ...search, limit: 1, offset: page.next_offset });
+    assert.equal(next.count, 1);
+    assert.equal(next.next_offset, 51);
+    assert.match(await invoke('search_chat_messages', { ...search, offset: -1 }, true), /offset.*0～9007199254740991/u);
     const archived = await invoke('search_chat_messages', { source: 'archive', user_ref: 'u1', offset: 500, limit: 10,
       after_date: '2020-01-02', before_date: '2020-01-03' });
     assert.equal(archived.total, 525);
@@ -314,7 +325,10 @@ test('MCP returns exact full profiles, archive pages beyond 500, alias matches, 
     const forward = await invoke('read_chat_asset', { asset_ref: assetRefs[0] });
     assert.equal(forward.messages[0].speaker, 'u1');
     assert.ok(forward.messages[0].text.includes(numbers));
-    for (const name of ['get_chat_audio', 'get_chat_image_description', 'get_chat_message']) await invoke(name, { msg_ref: msgRef });
+    const media = await invoke('get_media_description', { msg_ref: msgRef });
+    assert.ok(media.image.description.includes(numbers));
+    assert.ok(media.audio[0].transcript.includes(numbers));
+    await invoke('get_chat_message', { msg_ref: msgRef });
     await invoke('search_chat_messages', { source: 'archive', user_ref: first }, true);
     enabled = false;
     await invoke('get_person_profile', {}, true);

@@ -401,6 +401,9 @@ export function FirewallSimulatorPanel({
                       </Badge>
                     </div>
                   </div>
+                  {tr.stageId === 'social_media' && Array.isArray(tr.detail?.platforms) && tr.detail.platforms.length > 0 && (
+                    <p className="text-muted-foreground">识别到 {String(tr.detail.count)} 条链接 · {tr.detail.platforms.join('、')} · 模拟时不联网、不写入记忆</p>
+                  )}
                   <FirewallTraceMatches trace={tr} />
                 </li>
               ))}

@@ -1,3 +1,4 @@
+import { cardLinks, MAX_SOCIAL_LINKS, textLinks } from './social-links.js';
 import type { QQConfig } from '../config.js';
 import { faceIdToName } from './qq-faces.js';
 
@@ -46,6 +47,7 @@ export type ForwardNode =
   | { type: 'node'; data: { user_id: string; nickname: string; content: readonly QQSendSegment[] } };
 
 export type QQAction =
+  | { action: 'send_custom_face'; params: { emoji_id: string } & ({ group_id: number } | { user_id: number }) }
   | { action: 'send_group_msg'; params: { group_id: number; message: readonly QQSendSegment[] } }
   | { action: 'send_private_msg'; params: { user_id: number; message: readonly QQSendSegment[] } }
   | { action: 'send_group_forward_msg'; params: { group_id: number; messages: readonly ForwardNode[] } }
@@ -79,8 +81,17 @@ export interface QQInbound {
   files?: readonly QQInboundFile[];
   forwards?: readonly QQInboundForward[];
   audios?: readonly QQInboundAudio[];
+  socialLinks?: readonly QQSocialLink[];
   ts: number;
   trust: 'HIGH' | 'NORMAL';
+}
+
+export interface QQSocialLink {
+  readonly platform: 'bilibili' | 'wechat' | 'generic';
+  readonly url: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly source: 'share' | 'json' | 'xml' | 'text';
 }
 
 export const ONEBOT_MAX_MESSAGE_SEGMENTS = 256;
@@ -175,6 +186,7 @@ export interface ParsedMessageContent {
   readonly files: readonly QQInboundFile[];
   readonly forwards: readonly QQInboundForward[];
   readonly audios: readonly QQInboundAudio[];
+  readonly socialLinks: readonly QQSocialLink[];
 }
 
 function cleanOptionalString(value: unknown, maxLen = 1024): string | undefined {
@@ -193,6 +205,7 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
   const files: QQInboundFile[] = [];
   const forwards: QQInboundForward[] = [];
   const audios: QQInboundAudio[] = [];
+  const socialLinks: QQSocialLink[] = [];
   let replyToMsgId: string | undefined;
   let imageCount = 0;
   let hasForward = false;
@@ -202,6 +215,7 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
       const content = data.text.slice(0, maxText);
       rendered.push(content);
       direct.push(content);
+      if (socialLinks.length < MAX_SOCIAL_LINKS) socialLinks.push(...textLinks(content));
       continue;
     }
     direct.push(' ');
@@ -298,6 +312,17 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
         rendered.push(' [合并转发] ');
         break;
       }
+      case 'share':
+      case 'json':
+      case 'xml':
+      case 'ark':
+      case 'miniapp': {
+        const links = cardLinks(type, data);
+        if (socialLinks.length < MAX_SOCIAL_LINKS) socialLinks.push(...links);
+        const first = links[0];
+        rendered.push(first ? ` [分享] ${first.title ?? ''} ${first.url} ` : ' [分享卡片] ');
+        break;
+      }
     }
   }
 
@@ -315,6 +340,7 @@ export function parseMessageContent(raw: unknown, botId: number): ParsedMessageC
     files,
     audios,
     forwards,
+    socialLinks: [...new Map(socialLinks.map(link => [link.url, link])).values()].slice(0, MAX_SOCIAL_LINKS),
   };
 }
 
@@ -396,6 +422,7 @@ export function normalizeOneBotEvent(event: RecordData, config: QQConfig): QQInb
     files: parsed.files,
     ...(parsed.audios.length ? { audios: parsed.audios } : {}),
     forwards: parsed.forwards,
+    socialLinks: parsed.socialLinks,
     ts: time !== undefined && time >= 0 && time <= Number.MAX_SAFE_INTEGER / 1000 ? time * 1000 : Date.now(),
     trust: typeof event.user_id === 'number' && config.highPrivilegeIds.includes(userId) ? 'HIGH' : 'NORMAL',
   };

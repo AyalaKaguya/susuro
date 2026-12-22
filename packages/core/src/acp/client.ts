@@ -1,3 +1,4 @@
+import type { NativeToolPolicy } from '../infra/permission/tool-groups.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -163,6 +164,8 @@ export interface AcpSessionHandle {
 }
 
 export interface AcpMcpServerDeclaration {
+  /** Host policy for the adapter. Never sent to the MCP endpoint. */
+  readonly nativeTools?: NativeToolPolicy;
   readonly type: 'http';
   readonly name: string;
   readonly url: string;
@@ -418,6 +421,7 @@ export class StdioAcpClient implements AcpDriver {
   private supportsCloseSession = true;
   private supportsSystemPrompt = false;
   private supportsChatExtension = false;
+  private supportsNativeTools = false;
   private capabilities: AcpCapabilitiesInfo = {
     loadSession: false,
     listSessions: false,
@@ -987,6 +991,7 @@ export class StdioAcpClient implements AcpDriver {
     const sessionCaps = initResult.agentCapabilities?.sessionCapabilities;
     this.supportsCloseSession = Boolean(sessionCaps?.close);
     this.supportsSystemPrompt = Boolean(sessionCaps?.systemPrompt);
+    this.supportsNativeTools = initResult.agentCapabilities?._meta?.['susuro/nativeTools'] === 1;
     this.supportsChatExtension = initResult.agentCapabilities?._meta?.['susuro/chat'] === 1;
     this.capabilities = {
       loadSession: Boolean(initResult.agentCapabilities?.loadSession),
@@ -1093,6 +1098,18 @@ export class StdioAcpClient implements AcpDriver {
     }
   }
 
+  private chatMetadata(servers?: readonly AcpMcpServerDeclaration[], refresh = false) {
+    const policy = servers?.find(s => s.name === 'susuro_chat')?.nativeTools;
+    const builtin = this.config.preset === 'codex' && !this.config.command;
+    if (policy && builtin && !this.supportsNativeTools) {
+      throw new Error('Missing Codex ACP role policy support. Reinstall the locked pnpm dependencies.');
+    }
+    return {
+      ...(refresh ? { 'susuro/refreshMcp': true } : {}),
+      ...(policy && builtin ? { 'susuro/nativeTools': policy } : {}),
+    };
+  }
+
   private toSdkMcpServers(servers?: readonly AcpMcpServerDeclaration[]): McpServer[] {
     return (servers ?? []).map(srv => ({
       type: 'http',
@@ -1178,6 +1195,7 @@ export class StdioAcpClient implements AcpDriver {
     }
     const response = await connection.agent.request('session/new', {
       cwd, mcpServers,
+      _meta: this.chatMetadata(options?.mcpServers),
       ...(systemPrompt && this.supportsSystemPrompt ? {
         systemPrompt: { mode: 'append', content: [{ type: 'text', text: systemPrompt }] },
       } : {}),
@@ -1325,7 +1343,7 @@ export class StdioAcpClient implements AcpDriver {
       const requestOptions = { cancellationSignal: AbortSignal.timeout(this.config.requestTimeoutMs), stopWaitingOnCancel: true };
       const response = await connection.agent.request(method, {
         sessionId, cwd, mcpServers,
-        ...(kind === 'refreshMcp' ? { _meta: { 'susuro/refreshMcp': true } } : {}),
+        _meta: this.chatMetadata(options.mcpServers, kind === 'refreshMcp'),
       }, requestOptions);
       const configOptions = response?.configOptions ?? [];
       const modes = response?.modes ?? undefined;
@@ -1370,7 +1388,7 @@ export class StdioAcpClient implements AcpDriver {
         sessionId: options.sessionId,
         cwd,
         ...(options.cursorId ? { cursorId: options.cursorId } : {}),
-        ...(options.mcpServers ? { mcpServers } : {}),
+        ...(options.mcpServers ? { mcpServers, _meta: this.chatMetadata(options.mcpServers) } : {}),
       }, requestOptions);
 
       const { sessionId } = response;

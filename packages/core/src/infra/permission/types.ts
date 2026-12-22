@@ -1,3 +1,4 @@
+import type { ToolGroupFlags } from './tool-groups.js';
 import type { ChatCapabilities, RoleName, SandboxLevel } from '../config/schema.js';
 import type { QQSenderRole } from '../../onebot/protocol.js';
 
@@ -20,6 +21,7 @@ export interface EffectivePermissions {
   readonly allowedTools: readonly string[];
   readonly allowedMcpServers: readonly string[];
   readonly chatCapabilities: ChatCapabilities;
+  readonly toolGroups: ToolGroupFlags;
   readonly userRatePerMin: number;
   readonly groupRatePerMin: number;
   readonly adminExempt: boolean;

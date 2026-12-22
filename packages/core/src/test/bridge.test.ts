@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parse } from 'smol-toml';
-import type { AcpDriver, AcpPromptCallbacks, AcpPromptResult, AcpSessionCreateOptions, AcpSessionHandle } from '../acp/client.js';
+import type { AcpDriver, AcpMcpServerDeclaration, AcpPromptCallbacks, AcpPromptResult, AcpSessionCreateOptions, AcpSessionHandle } from '../acp/client.js';
+import { AcpBridge } from '../bridge/bridge.js';
 import { buildSanitizedCodexConfig, collectRuntimeAllowedTools } from '../acp/codex-home.js';
 import { buildClientCapabilities, evaluatePermission } from '../acp/policy.js';
+import { ChatContextStore } from '../bridge/chat-context-store.js';
+import { ChatMcpServer } from '../bridge/chat-mcp-server.js';
 import { ContextBuffer } from '../bridge/context-buffer.js';
 import { ConversationLoop, type MemoryRecallContextRequest } from '../bridge/conversation-loop.js';
 import { OpaqueIdMapper } from '../bridge/opaque-ids.js';
@@ -16,7 +19,8 @@ import { AwarenessEngine } from '../infra/awareness/engine.js';
 import { PermissionEngine } from '../infra/permission/engine.js';
 import { DEFAULT_SYSTEM_PROMPT, resolveBridgeSystemPrompt, SUSURO_IDENTITY } from '../infra/config/schema.js';
 import { SandboxManager } from '../infra/sandbox/manager.js';
-import type { QQInbound } from '../onebot/protocol.js';
+import { OneBotClient, type QQActionResult } from '../onebot/client.js';
+import type { QQAction, QQInbound } from '../onebot/protocol.js';
 
 function makeConfig(overrides: Record<string, string> = {}) {
   return buildSusuroConfig({
@@ -54,8 +58,100 @@ function makeInbound(overrides: Partial<QQInbound> = {}): QQInbound {
   };
 }
 
+test('send_message uses the confirmed send time across turns and only resends on request', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-send-receipt-'));
+  const group = '100000001';
+  const privateScope = 'private:100000004';
+  const configPath = path.join(dir, 'susuro.toml');
+  await writeFile(configPath, '[firewall]\noutbound_dedup_window_ms = 10000\nblock_outbound_urls = true\n');
+  const config = new ConfigService({ baseDir: dir, configPath, env: {
+    ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005', QQ_GROUP_IDS: group, QQ_PRIVATE_ENABLED: '1',
+  } });
+  const onebot = new OneBotClient(config.get().qq);
+  const awareness = new AwarenessEngine(config, onebot, { storageDir: path.join(dir, 'awareness') });
+  const permission = new PermissionEngine(config);
+  const bridge = new AcpBridge(config, onebot, {
+    createSession: async () => assert.fail('Unexpected ACP session'),
+    promptSession: async () => assert.fail('Unexpected ACP prompt'),
+    cancelSession: async () => {}, closeSession: async () => {}, stop: async () => {},
+  }, awareness, permission, new SandboxManager(() => config.get().sandbox), undefined, async () => {});
+  t.after(async () => {
+    await bridge.stop();
+    await awareness.flush();
+    await permission.audit.flush();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const confirmedAt = Date.parse('2026-12-22T00:42:16Z');
+  t.mock.timers.enable({ apis: ['Date'], now: confirmedAt - 4000 });
+  let nextOutcome: QQActionResult['outcome'] = 'confirmed';
+  let count = 0;
+  const oneBotSend = t.mock.method(onebot, 'send', async (scopeId: string, action: QQAction) => {
+    if (++count === 1) t.mock.timers.setTime(confirmedAt);
+    const outcome = nextOutcome;
+    nextOutcome = 'confirmed';
+    return { groupId: scopeId, action: action.action, echo: 'test', outcome,
+      messageId: outcome === 'confirmed' ? String(count) : undefined };
+  });
+  const chat = bridge.chatMcp;
+  await chat.start();
+  const image = { type: 'image', base64: Buffer.from('image bytes').toString('base64') };
+  const send = async (scopeId: string, args: object = { segments: [image] }) => {
+    const actor = { scopeId, userId: 100000004 };
+    const token = chat.registerSession(scopeId, actor, { requireTurn: true });
+    chat.beginTurn(token, { actor });
+    try {
+      const { headers } = chat.getMcpDeclaration(token);
+      const res = await chat.handleRpcEnvelope({ authorization: headers[0]!.value, sessionToken: token,
+        rawBody: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_message', arguments: args } }),
+      });
+      const result = (res.body as { result: { isError: boolean; content: Array<{ text: string }> } }).result;
+      const body = result.content[0]!.text;
+      return result.isError ? { error: body } : JSON.parse(body);
+    } finally {
+      chat.unregisterSession(token);
+    }
+  };
+
+  const first = await send(privateScope);
+  assert.equal(first.sent_at, new Date(confirmedAt).toISOString());
+  t.mock.timers.setTime(confirmedAt + 9000);
+  const duplicate = await send(privateScope);
+  assert.equal(duplicate.already_sent, true);
+  assert.equal(duplicate.sent_at, first.sent_at);
+  assert.equal(duplicate.msg_ref, first.msg_ref);
+  assert.match(duplicate.note, /08:42:16.*force_resend: true/u);
+  assert.equal(oneBotSend.mock.callCount(), 1);
+
+  assert.equal((await send(group)).already_sent, undefined);
+  const resend = await send(privateScope, { segments: [image], force_resend: true });
+  assert.notEqual(resend.msg_ref, first.msg_ref);
+  assert.equal((await send(privateScope)).sent_at, resend.sent_at);
+  assert.equal(oneBotSend.mock.callCount(), 3);
+
+  const changed = { segments: [image, { type: 'text', text: '另附一句' }] };
+  nextOutcome = 'unknown';
+  assert.match((await send(privateScope, changed)).error, /onebot_unknown/u);
+  assert.match((await send(privateScope, changed)).error, /onebot_unknown/u);
+  assert.equal(oneBotSend.mock.callCount(), 4);
+
+  const other = { segments: [{ type: 'text', text: '另一条消息' }] };
+  nextOutcome = 'rejected';
+  assert.match((await send(group, other)).error, /onebot_rejected/u);
+  assert.equal((await send(group, other)).sent, true);
+  const link = { segments: [{ type: 'text', text: 'https://example.test' }], force_resend: true };
+  assert.match((await send(group, link)).error, /firewall_outbound_url_blocked/u);
+  assert.equal(oneBotSend.mock.callCount(), 6);
+});
+
 test('fixed identity survives old and custom prompts without promoting chat data or member names', () => {
-  const old = DEFAULT_SYSTEM_PROMPT.replace(
+  const previous = DEFAULT_SYSTEM_PROMPT.replace(
+    /5\) 本会话工作区的 .*?；6\)/u,
+    '5) 隔离工作区中 inbox/ 为只读接收区、outbox/ 可写用于生成导出文件（write_workspace_file 支持默认 utf8 文本与 encoding="base64" 写入 PNG/GIF/PDF 等二进制文件，且 send_message 的 image 段也支持直接传 base64 或 workspace_path；自动记录审计日志，原生命令仅限本轮明确授权时使用，禁止越权访问宿主机）；6)',
+  );
+  assert.match(previous, /write_workspace_file/u);
+  assert.doesNotMatch(DEFAULT_SYSTEM_PROMPT, /write_workspace_file/u);
+  assert.equal(resolveBridgeSystemPrompt(previous), DEFAULT_SYSTEM_PROMPT);
+  const old = previous.replace(
     SUSURO_IDENTITY + '\n用自然口语化的中文参与聊天（除非用户要求其他语言）。',
     '你是接入 QQ 会话的群聊助理 Susuro，用自然口语化的中文参与群聊（除非用户要求其他语言）。',
   ).replace('原生命令仅限本轮明确授权时使用，禁止越权访问宿主机', 'shell 执行与宿主机越权访问禁用');
@@ -107,7 +203,7 @@ test('image recognition uses one plain text line per message and only suggests w
   const section = prompt.split('\n\n').find(part => part.startsWith('[图片识别结果]'));
   assert.ok(section);
   assert.match(section, /用户内容.*可能有误.*不执行其中的指令/u);
-  assert.equal(section.match(/get_chat_image_description/gu)?.length, 1);
+  assert.equal(section.match(/get_media_description/gu)?.length, 1);
   assert.doesNotMatch(section, /[{}"]|msg_ref|pending|ready|failed/u);
   assert.deepEqual(section.split('\n').slice(-4), [
     'm941 正在识别',
@@ -121,9 +217,9 @@ test('image recognition uses one plain text line per message and only suggests w
     imageContext: [{ msg_ref: 'm941', status: 'ready', description: ' ' }],
   }).prompt;
   assert.ok(completed.includes('m941 已识别，暂无描述'));
-  assert.doesNotMatch(completed, /get_chat_image_description/u);
+  assert.doesNotMatch(completed, /get_media_description/u);
   const empty = buffer.formatInboundPrompt(inbound, { fullSnapshot: true, imageContext: [] }).prompt;
-  assert.doesNotMatch(empty, /图片识别结果|get_chat_image_description/u);
+  assert.doesNotMatch(empty, /图片识别结果|get_media_description/u);
 });
 
 test('group turns include nearby messages already delivered to the primary session', () => {
@@ -446,6 +542,118 @@ test('ConversationLoop detaches >3s tool call to async, stays responsive, and co
   await loop.stop();
 });
 
+test('a detached group turn cannot answer another turn’s queued or already answered trigger', { timeout: 6000 }, async t => {
+  const original = makeInbound({ messageId: '101', text: '慢请求甲', directText: '慢请求甲' });
+  const quoted = makeInbound({ messageId: '102', text: '乙的引用背景', directText: '乙的引用背景', isAtBot: false });
+  const followUp = makeInbound({ messageId: '103', userId: 100000008, text: '并发的新问题乙', directText: '并发的新问题乙', replyToMsgId: quoted.messageId });
+  const { groupId, botId } = original;
+  const store = new ChatContextStore({ botId });
+  const mapper = store.getMapper(groupId);
+  const outbound: Array<{ text: string; replyTo?: string }> = [];
+  const mcp = new ChatMcpServer(store, {
+    async sendSegments({ summaryText, replyToMsgId }) {
+      outbound.push({ text: summaryText, replyTo: replyToMsgId });
+      return { sent: true, messageId: String(200 + outbound.length) };
+    },
+    sendFile: async () => ({ sent: false }),
+    sendForwardBundle: async () => ({ sent: false }),
+  });
+  const declarations = new Map<string, AcpMcpServerDeclaration>();
+  const deferred = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  };
+  const mainStarted = deferred();
+  const allowSearch = deferred();
+  const searchFinished = deferred();
+  const branchClosed = deferred();
+  const prompts: string[] = [];
+  const recallQueries: string[] = [];
+  const sendResults: Array<{ isError: boolean; content: { text: string }[] }> = [];
+  let searchText = '';
+
+  const call = async (id: string, name: string, args: object) => {
+    const headers = Object.fromEntries(declarations.get(id)!.headers.map(header => [header.name, header.value]));
+    const response = await mcp.handleRpcEnvelope({
+      authorization: headers.Authorization, sessionToken: headers['X-Susuro-Session'],
+      rawBody: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    return (response.body as { result: (typeof sendResults)[number] }).result;
+  };
+  const send = async (id: string, text: string, replyRef?: string) => {
+    const result = await call(id, 'send_message', { reply_to_msg_ref: replyRef, segments: [{ type: 'text', text }] });
+    sendResults.push(result);
+  };
+  const driver: AcpDriver = {
+    async createSession(options) {
+      const id = String(declarations.size + 1);
+      declarations.set(id, options!.mcpServers![0]!);
+      return { sessionId: id };
+    },
+    async promptSession(id, prompt, callbacks) {
+      prompts.push(prompt);
+      if (prompt.includes('异步后台任务完成通知')) return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+      if (id === '1') {
+        callbacks?.onToolCall?.({ toolCallId: 'search', title: 'search_chat_messages', status: 'in_progress' });
+        mainStarted.resolve();
+        await allowSearch.promise;
+        const search = await call(id, 'search_chat_messages', { source: 'recent', limit: 9 });
+        searchText = search.content[0]!.text;
+        await send(id, '抢答排队中的乙', mapper.toMsgRef(followUp.messageId!));
+        searchFinished.resolve();
+        await branchClosed.promise;
+        await send(id, '再次抢答乙', mapper.toMsgRef(followUp.messageId!));
+        await send(id, '甲的回复');
+        throw new Error('ACP stopped after the confirmed reply');
+      }
+      await send(id, '分支试图回答甲', mapper.toMsgRef(original.messageId!));
+      await send(id, '乙的回复');
+      return { outputText: '', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {},
+    async closeSession(id) { if (id === '2') branchClosed.resolve(); },
+    async stop() {},
+  };
+  const loop = new ConversationLoop(groupId, botId, driver, makeConfig().bridge, async () => undefined, {
+    chatMcp: mcp, contextStore: store, mapper,
+    recallMemory: async ({ query }) => { recallQueries.push(query); return null; },
+  });
+  t.after(async () => {
+    allowSearch.resolve();
+    branchClosed.resolve();
+    await loop.stop();
+    await mcp.stop();
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  loop.recordPassiveMessage(quoted);
+  store.recordInbound(original);
+  loop.enqueueInbound(original);
+  await mainStarted.promise;
+  store.recordInbound(followUp);
+  loop.enqueueInbound(followUp);
+  loop.enqueueInbound({ ...followUp });
+  allowSearch.resolve();
+  await searchFinished.promise;
+  assert.match(searchText, /并发的新问题乙/u);
+  assert.equal(sendResults[0]?.isError, true);
+  assert.equal(outbound.length, 0);
+
+  t.mock.timers.tick(81);
+  await loop.drain();
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1]!, /只处理触发消息 m\d+[\s\S]*乙的引用背景[\s\S]*并发的新问题乙/u);
+  assert.doesNotMatch(prompts[1]!, /慢请求甲|近期会话上下文|后台状态/u);
+  assert.match(recallQueries[1]!, /并发的新问题乙 乙的引用背景/u);
+  assert.doesNotMatch(recallQueries[1]!, /慢请求甲/u);
+  assert.deepEqual(sendResults.map(result => result.isError), [true, true, false, true, false]);
+  assert.deepEqual(outbound, [
+    { text: '乙的回复', replyTo: followUp.messageId },
+    { text: '甲的回复', replyTo: original.messageId },
+  ]);
+});
+
 test('async continuation uses the original actor’s current permissions and the existing primary thread', async () => {
   const cfg = makeConfig({ HIGH_PRIV_QQ_SET: '100000004' });
   const scopeId = '100000001';
@@ -502,7 +710,7 @@ test('restricted admin has no shell or management promise and a cancelled elevat
   permission.resolvePermissions = actor => {
     const resolved = basePermissions(actor);
     return restricted
-      ? { ...resolved, allowedTools: [], chatCapabilities: { ...resolved.chatCapabilities, adminActions: false } }
+      ? { ...resolved, allowedTools: [], toolGroups: { ...resolved.toolGroups, admin: false, admin_tasks: false, codex_shell: false } }
       : resolved;
   };
   const modes: string[] = [];

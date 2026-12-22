@@ -388,6 +388,28 @@ test('member profile, group info, and group files MCP tools work cleanly without
     assert.equal(readSubFile.isError, false);
     assert.match(readSubFile.content[0]!.text, /群文件正文内容/u);
 
+    // Revoke only the directory source. Cached handles and staged files remain protected.
+    await writeFile(cfgSvc.configPath, '[permissions.roles.member.tool_groups]\ngroup_files = false\n');
+    assert.ok(cfgSvc.reload().ok);
+    const cached = JSON.parse(readSubFile.content[0]!.text);
+    assert.ok(server.inspectTools({ scopeId: '100000001', userId: 20001 }).chat.includes('read_chat_asset'));
+    for (const params of [
+      { name: 'list_group_files', arguments: {} },
+      { name: 'read_chat_asset', arguments: { asset_ref: cached.asset_ref } },
+      { name: 'send_file', arguments: { asset_ref: cached.asset_ref } },
+      { name: 'send_file', arguments: { workspace_path: cached.workspace_path } },
+    ]) assert.equal((await callMcp(server, memberToken, 'tools/call', params)).result?.isError, true);
+    const assets = await callMcp(server, memberToken, 'tools/call', { name: 'list_chat_assets', arguments: {} });
+    assert.doesNotMatch(JSON.stringify(assets), /sub-spec/u);
+    await writeFile(cfgSvc.configPath, '[permissions.roles.member.tool_groups]\nchat_assets = false\n');
+    assert.ok(cfgSvc.reload().ok);
+    const allowed = await callMcp(server, memberToken, 'tools/call', {
+      name: 'read_chat_asset', arguments: { asset_ref: cached.asset_ref },
+    });
+    assert.match(JSON.stringify(allowed), /群文件正文内容/u);
+    await writeFile(cfgSvc.configPath, '');
+    assert.ok(cfgSvc.reload().ok);
+
     const badFolder = (await callMcp(server, memberToken, 'tools/call', {
       name: 'list_group_files',
       arguments: { folder_ref: 'f999' },

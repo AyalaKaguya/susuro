@@ -1,3 +1,7 @@
+import type { BrowserService } from '../browser/service.js';
+import type { SocialService } from '../social/service.js';
+import { textLinks } from '../onebot/social-links.js';
+import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
@@ -614,9 +618,36 @@ export class ChatContextStore {
       readonly sandbox?: SandboxManager;
       readonly personas?: MemberPersonaStore;
       readonly getManagedGroupIds?: () => readonly number[];
+      readonly social?: SocialService;
+      readonly browser?: BrowserService;
     },
   ) {
     if (deps.onebot) this.groupFileDirectory = new QqGroupFileDirectory(deps.onebot);
+  }
+
+  get browser() { return this.deps.browser; }
+  get social() { return this.deps.social; }
+
+  /** Resolve a known chat message only. Older timelines can lack the original card segment. */
+  async socialForMessage(scope: string, id: string) {
+    const service = this.social;
+    if (!service?.enabled(scope) || this.isMessageRecalled(scope, id)) return [];
+    const known = service.list(scope, id);
+    if (known.length) return known;
+    this.seedFromAwarenessIfNeeded(scope);
+    const stored = this.getArchive(scope).messageByRawId.get(id);
+    let links = textLinks(stored?.text ?? '');
+    if ((!stored || !stored.text.trim() || stored.text === '[分享卡片]' || stored.text === '[链接卡片]') && this.deps.onebot) {
+      const raw = asRecord(await this.deps.onebot.query('get_msg', { message_id: numericId(id) ?? id }, AbortSignal.timeout(5000)));
+      const belongs = scope.startsWith('private:')
+        ? raw?.message_type === 'private' && String(raw.user_id ?? asRecord(raw.sender)?.user_id) === scope.slice(8)
+        : String(raw?.group_id) === scope;
+      if (raw && belongs && String(raw.message_id) === id) {
+        links = [...parseMessageContent(raw.message ?? raw.raw_message, this.deps.botId).socialLinks];
+      }
+    }
+    if (this.isMessageRecalled(scope, id)) return [];
+    return service.register(scope, id, links);
   }
 
   hasPersonaStore(): boolean {
@@ -781,6 +812,20 @@ export class ChatContextStore {
       size: file.fileSize,
       groupDirectory: true,
     });
+  }
+
+  /** Shared readers and senders must check the original source, including cached inbox paths. */
+  assetPermission(scopeId: string, ref?: string, relativePath?: string) {
+    const archive = this.archives.get(scopeId);
+    if (ref) return archive?.assetByRef.get(ref)?.assetKey.startsWith('group-file:') ? 'group_files' : 'chat_assets';
+    if (!relativePath) return undefined;
+    const file = path.posix.normalize(relativePath.replaceAll('\\', '/'));
+    if (!file.startsWith('inbox/')) return undefined;
+    if (file.startsWith('inbox/avatar_group.')) return 'group_info';
+    if (file.startsWith('inbox/avatar_')) return 'member_info';
+    if (/^inbox\/m\d+-audio-/u.test(file)) return 'media';
+    if (archive?.groupFileAssets.some(item => item.workspacePath === file)) return 'group_files';
+    return 'chat_assets';
   }
 
   hasObservedGroupFile(scopeId: string, fileId: string): boolean {
@@ -1078,6 +1123,9 @@ export class ChatContextStore {
       : String(sourceGroup) === scopeId || existing?.userId === uid;
     const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid > 0 ? uid : undefined, ts, parsed,
       uid > 0 && confirmedVideoScope ? rawMessageId : undefined);
+    if (confirmedVideoScope && parsed.socialLinks.length && !existing?.text.trim()) {
+      this.social?.register(scopeId, rawMessageId, parsed.socialLinks);
+    }
     if (uid > 0 && confirmedVideoScope) {
       assetRefs.push(...this.registerDirectVideos(archive, msgRef, rawMessageId, uid, ts, parsed.segments));
     }
@@ -1211,6 +1259,9 @@ export class ChatContextStore {
     const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid, ts, parsed, rawMessageId);
     assetRefs.push(...this.registerDirectVideos(archive, msgRef, rawMessageId, uid, ts, parsed.segments));
     if (!parsed.text && assetRefs.length === 0) return existing;
+    if (parsed.socialLinks.length && !existing?.text.trim()) {
+      this.social?.register(scopeId, rawMessageId, parsed.socialLinks);
+    }
 
     if (existing) {
       if (!existing.speakerHint) {
@@ -1524,7 +1575,10 @@ export class ChatContextStore {
     }
 
     matched.reverse();
-    const nextBeforeRef = !exhausted && lastOldestRawId ? archive.mapper.toMsgRef(lastOldestRawId) : undefined;
+    // A full result may end partway through the fetched page. Resume at the oldest returned match.
+    const nextBeforeRef = matched.length === limit
+      ? matched[0]?.msg_ref
+      : !exhausted && lastOldestRawId ? archive.mapper.toMsgRef(lastOldestRawId) : undefined;
     return {
       source: 'onebot',
       count: matched.length,
@@ -1836,7 +1890,7 @@ export class ChatContextStore {
 
   async listAssets(
     scopeId: string,
-    opts: { readonly kind?: 'all' | AssetKind; readonly user_ref?: string; readonly query?: string; readonly limit?: number } = {},
+    opts: { readonly include_group_files?: boolean; readonly kind?: 'all' | AssetKind; readonly user_ref?: string; readonly query?: string; readonly limit?: number } = {},
   ): Promise<ChatAssetDto[]> {
     this.seedFromAwarenessIfNeeded(scopeId);
     const archive = this.getArchive(scopeId);
@@ -1848,7 +1902,7 @@ export class ChatContextStore {
     if (opts.user_ref && targetUserId === undefined) return [];
     const limit = Math.max(1, Math.min(50, Math.trunc(opts.limit ?? 20)));
     const out: ChatAssetDto[] = [];
-    const assets = archive.groupFileAssets.length && (kind === 'all' || kind === 'file' || kind === 'video')
+    const assets = opts.include_group_files !== false && archive.groupFileAssets.length && (kind === 'all' || kind === 'file' || kind === 'video')
       ? [...archive.assets, ...archive.groupFileAssets].sort((left, right) => left.ts - right.ts)
       : archive.assets;
 
@@ -2102,6 +2156,10 @@ export class ChatContextStore {
         const rawTime = numericId(nodeData.time);
         const ts = rawTime !== undefined && rawTime > 0 ? rawTime * 1000 : asset.ts;
         const parsed = parseMessageContent(nodeData.content ?? nodeData.message ?? nodeData.raw_message, this.deps.botId);
+        const parentId = asset.msgRef && mapper.resolveMessageId(asset.msgRef);
+        if (parentId && parsed.socialLinks.length && !this.isMessageRecalled(scopeId, parentId)) {
+          this.social?.register(scopeId, parentId, parsed.socialLinks);
+        }
         const nestedRefs = this.registerAssetsFromContent(
           archive,
           asset.msgRef ?? asset.assetRef,
@@ -2957,8 +3015,30 @@ export class ChatContextStore {
 
   async resolveOutboundFile(
     scopeId: string,
-    input: { readonly assetRef?: string; readonly workspacePath?: string; readonly name?: string },
-  ): Promise<{ readonly base64DataUri: string; readonly fileName: string; readonly bytes: number }> {
+    input: {
+      readonly assetRef?: string;
+      readonly workspacePath?: string;
+      readonly name?: string;
+      readonly content?: string;
+      readonly encoding?: 'utf8' | 'base64';
+    },
+  ): Promise<{ readonly base64DataUri: string; readonly fileName: string; readonly bytes: number; readonly attachmentText?: string }> {
+    // Inline exports have no filesystem path, even when the display name matches an existing file.
+    if (input.content !== undefined) {
+      if (!input.name || /[/\\]/u.test(input.name)) throw new Error('生成附件时请用 name 指定文件名，不含路径。');
+      const fileName = sanitizeFilenameSegment(input.name, '');
+      if (!fileName) throw new Error('请提供有效的附件文件名。');
+      const buf = input.encoding === 'base64' ? decodeStrictBase64(input.content) : Buffer.from(input.content, 'utf8');
+      if (!buf.length || buf.length > MAX_WORKSPACE_WRITE_BYTES) {
+        throw new Error(`新附件必须为 1 到 ${MAX_WORKSPACE_WRITE_BYTES} 字节（解码后）。`);
+      }
+      return {
+        base64DataUri: `base64://${buf.toString('base64')}`,
+        fileName,
+        bytes: buf.length,
+        attachmentText: input.encoding !== 'base64' ? input.content : isUtf8(buf) ? buf.toString('utf8') : undefined,
+      };
+    }
     if (!this.deps.sandbox) throw new Error('Sandbox workspace unavailable');
     let relPath = input.workspacePath;
     let defaultName = input.workspacePath ? path.basename(input.workspacePath) : undefined;
@@ -3357,6 +3437,7 @@ export class ChatContextStore {
       readonly user_ref?: string;
       readonly actorUserId?: number;
       readonly include_avatar?: boolean;
+      readonly include_persona?: boolean;
       readonly image_source?: 'persona' | 'avatar';
       readonly no_cache?: boolean;
       readonly cache_in_workspace?: boolean;
@@ -3425,7 +3506,7 @@ export class ChatContextStore {
         }
       : null;
 
-    const resolvedPersona = this.deps.personas?.resolveEffective(scopeId, uid);
+    const resolvedPersona = opts.include_persona === false ? undefined : this.deps.personas?.resolveEffective(scopeId, uid);
     const personaDto = resolvedPersona
       ? this.buildMemberPersonaDto(scopeId, scopeType, userRef, displayName, resolvedPersona)
       : undefined;

@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useCallback, useState } from 'react';
 import type { OverviewResponse } from '@susuro/contracts';
+import { BrowserSettings } from '@/components/BrowserSettings';
 import { AcpSkills } from '@/components/AcpSkills';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -143,6 +144,7 @@ export default function CapabilitiesPage() {
           </Card>
 
           <AcpModelSettings customAgent={acp.preset === 'custom' || Boolean(acp.command)} />
+          <BrowserSettings />
           <AcpSkills />
           <WakeWordSettings awareness={awareness} path={['awareness']} updateFields={updateFields} />
 

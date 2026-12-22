@@ -13,16 +13,17 @@ import { SusuroRuntimeService } from './susuro-runtime.service.js';
 
 const DECISION_FILE_RE = /^humanlike-(\d{4}-\d{2}-\d{2})\.jsonl$/u;
 
-function emptyCounts(): { total: number; l0_drop: number; l1_pool: number; l2_fast_reply: number; none: number } {
-  return { total: 0, l0_drop: 0, l1_pool: 0, l2_fast_reply: 0, none: 0 };
+function emptyCounts(): { total: number; interaction: number; l0_drop: number; l1_pool: number; l2_fast_reply: number; none: number } {
+  return { total: 0, interaction: 0, l0_drop: 0, l1_pool: 0, l2_fast_reply: 0, none: 0 };
 }
 
 function addBypass(
-  counts: { total: number; l0_drop: number; l1_pool: number; l2_fast_reply: number; none: number },
+  counts: { total: number; interaction: number; l0_drop: number; l1_pool: number; l2_fast_reply: number; none: number },
   bypass: string,
 ): void {
   counts.total += 1;
   if (bypass === 'l0_drop') counts.l0_drop += 1;
+  else if (bypass === 'interaction') counts.interaction += 1;
   else if (bypass === 'l1_pool') counts.l1_pool += 1;
   else if (bypass === 'l2_fast_reply') counts.l2_fast_reply += 1;
   else counts.none += 1;
@@ -32,7 +33,7 @@ function normalizeRow(raw: Record<string, unknown>): HumanlikeDecisionRow | null
   if (typeof raw.ts !== 'number' || typeof raw.scopeId !== 'string') return null;
   const bypassRaw = typeof raw.bypass === 'string' ? raw.bypass : 'none';
   const bypass: HumanlikeDecisionRow['bypass'] = (
-    bypassRaw === 'l0_drop' || bypassRaw === 'l1_pool' || bypassRaw === 'l2_fast_reply' || bypassRaw === 'none'
+    bypassRaw === 'interaction' || bypassRaw === 'l0_drop' || bypassRaw === 'l1_pool' || bypassRaw === 'l2_fast_reply' || bypassRaw === 'none'
   )
     ? bypassRaw
     : 'none';

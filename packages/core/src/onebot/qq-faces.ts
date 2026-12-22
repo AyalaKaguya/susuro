@@ -253,6 +253,13 @@ export function faceNameToId(name: string): string | undefined {
   return NAME_TO_ID.get(normalized);
 }
 
+// ㊗ is a Unicode reaction, not a QQ face segment such as 庆祝 (320).
+export function reactionNameToId(name: string): string | undefined {
+  const key = normalizeFaceLookup(name);
+  if (['祝', '祝字', '祝(猪)', '祝（猪）', '㊗', '㊗️'].includes(key)) return String('㊗'.codePointAt(0));
+  return faceNameToId(name);
+}
+
 export function replaceFaceIdsInText(text: string): string {
   return text.replace(/\[表情:(\d+)\]/gu, (_, id: string) => `[表情:${faceIdToName(id)}]`);
 }

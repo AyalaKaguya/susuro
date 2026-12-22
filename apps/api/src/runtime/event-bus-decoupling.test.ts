@@ -64,7 +64,8 @@ test('ConsoleEventBusService coalesces memory events, tracks SSE clients, and re
     assert.equal(payload.data.coalescedCount, 5);
     assert.equal(payload.data.seq, 5);
 
-    sub.unsubscribe();
+    bus.onModuleDestroy();
+    assert.ok(sub.closed);
     assert.equal(bus.getActiveClientCount(), 0);
   } finally {
     bus.onModuleDestroy();

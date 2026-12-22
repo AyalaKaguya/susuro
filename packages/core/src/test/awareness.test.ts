@@ -283,6 +283,7 @@ test('history hydration restores lost media markers without restoring recalled m
         { message_id: 101, user_id: 100000004, message: [{ type: 'text', data: { text: '看看这个' } }, { type: 'video', data: { file: 'clip' } }] },
         { message_id: 102, user_id: 100000004, message: [{ type: 'image', data: { file: 'image' } }] },
         { message_id: 103, user_id: 100000004, message: [{ type: 'file', data: { name: 'speech.mp3', file: 'audio' } }] },
+        { message_id: 105, user_id: 100000004, message: [{ type: 'share', data: { title: '分享样本', url: 'https://b23.tv/test' } }] },
         { message_id: 104, user_id: 100000004, message: [{ type: 'video', data: { file: 'deleted' } }] },
       ] } as T;
     } };
@@ -290,9 +291,11 @@ test('history hydration restores lost media markers without restoring recalled m
     for (const messageId of ['101', '102', '103', '104']) {
       awareness.ingest(msg({ messageId, text: '看看这个', directText: '看看这个' }));
     }
+    awareness.ingest(msg({ messageId: '105', text: '', directText: '' }));
     awareness.ingest(msg({ messageId: '104', kind: 'recall', text: '', directText: '' }));
     await awareness.hydrateGroupHistory('100000001', 40);
     const timeline = awareness.getTimeline('100000001');
+    assert.equal(timeline.find(entry => entry.messageId === '105')?.text, '[分享] 分享样本 https://b23.tv/test');
     assert.equal(timeline.find(entry => entry.messageId === '101')?.text, '看看这个 [视频]');
     assert.equal(timeline.find(entry => entry.messageId === '102')?.imageCount, 1);
     assert.equal(timeline.find(entry => entry.messageId === '103')?.text, '看看这个 [音频]');

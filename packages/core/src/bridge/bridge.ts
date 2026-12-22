@@ -1,10 +1,14 @@
+import { GroupChatTriggers, drawChatTrigger, type RepeatRun } from '../infra/humanlike/chat-triggers.js';
+import { reactionNameToId } from '../onebot/qq-faces.js';
+import type { GroupInteraction, StickerHooks } from './stickers.js';
+import type { BrowserService } from '../browser/service.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import type { AcpDriver } from '../acp/client.js';
-import { resolveAcpProviderEndpoint } from '../acp/codex-home.js';
+import { resolveAcpProviderEndpoint, usesBuiltinAcp } from '../acp/codex-home.js';
 import type { ConfigService } from '../infra/config/service.js';
 import { TomlConfigSchema, toPlainObject, type HumanlikeConfig } from '../infra/config/schema.js';
 import type { AwarenessEngine } from '../infra/awareness/engine.js';
@@ -24,7 +28,9 @@ import type { ForwardNode, QQInbound, QQSendSegment } from '../onebot/protocol.j
 import { numericId, parseMessageContent, positiveId } from '../onebot/protocol.js';
 import type { ChatAudioHooks, ChatImageHooks } from './audio.js';
 import { ChatContextStore, type ChatIdentityHooks } from './chat-context-store.js';
-import { ChatMcpServer, type GroupModePatchInput } from './chat-mcp-server.js';
+import type { SocialService } from '../social/service.js';
+import { canUseGroup } from '../infra/permission/tool-groups.js';
+import { ChatMcpServer, type ChatMcpOutboundCallbacks, type ChatMessageSendResult, type GroupModePatchInput } from './chat-mcp-server.js';
 import type { PersonMemoryHooks } from './person-memory.js';
 import type { ScheduledTaskHooks, ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tasks.js';
 import { parseScheduledScope } from './scheduled-cron.js';
@@ -37,9 +43,10 @@ import {
   type LoopStatus,
   type LoopTrackedSessionInfo,
   type MemoryRecallProvider,
+  type PrivateGroupMemoryProvider,
 } from './conversation-loop.js';
 
-// QQ face ID reported by OneBot for the hourglass sent in the group.
+// QQ 学习, used as a temporary busy indicator.
 const PENDING_REACTION_EMOJI_ID = '481';
 const TYPING_CHARS_PER_SECOND = 8;
 const TEXT_SEND_PAUSE_MS = 3000;
@@ -50,6 +57,9 @@ const MAX_ACTIVE_IMAGE_GENERATIONS = 3;
 const MAX_IMAGE_REFERENCE_SETS = 256;
 const WORKSPACE_CLEANUP_STARTUP_DELAY_MS = 30_000;
 const WORKSPACE_CLEANUP_CHECK_INTERVAL_MS = 6 * 3_600_000;
+
+type RichMessage = Parameters<ChatMcpOutboundCallbacks['sendSegments']>[0] & { readonly repeat?: boolean };
+type OneBotTarget = { isPrivate: true; userId: number } | { isPrivate: false; groupId: number };
 
 function isSameTtsConfig(
   first: { readonly base_url: string; readonly model: string; readonly voice: string },
@@ -112,10 +122,15 @@ export class AcpBridge {
   private activeImageGenerations = 0;
   private sendLifetime = new AbortController();
   private memoryRecallProvider?: MemoryRecallProvider;
+  private privateGroupMemoryProvider?: PrivateGroupMemoryProvider;
   private personMemoryHooks?: PersonMemoryHooks;
   private scheduledTaskHooks?: ScheduledTaskHooks;
   private audioHooks?: ChatAudioHooks;
   private imageHooks?: ChatImageHooks;
+  private stickers?: StickerHooks;
+  private readonly chatTriggers = new GroupChatTriggers();
+  private readonly lastPoke = new Map<string, number>();
+  private readonly lastPokeWake = new Map<string, number>();
   private videoHooks?: ChatVideoHooks;
   private groupModeUpdater?: (scopeId: string, patch: GroupModePatchInput) => Promise<Record<string, unknown>>;
   private sessionLifecycleListener?: (info: LoopTrackedSessionInfo) => void;
@@ -139,6 +154,8 @@ export class AcpBridge {
     private readonly waitBeforeTextSend = (ms: number, signal: AbortSignal) => wait(ms, undefined, { signal }),
     private readonly humanlike?: HumanlikeEngine,
     personas?: MemberPersonaStore,
+    readonly social?: SocialService,
+    readonly browser?: BrowserService,
   ) {
     this.firewall = firewall ?? new FirewallEngine(configService, permission.audit);
     this.contextStore = new ChatContextStore({
@@ -147,6 +164,8 @@ export class AcpBridge {
       onebot,
       sandbox,
       personas,
+      social,
+      browser,
       getManagedGroupIds: () => this.configService.get().qq.groupIds,
     });
     this.firewall.setSensitiveIdentityProvider(scopeId => {
@@ -154,6 +173,7 @@ export class AcpBridge {
       return [...mapper.sensitiveIdentityIds(), ...mapper.sensitiveMessageIds()];
     });
     this.chatMcp = new ChatMcpServer(this.contextStore, {
+      provideWorkspaceTools: () => !usesBuiltinAcp(this.configService.get().acp),
       resolvePermissions: (_scopeId, actor) => (actor ? this.permission.resolvePermissions(actor) : undefined),
       canSendVoice: scopeId => Boolean(this.resolveOneBotTarget(scopeId))
         && Boolean(this.configService.get().gatewayModels.tts)
@@ -161,13 +181,18 @@ export class AcpBridge {
       sendVoice: params => this.sendVoiceReply(params),
       getAudioHooks: () => this.audioHooks,
       getImageHooks: () => this.imageHooks,
+      getStickers: scope => this.canUseStickers(scope) ? this.stickers : undefined,
+      canSendSticker: scope => this.canSendSticker(scope),
+      sendSticker: (scope, ref, userId) => this.sendSticker(scope, ref, userId),
+      canInteract: (scope, kind) => this.canInteract(scope, kind),
+      interact: (scope, action) => this.sendInteraction(scope, action),
       getVideoHooks: () => this.videoHooks,
       canGenerateImage: (scopeId, actor) => this.canGenerateImage(scopeId, actor),
       canAccessAudio: (scopeId, actor, download) => {
         if (!actor || actor.scopeId !== scopeId || this.sendLifetime.signal.aborted) return false;
         const access = this.permission.resolvePermissions(actor);
         return !access.isBlocked
-          && access.chatCapabilities.memoryAccess
+          && access.toolGroups.media
           && (!download || access.sandboxLevel !== 'none');
       },
       canRecallMemory: scopeId => Boolean(this.memoryRecallProvider)
@@ -368,6 +393,9 @@ export class AcpBridge {
     this.textSendQueues.clear();
     this.voiceSendQueues.clear();
     this.lastBotTextSendAt.clear();
+    this.chatTriggers.clear();
+    this.lastPoke.clear();
+    this.lastPokeWake.clear();
     this.pendingAudioWakes.clear();
     this.onebot.off('inbound', this.inboundHandler);
     this.onebot.off('file_upload', this.fileUploadHandler);
@@ -379,10 +407,16 @@ export class AcpBridge {
     this.pendingReactionSetOps.clear();
     await this.humanlike?.flush();
     await this.chatMcp.stop();
+    await this.social?.stop();
+    await this.browser?.stop();
   }
 
   setMemoryRecallProvider(provider?: MemoryRecallProvider): void {
     this.memoryRecallProvider = provider;
+  }
+
+  setPrivateGroupMemoryProvider(provider?: PrivateGroupMemoryProvider): void {
+    this.privateGroupMemoryProvider = provider;
   }
 
   setChatIdentityHooks(hooks?: ChatIdentityHooks): void {
@@ -396,6 +430,84 @@ export class AcpBridge {
   setAudioHooks(hooks?: ChatAudioHooks): void {
     this.audioHooks = hooks;
     this.pendingAudioWakes.clear();
+  }
+
+  setStickerHooks(stickers?: StickerHooks): void {
+    this.stickers = stickers;
+  }
+
+  private canUseStickers(scope: string) {
+    const target = this.resolveOneBotTarget(scope);
+    if (!target || this.sendLifetime.signal.aborted) return false;
+    const cfg = this.configService.get();
+    if (this.stickers?.account !== undefined && this.stickers.account !== String(cfg.qq.botId)) return false;
+    return !this.configService.getEffectiveGroupConfig(scope).readOnly
+      && (target.isPrivate ? cfg.qq.privateEnabled : cfg.qq.groupIds.includes(target.groupId));
+  }
+
+  private canSendSticker(scope: string): boolean {
+    const { firewall } = this.configService.getEffectiveGroupConfig(scope);
+    return this.canUseStickers(scope) && (!firewall.enabled || !firewall.outboundEnabled
+      || (firewall.allowedOutboundActions.includes('send_custom_face')
+        && firewall.allowedOutboundActions.includes(scope.startsWith('private:') ? 'send_private_msg' : 'send_group_msg')));
+  }
+
+  private async sendSticker(scope: string, ref: string, targetUserId: number) {
+    const target = this.resolveOneBotTarget(scope);
+    const library = this.stickers;
+    const id = library?.nativeId(ref);
+    if (!target || !library || !id || !this.canSendSticker(scope)) {
+      return { sent: false, reason: '当前会话或 QQ 收藏表情不可用。' };
+    }
+    const verdict = this.firewall.inspectOutbound({
+      scopeId: scope, action: 'send_custom_face', text: '[QQ 表情包 ' + ref + ']',
+    });
+    if (!verdict.allowed) return { sent: false, reason: 'firewall_' + verdict.reason };
+    const receipt = await this.onebot.send(scope, {
+      action: 'send_custom_face',
+      params: target.isPrivate ? { user_id: target.userId, emoji_id: id } : { group_id: target.groupId, emoji_id: id },
+    }, this.sendLifetime.signal);
+    if (receipt.outcome !== 'confirmed') return { sent: false, reason: 'onebot_' + receipt.outcome };
+    try { library.sent(ref); } catch { /* A failed statistics update must not cause a second send. */ }
+    this.recordBotMessageEverywhere(scope, '[QQ 表情包]', receipt.messageId, undefined, targetUserId);
+    return { sent: true, messageId: receipt.messageId };
+  }
+
+  private canInteract(scope: string, kind: GroupInteraction['kind']) {
+    const { qq } = this.configService.get();
+    if (this.sendLifetime.signal.aborted || !/^[1-9]\d*$/u.test(scope) || !qq.groupIds.includes(Number(scope))) return false;
+    const { readOnly, firewall } = this.configService.getEffectiveGroupConfig(scope);
+    return !readOnly && (!firewall.enabled || !firewall.outboundEnabled
+      || firewall.allowedOutboundActions.includes(kind === 'poke' ? qq.pokeAction : 'set_msg_emoji_like'));
+  }
+
+  private async sendInteraction(scope: string, input: GroupInteraction) {
+    if (!this.canInteract(scope, input.kind)) throw new Error('当前群未允许此互动。');
+    const { qq } = this.configService.get();
+    const mapper = this.contextStore.getMapper(scope);
+    let action: QQAction;
+    let summary: string;
+    if (input.kind === 'poke') {
+      if (input.userId === qq.botId || !this.awareness.roster.getMember(scope, input.userId)
+          || this.permission.isBlocked({ scopeId: scope, userId: input.userId })) {
+        throw new Error('只能戳当前群内有效的其他成员。');
+      }
+      if (Date.now() - (this.lastPoke.get(scope) ?? 0) < 30_000) throw new Error('戳一戳冷却中，同一群 30 秒内最多一次。');
+      action = { action: qq.pokeAction, params: { group_id: Number(scope), user_id: input.userId } };
+      summary = '[戳一戳 ' + mapper.toUserRef(input.userId) + ']';
+    } else {
+      const id = numericId(input.messageId);
+      if (!id || this.contextStore.isMessageRecalled(scope, input.messageId)) throw new Error('消息不存在或已撤回。');
+      action = { action: 'set_msg_emoji_like', params: { message_id: id, emoji_id: input.emojiId, set: input.set } };
+      summary = '[' + (input.set ? '贴表情' : '取消贴表情') + ' ' + mapper.toMsgRef(input.messageId) + ' ' + input.emojiId + ']';
+    }
+    const verdict = this.firewall.inspectOutbound({ scopeId: scope, action: action.action, text: summary });
+    if (!verdict.allowed) return { sent: false, reason: 'firewall_' + verdict.reason };
+    if (input.kind === 'poke') this.lastPoke.set(scope, Date.now());
+    const receipt = await this.onebot.send(scope, action, this.sendLifetime.signal);
+    if (receipt.outcome !== 'confirmed') return { sent: false, reason: 'onebot_' + receipt.outcome + '，不要重复互动。' };
+    this.loops.get(scope)?.context.appendAssistant(summary, undefined, '苏苏洛');
+    return { sent: true };
   }
 
   setImageHooks(hooks?: ChatImageHooks): void {
@@ -412,9 +524,9 @@ export class AcpBridge {
     if (!selection || this.sendLifetime.signal.aborted || actor.scopeId !== scopeId || !this.resolveOneBotTarget(scopeId)
       || this.configService.getEffectiveGroupConfig(scopeId).readOnly) return false;
     const access = this.permission.resolvePermissions(actor);
-    return !access.isBlocked && access.canTrigger && access.chatCapabilities.richOutbound
+    return !access.isBlocked && access.canTrigger && access.toolGroups.image_generation
       && (access.sandboxLevel === 'workspace-rw' || access.sandboxLevel === 'exec-sandboxed')
-      && Boolean(selection.provider || (config.acp.preset === 'codex' && !config.acp.command));
+      && Boolean(selection.provider || usesBuiltinAcp(config.acp));
   }
 
   private async generateImage(actor: ActorIdentity, request: ImageGenerationRequest, signal: AbortSignal): Promise<string> {
@@ -449,8 +561,11 @@ export class AcpBridge {
       const refInputs = [...refs.values()].sort((left, right) =>
         Number(right.priority === 'primary') - Number(left.priority === 'primary'));
       const access = this.permission.resolvePermissions(actor);
-      if (refInputs.some(ref => ref.type !== 'workspace_path' && (!access.chatCapabilities.memoryAccess
-        || (access.role === 'stranger' && ref.type !== 'chat_asset')))) {
+      if (refInputs.some(ref => {
+        const key = ref.type === 'member_persona' ? 'personas' : ref.type === 'user_avatar' ? 'member_info'
+          : ref.type === 'chat_asset' ? 'chat_assets' : this.contextStore.assetPermission(scopeId, undefined, ref.path);
+        return key && !canUseGroup(access, key);
+      })) {
         throw new ImageGenerationError('当前会话无法使用人物或群聊图片参考');
       }
       const maxDirectImages = selection.max_direct_images ?? defaultDirectEditImages(selection.model);
@@ -667,7 +782,7 @@ export class AcpBridge {
           || !canDeliver()) return false;
       const role = target.kind === 'group' ? this.awareness.roster.getMember(scopeId, userId)?.role : undefined;
       const permissions = this.permission.resolvePermissions({ scopeId, userId, qqRole: role });
-      return !permissions.isBlocked && permissions.canTrigger && permissions.chatCapabilities.scheduledTasks;
+      return !permissions.isBlocked && permissions.canTrigger && permissions.toolGroups.scheduled_tasks;
     };
     if (!canRun()) return 'unavailable';
     const role = target.kind === 'group' ? this.awareness.roster.getMember(scopeId, userId)?.role : undefined;
@@ -763,10 +878,11 @@ export class AcpBridge {
             generate: (actor, request, signal) => this.generateImage(actor, request, signal),
           },
           recallMemory: req => (this.memoryRecallProvider ? this.memoryRecallProvider(req) : Promise.resolve(null)),
+          recallPrivateGroupMemory: (inbound, signal) => this.privateGroupMemoryProvider?.(inbound, signal) ?? Promise.resolve(undefined),
           getEffectiveConfig: scope => this.configService.getEffectiveGroupConfig(scope),
           getSystemPrompt: () => this.configService.get().bridge.systemPrompt,
           getSessionModelOverrides: scope => this.configService.get().groups[scope]?.acp,
-          setPendingReaction: (scope, msgId, active) => this.setPendingReaction(scope, msgId, active),
+          setPendingReaction: (scope, msgId, active, actor) => this.setPendingReaction(scope, msgId, active, actor),
           onSessionTracked: info => this.sessionLifecycleListener?.(info),
         },
       );
@@ -799,10 +915,12 @@ export class AcpBridge {
 
   private handleInbound(rawInbound: QQInbound, uploadedAudio = false): void {
     if (rawInbound.kind === 'recall' && rawInbound.messageId) {
+      this.chatTriggers.reset(rawInbound.groupId, rawInbound.messageId);
       this.contextStore.forgetDirectVideo(rawInbound.groupId, rawInbound.messageId);
       this.pendingAudioWakes.delete(`${rawInbound.groupId}:${rawInbound.messageId}`);
       this.audioHooks?.forget?.(rawInbound);
       this.imageHooks?.forget(rawInbound);
+      this.social?.forget(rawInbound.groupId, rawInbound.messageId);
     }
     const replyText = rawInbound.replyToMsgId
       ? this.awareness.extractReplyChain(rawInbound.groupId, rawInbound.replyToMsgId, 1)[0]?.text
@@ -823,6 +941,7 @@ export class AcpBridge {
       actorBlocked,
     });
     if (!fwVerdict.allowed) {
+      if (rawInbound.kind === 'message' && fwVerdict.reason !== 'inbound_duplicate_spam') this.chatTriggers.reset(rawInbound.groupId);
       process.stderr.write(
         `[susuro:firewall] blocked inbound (${rawInbound.groupId}, user=${rawInbound.userId}, reason=${fwVerdict.reason}, rule=${fwVerdict.rule ?? 'none'})\n`,
       );
@@ -831,11 +950,34 @@ export class AcpBridge {
 
     const inbound = fwVerdict.inbound;
     this.awareness.ingest(inbound);
+    if (inbound.kind === 'poke') {
+      const scope = inbound.groupId;
+      if (!this.canInteract(scope, 'poke') || !canUseGroup(this.permission.resolvePermissions(rawActor), 'poke')
+          || Date.now() - (this.lastPokeWake.get(scope) ?? 0) < 30_000
+          || !this.permission.checkTrigger(rawActor, 'explicit').allowed) return;
+      this.lastPokeWake.set(scope, Date.now());
+      this.getOrCreateLoop(scope).enqueueInbound(inbound, {
+        actor: { ...rawActor, displayName: this.awareness.roster.getDisplayLabel(scope, inbound.userId,
+          this.contextStore.getMapper(scope).toUserRef(inbound.userId)) },
+        allowSilentSkip: true,
+      });
+      return;
+    }
     if (inbound.kind !== 'message') return;
 
     const mapper = this.contextStore.getMapper(inbound.groupId);
     const displayName = this.awareness.roster.getDisplayLabel(inbound.groupId, inbound.userId, mapper.toUserRef(inbound.userId));
     const recorded = this.contextStore.recordInbound(inbound, displayName, rawInbound);
+    if (this.social && inbound.messageId && inbound.socialLinks?.length && !actorBlocked
+      && !this.contextStore.isMessageRecalled(inbound.groupId, inbound.messageId)
+      && canUseGroup(this.permission.resolvePermissions(rawActor), 'social')) {
+      const effective = this.configService.getEffectiveGroupConfig(inbound.groupId);
+      const memoryAllowed = fwVerdict.stages?.some(stage => stage.stageId === 'memory_ingest' && stage.status === 'pass');
+      try {
+        this.social.register(inbound.groupId, inbound.messageId, inbound.socialLinks, !effective.readOnly,
+          memoryAllowed ? { senderId: inbound.userId, senderName: displayName, timestamp: inbound.ts } : undefined);
+      } catch { process.stderr.write('[susuro:social] unable to index links\n'); }
+    }
     if (!actorBlocked && inbound.messageId && inbound.images?.length) this.imageHooks?.ingest(inbound);
     const loop = this.getOrCreateLoop(inbound.groupId);
     const isReplyToBot = Boolean(
@@ -880,7 +1022,45 @@ export class AcpBridge {
         .catch(() => {});
     }
 
-    if (!intervention.trigger || intervention.mode === 'none') {
+    const scope = inbound.groupId;
+    const perms = this.permission.resolvePermissions(actor);
+    const eligible = isGroupScope && hlCfg.enabled && !!this.humanlike && !effectiveGroup.readOnly
+      && !uploadedAudio && !actorBlocked && perms.canTrigger && perms.canProactiveTarget && !!inbound.messageId
+      && inbound.userId !== inbound.botId && fwVerdict.action === 'allow' && !fwVerdict.riskNote
+      && !this.contextStore.isMessageRecalled(scope, inbound.messageId);
+    const direct = intervention.mode === 'explicit' || intervention.mode === 'name_mention';
+    if (!eligible || !perms.toolGroups.reply) this.chatTriggers.reset(scope);
+    const repeat = eligible && perms.toolGroups.reply
+      ? this.chatTriggers.observe(inbound, hlCfg, perms.toolGroups.chat_assets ? recorded.assetRefs[0] : undefined)
+      : {};
+    if (repeat.repeated && !direct) {
+      loop.recordPassiveMessage(inbound, displayName);
+      if (repeat.join !== undefined) {
+        const run = repeat.repeated;
+        if (repeat.join && this.permission.checkTrigger(actor, 'ambient', inbound.ts).allowed) {
+          run.delivery = 'pending';
+          void this.runTrackedHumanlike(() => this.joinRepeat(scope, actor, run, hlCfg));
+        } else this.humanlike?.logInteraction(scope, hlCfg, 'repeat', '本串未跟读', false);
+      }
+      return;
+    }
+
+    if (!intervention.trigger && !repeat.broken && eligible && intervention.reason === 'passive'
+        && this.canInteract(scope, 'reaction') && perms.toolGroups.reactions) {
+      const face = this.chatTriggers.reaction(inbound, hlCfg);
+      const emojiId = face && reactionNameToId(face);
+      const messageId = inbound.messageId;
+      if (face && emojiId && messageId && this.permission.checkTrigger(actor, 'ambient', inbound.ts).allowed) {
+        loop.recordPassiveMessage(inbound, displayName);
+        void this.runTrackedHumanlike(async () => {
+          const result = await this.sendInteraction(scope, { kind: 'reaction', messageId, emojiId, set: true });
+          this.humanlike?.logInteraction(scope, hlCfg, 'auto_reaction', face, result.sent);
+        });
+        return;
+      }
+    }
+
+    if (!repeat.broken && (!intervention.trigger || intervention.mode === 'none')) {
       loop.recordPassiveMessage(inbound, displayName);
       if (
         !uploadedAudio
@@ -922,7 +1102,8 @@ export class AcpBridge {
       return;
     }
 
-    const permCheck = this.permission.checkTrigger(actor, intervention.mode, inbound.ts);
+    const trigger = intervention.mode === 'none' ? 'ambient' : intervention.mode;
+    const permCheck = this.permission.checkTrigger(actor, trigger, inbound.ts);
     if (!permCheck.allowed) {
       process.stderr.write(
         `[susuro:perm] blocked trigger (${inbound.groupId}, user=${inbound.userId}, reason=${permCheck.reason})\n`,
@@ -936,7 +1117,8 @@ export class AcpBridge {
     }
 
     const turnMeta: InboundTurnMeta = {
-      allowSilentSkip: intervention.allowSilentSkip,
+      allowSilentSkip: repeat.broken ? false : intervention.allowSilentSkip,
+      repeatBreak: repeat.broken,
       wakeWord: intervention.wakeWord,
       nameMention: intervention.mode === 'name_mention',
       actor,
@@ -945,7 +1127,8 @@ export class AcpBridge {
       assetRefs: recorded.assetRefs,
     };
 
-    if (intervention.mode === 'explicit') {
+    if (repeat.broken || trigger === 'explicit') {
+      if (repeat.broken) this.humanlike?.logInteraction(scope, hlCfg, 'repeat_break', '复读被打断，交给主模型', true);
       // The main agent handles direct requests with the context already recorded for this group.
       const pending = this.coalescePending.get(inbound.groupId);
       if (pending) {
@@ -960,7 +1143,7 @@ export class AcpBridge {
       loop.recordPassiveMessage(inbound, displayName);
       this.coalesceHumanlikeTurn({
         inbound,
-        triggerMode: intervention.mode,
+        triggerMode: trigger,
         cfg: hlCfg,
         meta: { ...turnMeta, alreadyRecorded: true },
       });
@@ -1075,7 +1258,39 @@ export class AcpBridge {
     });
   }
 
-  private async setPendingReaction(scopeId: string, messageId: string, active: boolean): Promise<void> {
+  private async joinRepeat(scope: string, actor: ActorIdentity, run: RepeatRun, cfg: HumanlikeConfig) {
+    const canSend = () => {
+      const effective = this.configService.getEffectiveGroupConfig(scope);
+      const perms = this.permission.resolvePermissions(actor);
+      return !this.sendLifetime.signal.aborted && !effective.readOnly && effective.humanlike.enabled
+        && effective.humanlike.repeatPercent > 0 && perms.canProactiveTarget && canUseGroup(perms, 'reply')
+        && this.chatTriggers.current(scope, run) && (!run.message.imageRef || perms.toolGroups.chat_assets)
+        && ![...run.ids].some(id => this.contextStore.isMessageRecalled(scope, id));
+    };
+    try {
+      let segments = run.message.segments;
+      if (run.message.stickerFile) {
+        const ref = this.stickers?.refForFile?.(run.message.stickerFile);
+        if (!ref || !canSend() || !canUseGroup(this.permission.resolvePermissions(actor), 'stickers')) return;
+        if ((await this.sendSticker(scope, ref, actor.userId)).sent) run.delivery = 'sent';
+        return;
+      }
+      if (run.message.imageRef) {
+        const image = await this.contextStore.resolveOutboundImage(scope, { assetRef: run.message.imageRef });
+        segments = [{ type: 'image', data: { file: image.base64DataUri } }];
+      }
+      if (!segments || !canSend()) return;
+      // No invented text, typos or splitting. The normal outbound firewall and OneBot receipt still apply.
+      const result = await this.sendRichSegments({ scopeId: scope, segments,
+        summaryText: run.message.text, canSend, repeat: true });
+      if (result.sent) run.delivery = 'sent';
+    } finally {
+      if (run.delivery !== 'sent') run.delivery = 'failed';
+      this.humanlike?.logInteraction(scope, cfg, 'repeat', '跟读一次', run.delivery === 'sent');
+    }
+  }
+
+  private async setPendingReaction(scopeId: string, messageId: string, active: boolean, actor?: ActorIdentity): Promise<void> {
     if (scopeId.startsWith('private:')) return;
     const msgNum = numericId(messageId);
     if (msgNum === undefined) return;
@@ -1083,6 +1298,13 @@ export class AcpBridge {
 
     if (active) {
       if (this.activePendingReactions.has(key) || this.pendingReactionSetOps.has(key)) return;
+      const cfg = this.configService.getEffectiveGroupConfig(scopeId).humanlike;
+      if (!actor || actor.scopeId !== scopeId || !this.canInteract(scopeId, 'reaction') || !canUseGroup(this.permission.resolvePermissions(actor), 'reactions')
+          || !drawChatTrigger(scopeId, messageId, 'busy_reaction', cfg.busyReactionPercent)
+          || this.contextStore.isMessageRecalled(scopeId, messageId)) return;
+      const verdict = this.firewall.inspectOutbound({ scopeId, action: 'set_msg_emoji_like',
+        text: '[学习 ' + this.contextStore.getMapper(scopeId).toMsgRef(messageId) + ']' });
+      if (!verdict.allowed) return;
       const op = (async () => {
         try {
           const receipt = await this.onebot.send(scopeId, {
@@ -1091,6 +1313,7 @@ export class AcpBridge {
           });
           if (receipt.outcome === 'confirmed') {
             this.activePendingReactions.add(key);
+            this.humanlike?.logInteraction(scopeId, cfg, 'busy_reaction', '学习', true);
           }
         } catch (err) {
           process.stderr.write(
@@ -1126,7 +1349,7 @@ export class AcpBridge {
     }
   }
 
-  private resolveOneBotTarget(scopeId: string): { isPrivate: true; userId: number } | { isPrivate: false; groupId: number } | undefined {
+  private resolveOneBotTarget(scopeId: string): OneBotTarget | undefined {
     if (scopeId.startsWith('private:')) {
       const userId = positiveId(scopeId.slice('private:'.length));
       return userId ? { isPrivate: true, userId } : undefined;
@@ -1156,11 +1379,12 @@ export class AcpBridge {
     scopeId: string,
     action: QQAction,
     segments: readonly QQSendSegment[],
-    canSend?: () => boolean,
+    beforeSend?: () => void,
   ): Promise<QQActionResult> {
     const text = segments.map(segment => segment.type === 'text' ? String(segment.data.text ?? '') : '').join('');
     const chars = countVisibleChars(text);
     if (chars === 0 || segments.some(segment => segment.type === 'image')) {
+      beforeSend?.();
       return this.onebot.send(scopeId, action);
     }
 
@@ -1178,7 +1402,7 @@ export class AcpBridge {
           ? Math.min(1800, 600 + Math.ceil((Math.min(chars, 50) * 1000) / 22))
           : TEXT_SEND_PAUSE_MS + Math.ceil(chars * 1000 / TYPING_CHARS_PER_SECOND);
       await this.waitBeforeTextSend(pauseMs, signal);
-      if (canSend && !canSend()) throw new Error('定时提醒已停用、取消或过期');
+      beforeSend?.();
       const receipt = await this.onebot.send(scopeId, action, signal);
       if (receipt.outcome === 'confirmed') {
         this.lastBotTextSendAt.set(scopeId, Date.now());
@@ -1194,22 +1418,10 @@ export class AcpBridge {
     }
   }
 
-  private async sendRichSegments(params: {
-    readonly scopeId: string;
-    readonly segments: readonly QQSendSegment[];
-    readonly summaryText: string;
-    readonly replyToMsgId?: string;
-    readonly replyToText?: string;
-    readonly targetUserId?: number;
-    readonly canSend?: () => boolean;
-    readonly strictReminderPayload?: boolean;
-  }): Promise<{ readonly sent: boolean; readonly messageId?: string; readonly reason?: string }> {
+  private async sendRichSegments(params: RichMessage): Promise<ChatMessageSendResult> {
     const target = this.resolveOneBotTarget(params.scopeId);
     if (!target) return { sent: false, reason: 'invalid_scope' };
 
-    let effectiveSegments = params.segments;
-    let effectiveSummaryText = params.summaryText;
-    const outboundAction = target.isPrivate ? 'send_private_msg' : 'send_group_msg';
     const hlCfg = this.configService.getEffectiveGroupConfig(params.scopeId).humanlike;
     const isPlainTextOnly = params.segments.length > 0 && params.segments.every(seg => seg.type === 'text');
     if (
@@ -1228,91 +1440,83 @@ export class AcpBridge {
         allowDestructiveTransforms: false,
       });
       if (processedParts.length > 1) {
-        let firstMsgId: string | undefined;
-        let lastReason: string | undefined;
+        let delivered: ChatMessageSendResult | undefined;
+        let lastResult: ChatMessageSendResult | undefined;
         for (let i = 0; i < processedParts.length; i++) {
           const partText = processedParts[i]!;
-          const partSegs: QQSendSegment[] = [];
-          if (i === 0 && params.replyToMsgId) {
-            partSegs.push({ type: 'reply', data: { id: params.replyToMsgId } });
-          }
-          partSegs.push({ type: 'text', data: { text: partText } });
-          const verdict = this.firewall.inspectOutbound({
-            scopeId: params.scopeId,
-            action: outboundAction,
-            text: partText,
-            segments: partSegs,
-          });
-          if (!verdict.allowed) {
-            lastReason = `firewall_${verdict.reason}`;
-            continue;
-          }
-          const finalSegs = verdict.segments;
-          if (!finalSegs?.some(seg => seg.type !== 'reply')) continue;
-          const receipt = await this.sendMessageWithPacing(params.scopeId, {
-            action: 'send_group_msg',
-            params: { group_id: target.groupId, message: finalSegs },
-          }, finalSegs);
-          if (receipt.outcome === 'confirmed') {
-            if (!firstMsgId) firstMsgId = receipt.messageId;
-            this.recordBotMessageEverywhere(
-              params.scopeId,
-              this.contextStore.getMapper(params.scopeId).sanitizeText(verdict.text),
-              receipt.messageId,
-              i === 0 ? params.replyToMsgId : undefined,
-              params.targetUserId ?? 0,
-            );
-          } else {
-            lastReason = `onebot_${receipt.outcome}`;
+          lastResult = await this.deliverRichMessage({
+            ...params,
+            segments: [{ type: 'text', data: { text: partText } }],
+            summaryText: partText,
+            replyToMsgId: i === 0 ? params.replyToMsgId : undefined,
+            assertReplyTarget: i === 0 ? params.assertReplyTarget : undefined,
+          }, target);
+          if ((lastResult.sent && !delivered?.sent) || (lastResult.alreadySent && !delivered)) {
+            delivered = lastResult;
           }
         }
-        return firstMsgId ? { sent: true, messageId: firstMsgId } : { sent: false, reason: lastReason ?? 'empty_payload' };
+        return delivered ?? lastResult ?? { sent: false, reason: 'empty_payload' };
       }
       if (processedParts.length === 1) {
-        effectiveSegments = [{ type: 'text', data: { text: processedParts[0]! } }];
-        effectiveSummaryText = processedParts[0]!;
+        const text = processedParts[0]!;
+        return this.deliverRichMessage({ ...params, segments: [{ type: 'text', data: { text } }], summaryText: text }, target);
       }
     }
+    return this.deliverRichMessage(params, target);
+  }
 
+  private async deliverRichMessage(params: RichMessage, target: OneBotTarget): Promise<ChatMessageSendResult> {
     const segments: QQSendSegment[] = [];
     if (!target.isPrivate && params.replyToMsgId) {
       segments.push({ type: 'reply', data: { id: params.replyToMsgId } });
     }
-    segments.push(...effectiveSegments);
+    segments.push(...params.segments);
     const outVerdict = this.firewall.inspectOutbound({
       scopeId: params.scopeId,
-      action: outboundAction,
-      text: effectiveSummaryText,
+      action: target.isPrivate ? 'send_private_msg' : 'send_group_msg',
+      text: params.summaryText,
       segments,
+      trackDelivery: true,
+      forceResend: params.forceResend,
     });
     if (!outVerdict.allowed) {
+      if (outVerdict.previousDelivery) {
+        return { sent: false, ...outVerdict.previousDelivery, alreadySent: 'message' };
+      }
+      if (outVerdict.reason === 'outbound_duplicate_unknown') return { sent: false, reason: 'onebot_unknown' };
       return { sent: false, reason: `firewall_${outVerdict.reason}` };
     }
-    const finalSegments = outVerdict.segments;
-    if (!finalSegments?.some(segment => segment.type !== 'reply')) {
-      return { sent: false, reason: 'empty_payload' };
-    }
-    if (params.canSend && !params.canSend()) {
-      return { sent: false, reason: 'scheduled_target_unavailable' };
-    }
-    if (params.strictReminderPayload && (
-      (!target.isPrivate && !finalSegments.some(segment => segment.type === 'at' && String(segment.data.qq) === String(params.targetUserId)))
-      || finalSegments.some(segment => segment.type !== 'text'
-        && (target.isPrivate || segment.type !== 'at' || String(segment.data.qq) !== String(params.targetUserId)))
-      || !finalSegments.some(segment => segment.type === 'text' && String(segment.data.text ?? '').trim())
-    )) {
-      return { sent: false, reason: 'scheduled_target_unavailable' };
-    }
+    let receipt: QQActionResult | undefined;
+    let sentAt: number;
+    try {
+      const finalSegments = outVerdict.segments;
+      if (!finalSegments?.some(segment => segment.type !== 'reply')) {
+        return { sent: false, reason: 'empty_payload' };
+      }
+      const canSend = params.canSend;
+      if (canSend && !canSend()) return { sent: false, reason: 'scheduled_target_unavailable' };
+      if (params.strictReminderPayload && (
+        (!target.isPrivate && !finalSegments.some(segment => segment.type === 'at' && String(segment.data.qq) === String(params.targetUserId)))
+        || finalSegments.some(segment => segment.type !== 'text'
+          && (target.isPrivate || segment.type !== 'at' || String(segment.data.qq) !== String(params.targetUserId)))
+        || !finalSegments.some(segment => segment.type === 'text' && String(segment.data.text ?? '').trim())
+      )) {
+        return { sent: false, reason: 'scheduled_target_unavailable' };
+      }
 
-    const receipt = target.isPrivate
-      ? await this.sendMessageWithPacing(params.scopeId, {
-          action: 'send_private_msg',
-          params: { user_id: target.userId, message: finalSegments },
-        }, finalSegments, params.canSend)
-      : await this.sendMessageWithPacing(params.scopeId, {
-          action: 'send_group_msg',
-          params: { group_id: target.groupId, message: finalSegments },
-        }, finalSegments, params.canSend);
+      const beforeSend = canSend ? () => {
+        if (!canSend()) throw new Error('定时提醒已停用、取消或过期');
+      } : params.assertReplyTarget;
+      const action: QQAction = target.isPrivate
+        ? { action: 'send_private_msg', params: { user_id: target.userId, message: finalSegments } }
+        : { action: 'send_group_msg', params: { group_id: target.groupId, message: finalSegments } };
+      receipt = params.repeat && !target.isPrivate
+        ? await this.onebot.send(params.scopeId, action, this.sendLifetime.signal)
+        : await this.sendMessageWithPacing(params.scopeId, action, finalSegments, beforeSend);
+    } finally {
+      sentAt = Date.now();
+      outVerdict.finishDelivery?.(receipt?.outcome ?? 'rejected', sentAt, receipt?.messageId);
+    }
 
     if (receipt.outcome === 'confirmed') {
       this.recordBotMessageEverywhere(
@@ -1322,7 +1526,7 @@ export class AcpBridge {
         params.replyToMsgId,
         params.targetUserId ?? 0,
       );
-      return { sent: true, messageId: receipt.messageId };
+      return { sent: true, messageId: receipt.messageId, sentAt };
     }
     return { sent: false, reason: `onebot_${receipt.outcome}` };
   }
@@ -1454,6 +1658,7 @@ export class AcpBridge {
     readonly scopeId: string;
     readonly fileDataUri: string;
     readonly fileName: string;
+    readonly attachmentText?: string;
     readonly bytes: number;
     readonly targetUserId?: number;
   }): Promise<{ readonly sent: boolean; readonly fileName?: string; readonly reason?: string }> {
@@ -1465,6 +1670,7 @@ export class AcpBridge {
       scopeId: params.scopeId,
       action: outboundAction,
       text: params.fileName,
+      attachmentText: params.attachmentText,
     });
     if (!outVerdict.allowed) {
       return { sent: false, reason: `firewall_${outVerdict.reason}` };

@@ -93,7 +93,7 @@ enabled = false
   }
 });
 
-test('FirewallConsoleService exposes humanlike as non-firewall stage 11 and reflects group overrides & private bypass', async () => {
+test('FirewallConsoleService exposes humanlike as non-firewall stage 12 and reflects group overrides & private bypass', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-fw-hl-'));
   try {
     const tomlPath = path.join(tmpDir, 'susuro.toml');
@@ -144,8 +144,8 @@ enabled = false
     const enabledPipeline = fwSvc.getFirewallScopePipeline('869825646');
     const hlStageEnabled = enabledPipeline.stages.find(s => s.stageId === 'humanlike');
     const downstreamEnabled = enabledPipeline.stages.find(s => s.stageId === 'agent_downstream');
-    assert.equal(hlStageEnabled?.order, 11);
-    assert.equal(downstreamEnabled?.order, 12);
+    assert.equal(hlStageEnabled?.order, 12);
+    assert.equal(downstreamEnabled?.order, 13);
     assert.equal(hlStageEnabled?.isFirewallStage, false);
     assert.equal(hlStageEnabled?.editable, true);
     assert.equal(hlStageEnabled?.enabled, true);

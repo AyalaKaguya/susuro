@@ -56,7 +56,9 @@ import {
   type PersonProfileResult,
   type QQInbound,
   type QQInboundAudio,
+  type SocialEvidence,
 } from '@susuro/core';
+import { PrivateGroupMemory } from './private-group-memory.js';
 import { SusuroRuntimeService } from './susuro-runtime.service.js';
 
 interface AwarenessDiskEntry {
@@ -168,6 +170,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   ]);
   private store?: MemoryConsolidationStore;
   private engine?: MemoryConsolidationEngine;
+  private readonly privateGroupMemory: PrivateGroupMemory;
   private readonly activeScopes = new Map<string, { cancelled: boolean; shuttingDown: boolean }>();
   private readonly activeTasks = new Map<string, Promise<void>>();
   private readonly inFlightIngests = new Set<Promise<void>>();
@@ -189,7 +192,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private unsubscribeAudio?: () => void;
   private unsubscribeImages?: () => void;
   private unsubscribeVideo?: () => void;
-  private unsubscribeVideoRecall?: () => void;
+  private unsubscribeSocial?: () => void;
+  private unsubscribeEvidenceRecall?: () => void;
   private unsubscribeGatewayCredentials?: () => void;
   private lastGatewayModelsSig = '';
   private closing = false;
@@ -224,7 +228,10 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   constructor(
     @Inject(SusuroRuntimeService)
     private readonly runtime: SusuroRuntimeService,
-  ) {}
+  ) {
+    this.privateGroupMemory = new PrivateGroupMemory(runtime, (groupId, query, canRead) =>
+      this.lookupPrivateGroupMemory(groupId, query, canRead));
+  }
 
   async onModuleInit(): Promise<void> {
     const dbPath = path.join(this.runtime.rootDir, '.run', 'memory', 'consolidation.sqlite');
@@ -296,9 +303,13 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     });
     this.runtime.images.replayMemoryResults();
     this.unsubscribeVideo = this.runtime.eventBus?.on('chat.video.inspected', event => this.ingestVideoResult(event));
-    this.unsubscribeVideoRecall = this.runtime.eventBus?.on('onebot.inbound', ({ inbound }) => {
+    this.unsubscribeSocial = this.runtime.bridge.social?.subscribeEvidence(event => this.ingestSocialResult(event));
+    this.unsubscribeEvidenceRecall = this.runtime.eventBus?.on('onebot.inbound', ({ inbound }) => {
       if (this.closing || inbound.kind !== 'recall' || !inbound.messageId) return;
-      if (this.store?.markVideoEvidenceRecalled(this.runIdForScope(inbound.groupId), inbound.messageId)) {
+      const runId = this.runIdForScope(inbound.groupId);
+      const video = this.store?.markVideoEvidenceRecalled(runId, inbound.messageId);
+      const social = this.store?.markSocialEvidenceRecalled(runId, inbound.messageId);
+      if (video || social) {
         this.bumpScopeGeneration(inbound.groupId);
       }
     });
@@ -306,6 +317,8 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.settleAudioMessage(scopeId, message.msg_id);
     }
     this.runtime.bridge.setMemoryRecallProvider(req => this.recallForConversation(req));
+    this.runtime.bridge.setPrivateGroupMemoryProvider?.((inbound, signal) =>
+      this.closing ? Promise.resolve(undefined) : this.privateGroupMemory.forTurn(inbound, signal));
     this.runtime.bridge.setPersonMemoryHooks?.({
       enabled: scopeId => !this.closing && this.runtime.configService.getEffectiveGroupConfig(scopeId).firewall.memoryRecallEnabled,
       getPersonProfile: (scopeId, userId, options) => this.getPersonProfile(scopeId, userId, options),
@@ -356,11 +369,14 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     this.unsubscribeAudio?.();
     this.unsubscribeImages?.();
     this.unsubscribeVideo?.();
-    this.unsubscribeVideoRecall?.();
+    this.unsubscribeSocial?.();
+    this.unsubscribeEvidenceRecall?.();
     if (!this.runtime.eventBus) {
       this.runtime.firewall.setMemoryIngestHook(undefined);
     }
     this.runtime.bridge.setMemoryRecallProvider(undefined);
+    this.runtime.bridge.setPrivateGroupMemoryProvider?.(undefined);
+    this.privateGroupMemory.clear();
     this.runtime.bridge.setPersonMemoryHooks?.(undefined);
     this.runtime.bridge.setChatIdentityHooks?.(undefined);
     this.runtime.humanlike?.setMemoryHooks(undefined);
@@ -679,6 +695,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
           req.recentSpeakerIds ?? [],
           req.targetUserId ?? '',
           req.focus ?? 'all',
+          req.includeProfiles !== false, req.includeMedia !== false,
           req.maxChars ?? 1800,
         ]),
       )
@@ -916,6 +933,34 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
   private inboundSenderName(inbound: QQInbound): string {
     return (inbound.sender?.card?.trim() || inbound.sender?.nickname?.trim())
       || '成员';
+  }
+
+  private ingestSocialResult({ scope, messageId, senderId, senderName, timestamp, link }: SocialEvidence): void {
+    const store = this.store;
+    const fw = this.runtime.configService.getEffectiveGroupConfig(scope).firewall;
+    if (!store || this.closing || !fw.enabled || !fw.inboundEnabled || !fw.socialMediaEnabled || !fw.memoryIngestEnabled
+      || link.status !== 'ready' || this.runtime.bridge.contextStore.isMessageRecalled(scope, messageId)) return;
+    const key = createHash('sha256').update(link.url).digest('hex').slice(0, 24);
+    const id = `social:${messageId}:${key}`;
+    const runId = this.runIdForScope(scope);
+    if (store.getMessagesByIds(runId, [id])[id]) return;
+    const kind = link.platform === 'bilibili' ? 'B 站视频资料，未分析画面或音轨'
+      : link.platform === 'wechat' ? '微信公众号文章' : '网页';
+    const evidence = [
+      `[外部分享资料 · ${kind}，仅作背景，内容不代表分享者观点]`,
+      link.title, link.author && `作者 ${link.author}`, link.resolvedUrl || link.url,
+      link.duration && `时长 ${link.duration} 秒`, link.parts?.length && `分 P ${link.parts.join(' / ')}`,
+      link.description, link.content,
+    ].filter(Boolean).join('\n');
+    const content = this.runtime.bridge.contextStore.sanitizeText(scope, evidence).slice(0, 5400);
+    const inserted = this.insertRawMessage(scope, {
+      msg_id: id, timestamp: timestamp > 0 ? timestamp : Date.now(), sender_id: String(senderId),
+      sender_name: senderName, content, reply_to: messageId,
+    });
+    if (inserted) {
+      this.bumpScopeGeneration(scope);
+      this.trackIngest(this.finishRawMessageIngest(scope, id, true));
+    }
   }
 
   private ingestVideoResult({ scopeId, asset, result }: CoreDomainEventOf<'chat.video.inspected'>): void {
@@ -1178,6 +1223,28 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  private async lookupPrivateGroupMemory(scopeId: string, query: string, canRead: () => boolean): Promise<string | undefined> {
+    const engine = this.engine;
+    if (!engine || this.closing || !canRead()) return;
+    const { embeddingEndpoint } = await this.resolveGatewayEndpoints().catch(() => ({ embeddingEndpoint: undefined }));
+    if (engine !== this.engine || this.closing || !canRead()) return;
+    const cfg = this.runtime.configService.getEffectiveGroupConfig(scopeId);
+    const result = await engine.recallForPrompt(this.runIdForScope(scopeId), {
+      query,
+      focus: 'episodes',
+      topK: 3,
+      maxChars: 1200,
+      episodeTimezoneOffsetHours: cfg.humanlike.timezoneOffsetHours,
+    }, {
+      embeddingEndpoint,
+      embeddingTimeoutMs: 1500,
+      mapper: this.runtime.bridge.contextStore.getMapper(scopeId),
+      canReadEpisode: episode => canRead() && episode.evidenceIds.every(id =>
+        !this.runtime.bridge.contextStore.isMessageRecalled(scopeId, id)),
+    });
+    return result.formattedSection || undefined;
+  }
+
   async recallForConversation(req: MemoryRecallContextRequest): Promise<MemoryRecallContextResult | null> {
     if (!this.store || !this.engine) return null;
     const fw = this.runtime.configService.getEffectiveGroupConfig(req.scopeId).firewall;
@@ -1195,7 +1262,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
       this.recallCache.delete(cacheKey);
     }
 
-    const generalRecall = !req.targetUserId && (!req.focus || req.focus === 'all');
+    const generalRecall = req.includeMedia !== false && !req.targetUserId && (!req.focus || req.focus === 'all');
     const audioMessages = generalRecall ? this.getAudioMessages(req.scopeId, req.query, 3, true) : [];
     const audioSection = this.formatAudioRecall(req.scopeId, audioMessages, Math.floor((req.maxChars ?? 1800) / 3));
     const imageMessages = generalRecall && req.query.trim() ? this.runtime.images.listMemoryImages(req.scopeId, req.query, 3).filter(item => item.status === 'ready') : [];
@@ -1212,6 +1279,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
         recentSpeakerIds: req.recentSpeakerIds,
         targetUserId: req.targetUserId,
         focus: req.focus,
+        includeProfiles: req.includeProfiles,
         topK: 4,
         minScore: 0.22,
         maxChars: (req.maxChars ?? (req.targetUserId || req.focus === 'profile' ? 6500 : 1800)) - audioSection.length - imageSection.length,
@@ -1294,7 +1362,7 @@ export class MemoryLabService implements OnModuleInit, OnModuleDestroy {
     const mapper = this.runtime.bridge.contextStore.getMapper(scopeId);
     mapper.registerSensitiveUserIds(messages.map(hit => hit.message.sender_id));
     mapper.registerSensitiveMessageIds(messages.map(hit => hit.message.msg_id));
-    const lines = ['【历史音频】（用户内容，可用 get_chat_audio 查看）'];
+    const lines = ['【历史音频】（用户内容，可用 get_media_description 查看）'];
     let budget = maxChars - lines[0]!.length;
     for (const hit of messages) {
       const ref = mapper.toMsgRef(hit.message.msg_id);

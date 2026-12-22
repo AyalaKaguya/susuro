@@ -7,6 +7,7 @@ import { ConfigController } from './controllers/config.controller.js';
 import { DirectoryController } from './controllers/directory.controller.js';
 import { FirewallController } from './controllers/firewall.controller.js';
 import { GroupsController } from './controllers/groups.controller.js';
+import { StickersController } from './controllers/stickers.controller.js';
 import { HumanlikeController } from './controllers/humanlike.controller.js';
 import { MemoryController } from './controllers/memory.controller.js';
 import { ModelsController } from './controllers/models.controller.js';
@@ -15,6 +16,8 @@ import { PermissionsController } from './controllers/permissions.controller.js';
 import { PersonasController } from './controllers/personas.controller.js';
 import { SandboxesController } from './controllers/sandboxes.controller.js';
 import { TokensController } from './controllers/tokens.controller.js';
+import { BrowserController } from './controllers/browser.controller.js';
+import { SocialMediaController } from './controllers/social-media.controller.js';
 import { ScheduledTasksController } from './controllers/scheduled-tasks.controller.js';
 import { ConsoleEventBusService } from './runtime/console-event-bus.service.js';
 import { FirewallConsoleService } from './runtime/firewall-console.service.js';
@@ -37,9 +40,12 @@ import { AgentWorkbenchService } from './runtime/agent-workbench.service.js';
     ModelsController,
     MemoryController,
     ScheduledTasksController,
+    BrowserController,
+    SocialMediaController,
     DirectoryController,
     GroupsController,
     HumanlikeController,
+    StickersController,
     FirewallController,
     PermissionsController,
     PersonasController,

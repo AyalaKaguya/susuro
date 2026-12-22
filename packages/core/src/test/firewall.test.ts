@@ -431,7 +431,7 @@ outbound_allowed_time_windows = ["23:59-23:59"]
     const notAllowed = fw.inspectInbound(makeInbound({ groupId: '888888', ts: now }), now);
     assert.equal(notAllowed.allowed, false);
     assert.equal(notAllowed.stageId, 'admission');
-    assert.equal(notAllowed.stages?.length, 9);
+    assert.equal(notAllowed.stages?.length, 10);
     assert.equal(notAllowed.stages?.at(-1)?.status, 'not_reached');
 
     const privDenied = fw.inspectInbound(makeInbound({ groupId: 'private:100000004', ts: now }), now);

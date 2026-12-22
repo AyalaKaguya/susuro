@@ -390,7 +390,7 @@ export function MemoryHeaderBar({
                     nativeButton={false}
                   >
                     <ShieldCheck className="size-3.5 text-primary" aria-hidden="true" />
-                    防火墙 08 记忆策略
+                    防火墙 09 记忆策略
                   </Button>
                   <Button
                     type="button"

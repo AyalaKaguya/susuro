@@ -135,9 +135,11 @@ export interface MemoryPromptRecallInput {
   readonly recentSpeakerIds?: readonly string[];
   readonly targetUserId?: string;
   readonly focus?: MemoryRecallFocus;
+  readonly includeProfiles?: boolean;
   readonly topK?: number;
   readonly minScore?: number;
   readonly maxChars?: number;
+  readonly episodeTimezoneOffsetHours?: number;
 }
 
 export interface MemoryPromptRecallResult {
@@ -1530,6 +1532,7 @@ export class MemoryConsolidationEngine {
       readonly embeddingAdapter?: MemoryEmbeddingAdapter;
       readonly embeddingTimeoutMs?: number;
       readonly mapper?: OpaqueIdMapper;
+      readonly canReadEpisode?: (episode: MemoryEpisodeRecord) => boolean;
     },
   ): Promise<MemoryPromptRecallResult> {
     const started = Date.now();
@@ -1540,7 +1543,7 @@ export class MemoryConsolidationEngine {
       return { formattedSection: '', hitCount: 0, degraded: false, mode: 'empty', durationMs: 0 };
     }
 
-    const showProfiles = focus === 'all' || focus === 'profile';
+    const showProfiles = input.includeProfiles !== false && (focus === 'all' || focus === 'profile');
     const showEpisodes = focus === 'all' || focus === 'episodes';
     const showGraph = focus === 'all' || focus === 'graph';
     const topK = Math.max(1, Math.min(8, Math.floor(input.topK ?? 4)));
@@ -1638,7 +1641,7 @@ export class MemoryConsolidationEngine {
       episodeHits = vecEp
         .map((hit): MemoryVectorEpisodeHit | null => {
           const episode = epMap.get(hit.itemId);
-          if (!episode) return null;
+          if (!episode || options?.canReadEpisode?.(episode) === false) return null;
           const evSet = new Set(episode.evidenceIds);
           const linkedEntities = allEntities.filter(ent => ent.evidenceIds.some(id => evSet.has(id))).slice(0, 4);
           return { score: Number(hit.score.toFixed(4)), episode, linkedEntities };
@@ -1651,6 +1654,7 @@ export class MemoryConsolidationEngine {
       if (terms.length > 0) {
         const allEpisodes = this.store.queryEpisodesOnly(runId);
         episodeHits = allEpisodes
+          .filter(episode => options?.canReadEpisode?.(episode) !== false)
           .map(episode => {
             const haystack = `${episode.title} ${episode.summary} ${episode.participants.join(' ')}`;
             const lexScore = scoreTextLexically(haystack, terms);
@@ -1770,9 +1774,12 @@ export class MemoryConsolidationEngine {
     hitCount += append('群内黑话与梗：', slang.map(s => `- 「${s.term}」：${s.meaning}`));
     hitCount += append(
       '相关历史情景：',
-      episodeHits.map(h =>
-        `- ${h.episode.title}（${h.episode.participants.join('、') || '群聊'}）：${h.episode.summary}`,
-      ),
+      episodeHits.map(({ episode }) => {
+        const offset = input.episodeTimezoneOffsetHours;
+        const date = offset === undefined ? undefined : new Date(episode.startTs + offset * 3_600_000);
+        const time = date && Number.isFinite(date.getTime()) ? `${date.toISOString().slice(0, 16).replace('T', ' ')} ` : '';
+        return `- ${time}${episode.title}（${episode.participants.join('、') || '群聊'}）：${episode.summary}`;
+      }),
     );
 
     const factLines: string[] = [];

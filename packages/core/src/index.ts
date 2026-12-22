@@ -37,7 +37,8 @@ export {
   type DlpAction,
   withAcpModelSettings,
 } from './config.js';
-export { SUSURO_IDENTITY } from './infra/config/schema.js';
+export type { SocialEvidence } from './social/service.js';
+export { SUSURO_IDENTITY, BrowserTomlSchema, type BrowserSettings, SocialMediaTomlSchema, type SocialSettings } from './infra/config/schema.js';
 export { OneBotClient, ONEBOT_GROUP_FILE_LIST_TIMEOUT_MS } from './onebot/client.js';
 export { GroupFilePageError, GroupFilePageInputError, MAX_GROUP_FILE_PAGE_SIZE } from './onebot/group-files.js';
 export type {
@@ -245,6 +246,7 @@ export {
   type MemoryRecallContextRequest,
   type MemoryRecallContextResult,
   type MemoryRecallProvider,
+  type PrivateGroupMemoryResult,
 } from './bridge/conversation-loop.js';
 export { AcpBridge } from './bridge/bridge.js';
 export type {
@@ -363,3 +365,6 @@ export {
 } from './runtime-factory.js';
 export * from './infra/memory/index.js';
 export * from './infra/humanlike/index.js';
+
+export { TOOL_GROUPS, TOOL_GROUP_IDS, canUseGroup, roleToolGroups, type ToolGroup, type ToolGroupFlags } from './infra/permission/tool-groups.js';
+export type { StickerHooks, StickerRef } from './bridge/stickers.js';

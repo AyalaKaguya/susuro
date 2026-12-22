@@ -1,5 +1,5 @@
 import { Injectable, ServiceUnavailableException, type OnModuleDestroy } from '@nestjs/common';
-import { Observable, Subject, concat, finalize, from, map, merge, share, timer } from 'rxjs';
+import { Observable, Subject, concat, endWith, finalize, from, ignoreElements, map, merge, share, takeUntil, timer } from 'rxjs';
 import type { QQInbound } from '@susuro/core';
 import type { ConsoleStreamEvent } from '@susuro/contracts';
 
@@ -48,6 +48,8 @@ export class ConsoleEventBusService implements OnModuleDestroy {
         type: 'heartbeat',
         data: { ts: new Date().toISOString(), onebotState: this.onebotState },
       })),
+      // A pending SSE heartbeat must finish along with the event stream on shutdown.
+      takeUntil(this.eventSubject.pipe(ignoreElements(), endWith(true))),
       share(),
     );
   }

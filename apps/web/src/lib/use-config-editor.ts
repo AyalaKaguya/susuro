@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ConfigApiResponse } from '@susuro/contracts';
+import { ACP_SESSION_REASONING_EFFORTS, type ConfigApiResponse } from '@susuro/contracts';
 import { apiFetch } from '@/lib/api';
 import { getApiCacheScope, setCachedApiData } from '@/lib/api-cache';
 import { useConnectionState } from '@/lib/connection';
@@ -23,14 +23,8 @@ export const SANDBOX_LEVEL_OPTS = [
   { value: 'exec-sandboxed', label: 'exec-sandboxed' },
 ] as const;
 
-export const REASONING_OPTS = [
-  { value: 'low', label: 'low' },
-  { value: 'medium', label: 'medium' },
-  { value: 'high', label: 'high' },
-  { value: 'xhigh', label: 'xhigh' },
-  { value: 'ultra', label: 'ultra' },
-  { value: 'inherit', label: 'inherit' },
-] as const;
+export const REASONING_OPTS = [...ACP_SESSION_REASONING_EFFORTS, 'inherit' as const]
+  .map(value => ({ value, label: value }));
 
 export function asObj(value: unknown): PlainRecord {
   return value && typeof value === 'object' && !Array.isArray(value)

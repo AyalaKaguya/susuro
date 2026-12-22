@@ -1,3 +1,5 @@
+import type { RepeatRun } from '../infra/humanlike/chat-triggers.js';
+import { canUseGroup } from '../infra/permission/tool-groups.js';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { AcpDriver, AcpPromptCallbacks, AcpPromptImage, AcpPromptResult, AcpSessionCreateOptions, AcpToolCallInfo } from '../acp/client.js';
@@ -19,7 +21,7 @@ import type { ScheduledTaskWake, ScheduledTaskWakeResult } from './scheduled-tas
 import { resolveGroupPromptMentions } from './reply-format.js';
 import type { MemoryRecallFocus } from '../infra/memory/people.js';
 import type { EffortLevel, StyleClusterId } from '../infra/humanlike/types.js';
-import { hasShellTool, hasSubagentTool } from '../acp/codex-home.js';
+import { hasShellTool } from '../acp/codex-home.js';
 import type { ChatVideoHooks } from './video.js';
 
 export type ReplySender = (
@@ -37,6 +39,8 @@ export interface MemoryRecallContextRequest {
   readonly recentSpeakerIds?: readonly string[];
   readonly targetUserId?: string;
   readonly focus?: MemoryRecallFocus;
+  readonly includeProfiles?: boolean;
+  readonly includeMedia?: boolean;
   readonly maxChars?: number;
 }
 
@@ -50,6 +54,14 @@ export interface MemoryRecallContextResult {
 export type MemoryRecallProvider = (
   req: MemoryRecallContextRequest,
 ) => Promise<MemoryRecallContextResult | null | undefined>;
+
+export type PrivateGroupMemoryResult =
+  | { readonly kind: 'notice'; readonly text: string; readonly onSent?: () => void }
+  | { readonly kind: 'memory'; readonly groupLabel: string; readonly section: string; readonly canRead: () => boolean };
+
+export type PrivateGroupMemoryProvider = (
+  inbound: QQInbound, signal: AbortSignal,
+) => Promise<PrivateGroupMemoryResult | undefined>;
 
 export interface LoopTrackedSessionInfo {
   readonly sessionId: string;
@@ -99,15 +111,17 @@ export interface LoopInfraHooks {
     generate(actor: ActorIdentity, request: ImageGenerationRequest, signal: AbortSignal): Promise<string>;
   };
   readonly recallMemory?: MemoryRecallProvider;
+  readonly recallPrivateGroupMemory?: PrivateGroupMemoryProvider;
   readonly memoryRecallTimeoutMs?: number;
   readonly getEffectiveConfig?: (scopeId: string) => EffectiveGroupConfig;
   readonly getSystemPrompt?: () => string;
   readonly getSessionModelOverrides?: (scopeId: string) => Partial<Pick<AcpConfig, 'model' | 'reasoningEffort'>> | undefined;
-  readonly setPendingReaction?: (scopeId: string, messageId: string, active: boolean) => Promise<void>;
+  readonly setPendingReaction?: (scopeId: string, messageId: string, active: boolean, actor?: ActorIdentity) => Promise<void>;
   readonly onSessionTracked?: (info: LoopTrackedSessionInfo) => void;
 }
 
 export interface InboundTurnMeta {
+  readonly repeatBreak?: RepeatRun;
   readonly allowSilentSkip?: boolean;
   readonly nameMention?: boolean;
   readonly wakeWord?: WakeWordMatch;
@@ -145,6 +159,7 @@ interface PrimarySessionState {
   readonly configuredPrompt: string;
   readonly persona?: string;
   toolCatalogKey?: string;
+  agentsEnabled: boolean;
   boundRole?: RoleName;
   turnCount: number;
   lastUsedAt: number;
@@ -184,6 +199,7 @@ type QueueItem =
       onFirstDelivery?: () => void;
       nameMention?: boolean;
       wakeWord?: WakeWordMatch;
+      canReadPrivateGroupMemory?: () => boolean;
       reactedMessageId?: string;
       toolCalls: readonly AcpToolCallInfo[];
       result?: AcpPromptResult;
@@ -196,12 +212,12 @@ function isSilentReply(text: string): boolean {
 }
 
 function isOutboundDeliveryTool(title: string): boolean {
-  return /\b(?:send_message|send_voice_reply|send_forward_bundle|send_file)\b/iu.test(title);
+  return /\b(?:send_message|send_voice_reply|send_forward_bundle|send_file|send_sticker|poke_member|react_to_message)\b/iu.test(title);
 }
 
 function hasAdminShellGrant(permissions: EffectivePermissions | undefined): boolean {
   return Boolean(permissions && !permissions.isBlocked && permissions.canTrigger
-    && permissions.role === 'admin' && permissions.sandboxLevel === 'exec-sandboxed'
+    && permissions.toolGroups.codex_shell && permissions.role === 'admin' && permissions.sandboxLevel === 'exec-sandboxed'
     && hasShellTool(permissions.allowedTools));
 }
 
@@ -221,7 +237,7 @@ function turnInstructions(
   // Codex suppresses identical additionalContext entries. Each turn needs a fresh boundary.
   return [
     `[本轮权限 #${sequence}] 高权限对话：${admin ? '是' : '否'}。角色：${permissions?.role ?? '普通用户'}。仅本轮有效。`,
-    admin && permissions.chatCapabilities.adminActions
+    admin && (permissions.toolGroups.admin || permissions.toolGroups.admin_tasks)
       ? '本轮允许使用已开放的管理员工具，具体以工具实际授权为准。'
       : '本轮禁止管理员操作，不得沿用历史授权或代其他成员执行请求。',
     shell ? '本轮已授权原生命令 exec_command，操作前核对意图和参数。' : '本轮禁止原生命令及宿主机访问。',
@@ -236,6 +252,7 @@ function turnInstructions(
  * agent for seamless continuation without blocking other conversations or new messages.
  */
 const MAX_QUEUE_DEPTH = 32;
+const MAX_RECENT_GROUP_TRIGGERS = 512;
 const MAX_IMAGE_GENERATION_ROUNDS = 3;
 
 export class ConversationLoop {
@@ -246,6 +263,7 @@ export class ConversationLoop {
   private readonly activeTurnSessions = new Set<string>();
   private readonly backgroundPromises = new Set<Promise<void>>();
   private readonly sessionMcpTokens = new Map<string, string>();
+  private readonly groupTriggers = new Map<string, number>();
   private readonly lifetime = new AbortController();
   private imageWork?: Promise<void>;
   private primarySession: PrimarySessionState | undefined;
@@ -254,6 +272,7 @@ export class ConversationLoop {
   private historyHydrated = false;
   private taskSeq = 0;
   private foregroundTurnSeq = 0;
+  private groupTriggerSeq = 0;
   private instructionSeq = 0;
   private idleDrainResolvers: Array<() => void> = [];
 
@@ -340,11 +359,14 @@ export class ConversationLoop {
     this.context.resetPrimaryCursor();
     if (!expired) return false;
     await this.closeAcpSession(expired.sessionId);
+    this.kickPump();
     return true;
   }
 
   enqueueInbound(inbound: QQInbound, meta: InboundTurnMeta = {}): void {
     if (this.stopped) return;
+    const groupMessageId = inbound.kind === 'message' && !this.scopeId.startsWith('private:') ? inbound.messageId : undefined;
+    if (groupMessageId && this.groupTriggers.has(groupMessageId)) return;
     const displayName = meta.actor?.displayName
       ?? this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId, this.infra.mapper?.toUserRef(inbound.userId));
     if (!meta.alreadyRecorded) this.context.appendUser(inbound, displayName);
@@ -359,8 +381,35 @@ export class ConversationLoop {
         if (oldestInbound >= 0) this.queue.splice(oldestInbound, 1);
       }
     }
+    // Reserve the target before the pump runs. A running turn can already see
+    // the new message through live search before the queued turn starts.
+    if (groupMessageId) {
+      this.groupTriggers.set(groupMessageId, ++this.groupTriggerSeq);
+      if (this.groupTriggers.size > MAX_RECENT_GROUP_TRIGGERS) {
+        this.groupTriggers.delete(this.groupTriggers.keys().next().value!);
+      }
+    }
     this.queue.push({ kind: 'inbound', inbound, meta });
     this.kickPump();
+  }
+
+  private groupReplyTarget(inbound: QQInbound, focused: boolean): ((quotedId?: string) => string | undefined) | undefined {
+    const triggerId = inbound.messageId;
+    if (!triggerId || inbound.kind !== 'message' || this.scopeId.startsWith('private:')) return;
+    const triggerSeq = this.groupTriggers.get(triggerId) ?? 0;
+    return quotedId => {
+      if (quotedId && quotedId !== triggerId && (
+        focused
+        || (this.groupTriggers.get(quotedId) ?? 0) > triggerSeq
+        || [...this.activeTasks.values()].some(task => task.triggerInbound.messageId === quotedId)
+        || this.queue.some(item => item.kind === 'inbound' && item.inbound.messageId === quotedId
+          || item.kind === 'async_completed' && item.triggerInbound.messageId === quotedId)
+      )) {
+        const target = this.infra.mapper?.toMsgRef(triggerId) ?? '本轮触发消息';
+        throw new Error(`本轮请只处理 ${target}。如需回复，请引用该消息或省略 reply_to_msg_ref。`);
+      }
+      return quotedId ?? (focused || this.groupTriggerSeq > triggerSeq || this.activeTasks.size > 0 ? triggerId : undefined);
+    };
   }
 
   enqueueScheduledTask(event: ScheduledTaskWake, actor: ActorIdentity, canRun: () => boolean): Promise<ScheduledTaskWakeResult> {
@@ -397,6 +446,7 @@ export class ConversationLoop {
       if (item.kind === 'scheduled') item.complete('unavailable');
     }
     this.queue.length = 0;
+    if (!this.pumping) this.notifyPumpIdle();
     const primary = this.primarySession;
     this.primarySession = undefined;
     if (primary) {
@@ -411,15 +461,26 @@ export class ConversationLoop {
   }
 
   private kickPump(): void {
-    if (this.pumping || this.stopped) return;
+    if (this.pumping || this.stopped || !this.queue.length) return;
     this.pumping = true;
     void this.pumpLoop();
+  }
+
+  private notifyPumpIdle(): void {
+    for (const resolve of this.idleDrainResolvers.splice(0)) resolve();
   }
 
   private async pumpLoop(): Promise<void> {
     try {
       while (!this.stopped && this.queue.length > 0) {
-        const item = this.queue.shift()!;
+        // A detached turn can still own the primary thread. Wait for it before image
+        // previews and repeat-break turns, without holding up unrelated messages.
+        const index = this.primarySession?.busy
+          ? this.queue.findIndex(item => !(item.kind === 'async_completed' && item.imageGeneration)
+            && !(item.kind === 'inbound' && item.meta.repeatBreak))
+          : 0;
+        if (index < 0) break;
+        const item = this.queue.splice(index, 1)[0]!;
         try {
           if (item.kind === 'inbound') {
             await this.handleInboundTurn(item.inbound, item.meta);
@@ -437,12 +498,8 @@ export class ConversationLoop {
       }
     } finally {
       this.pumping = false;
-      if (!this.stopped && this.queue.length > 0) {
-        this.kickPump();
-      } else {
-        const resolvers = this.idleDrainResolvers.splice(0);
-        for (const resolve of resolvers) resolve();
-      }
+      // A queue containing only primary-thread continuations is woken by releaseChatSession.
+      if (this.stopped || !this.queue.length) this.notifyPumpIdle();
     }
   }
 
@@ -723,20 +780,25 @@ export class ConversationLoop {
     }
   }
 
-  private async ensurePrimarySession(actor?: ActorIdentity): Promise<PrimarySessionState> {
+  private async ensurePrimarySession(actor: ActorIdentity | undefined, purpose: 'chat' | 'image'): Promise<PrimarySessionState> {
     await this.acp.waitForReload?.();
     const now = Date.now();
     const modelOptions = this.sessionModelOptions();
     const configuredPrompt = this.infra.getSystemPrompt?.() ?? this.config.systemPrompt;
     const persona = this.infra.getEffectiveConfig?.(this.scopeId).persona;
     const current = this.primarySession;
+    // Codex can retain collaboration tools across thread/resume. On revocation
+    // open a fresh thread and repopulate its recent chat snapshot.
+    const agentsEnabled = Boolean(actor && this.infra.permission?.resolvePermissions(actor).toolGroups.codex_agents);
     if (current && (
+      (current.agentsEnabled && !agentsEnabled) ||
       this.acp.hasSession?.(current.sessionId) === false ||
       current.modelOptions.model !== modelOptions.model ||
       current.modelOptions.reasoningEffort !== modelOptions.reasoningEffort ||
       current.configuredPrompt !== configuredPrompt || current.persona !== persona ||
-      now - current.lastUsedAt > this.sessionIdleMs() ||
-      current.turnCount >= this.config.sessionMaxTurns
+      // Finish the current image request before rotating for age or turn count.
+      (purpose === 'chat' && (now - current.lastUsedAt > this.sessionIdleMs() ||
+        current.turnCount >= this.config.sessionMaxTurns))
     )) {
       this.primarySession = undefined;
       this.context.resetPrimaryCursor();
@@ -748,6 +810,7 @@ export class ConversationLoop {
       this.context.resetPrimaryCursor();
       this.primarySession = {
         ...handle,
+        agentsEnabled,
         modelOptions,
         configuredPrompt,
         persona,
@@ -757,20 +820,21 @@ export class ConversationLoop {
       };
     } else {
       await this.refreshChatTools(this.primarySession, actor);
+      this.primarySession.agentsEnabled = agentsEnabled;
     }
     return this.primarySession;
   }
 
-  private async acquireSessionForTurn(actor?: ActorIdentity, isolated = false): Promise<{
+  private async acquireSessionForTurn(actor: ActorIdentity | undefined, route: 'chat' | 'isolated' | 'image'): Promise<{
     sessionId: string;
     isPrimary: boolean;
     isNewSession: boolean;
   }> {
-    if (isolated || this.primarySession?.busy) {
+    if (route === 'isolated' || (route === 'chat' && this.primarySession?.busy)) {
       const ephemeral = await this.createScopedSession(actor, 'ephemeral');
       return { sessionId: ephemeral.sessionId, isPrimary: false, isNewSession: true };
     }
-    const primary = await this.ensurePrimarySession(actor);
+    const primary = await this.ensurePrimarySession(actor, route);
     return { sessionId: primary.sessionId, isPrimary: true, isNewSession: primary.turnCount === 0 };
   }
 
@@ -778,11 +842,17 @@ export class ConversationLoop {
     inbound: QQInbound,
     speakerLabel: string | undefined,
     effectiveGroup: EffectiveGroupConfig | undefined,
+    permissions?: EffectivePermissions,
+    focused = false,
   ): Promise<string | undefined> {
+    if (permissions && !canUseGroup(permissions, 'memory')) return undefined;
     if (!this.infra.recallMemory) return undefined;
     if (effectiveGroup && !effectiveGroup.firewall.memoryRecallEnabled) return undefined;
 
-    const { query, recentSpeakers, recentSpeakerIds } = this.context.buildMemoryRecallQuery(inbound, { speakerLabel });
+    const { query, recentSpeakers, recentSpeakerIds } = this.context.buildMemoryRecallQuery(inbound, {
+      speakerLabel,
+      recentLimit: focused ? 0 : undefined,
+    });
     if (!query) return undefined;
 
     const timeoutMs = this.infra.memoryRecallTimeoutMs ?? 2000;
@@ -803,6 +873,8 @@ export class ConversationLoop {
           senderId: String(inbound.userId),
           recentSpeakers,
           recentSpeakerIds,
+          includeProfiles: permissions?.toolGroups.profiles,
+          includeMedia: permissions?.toolGroups.media,
           maxChars: 1800,
         }),
         timeoutPromise,
@@ -856,25 +928,45 @@ export class ConversationLoop {
       displayName: this.infra.awareness?.roster.getDisplayLabel(this.scopeId, inbound.userId, this.infra.mapper?.toUserRef(inbound.userId)),
     };
 
-    const attachedImages = this.infra.contextStore
+    const permissions = this.infra.permission?.resolvePermissions(actor);
+    if (meta.repeatBreak && (this.isSourceRecalled(inbound)
+        || (permissions && (!permissions.canProactiveTarget || !canUseGroup(permissions, 'reply')))
+        || this.infra.getEffectiveConfig?.(this.scopeId).readOnly)) return;
+    const isGroupScope = !this.scopeId.startsWith('private:');
+    const groupMemory = !isGroupScope && inbound.kind === 'message' && canUseGroup(permissions, 'memory')
+      && !this.isSourceRecalled(inbound)
+      ? await this.infra.recallPrivateGroupMemory?.(inbound, this.lifetime.signal)
+      : undefined;
+    if (this.stopped) return;
+    if (groupMemory?.kind === 'notice') {
+      if (canUseGroup(this.infra.permission?.resolvePermissions(actor), 'reply') && !this.isSourceRecalled(inbound)) {
+        await this.deliverReply(groupMemory.text, inbound.messageId, inbound.userId, true, groupMemory.onSent);
+      }
+      return;
+    }
+    const allowAssets = !permissions || canUseGroup(permissions, 'chat_assets');
+    const allowMedia = !permissions || canUseGroup(permissions, 'media');
+    const attachedImages = this.infra.contextStore && allowAssets
       ? await this.infra.contextStore.collectPromptImages(this.scopeId, {
           inboundAssetRefs: meta.assetRefs,
           replyToMsgId: inbound.replyToMsgId,
           maxImages: 4,
         })
       : [];
-    const isGroupScope = !this.scopeId.startsWith('private:');
     const prevLastUsedAt = this.primarySession?.lastUsedAt;
-    const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(actor, Boolean(meta.wakeWord?.persona));
-    const awarenessSnapshot = this.infra.awareness?.buildSnapshot(this.scopeId, inbound);
+    const { sessionId, isPrimary, isNewSession } = await this.acquireSessionForTurn(actor, groupMemory || meta.wakeWord?.persona ? 'isolated' : 'chat');
+    const focusedReply = isGroupScope && !isPrimary && inbound.kind === 'message';
+    const resolveReplyTarget = this.groupReplyTarget(inbound, focusedReply);
+    const recentMessageIds = focusedReply ? [] : this.context.recentMessageIds();
+    const awarenessSnapshot = focusedReply ? undefined : this.infra.awareness?.buildSnapshot(this.scopeId, inbound);
     const effectiveGroup = this.infra.getEffectiveConfig?.(this.scopeId);
-    const audioHooks = this.infra.getAudioHooks?.();
+    const audioHooks = allowMedia && this.infra.getAudioHooks?.();
     const mapper = this.infra.contextStore?.getMapper(this.scopeId) ?? this.infra.mapper;
     mapper?.registerSensitiveMessageIds(awarenessSnapshot?.replyChain.map(entry => entry.messageId) ?? []);
     const audioSections = () => {
       if (!audioHooks || !mapper) return [];
       const sections = [];
-      const candidates = new Map(this.context.recentMessageIds().map(id => [id, 'recent']));
+      const candidates = new Map(recentMessageIds.map(id => [id, 'recent']));
       if (inbound.replyToMsgId) candidates.set(inbound.replyToMsgId, 'quoted');
       if (inbound.messageId) candidates.set(inbound.messageId, 'current');
       let remainingChars = 2400;
@@ -894,12 +986,15 @@ export class ConversationLoop {
       }
       return sections;
     };
+    const social = canUseGroup(permissions, 'social') ? this.infra.contextStore?.social : undefined;
+    const socialReady = social?.waitForCurrent(this.scopeId, [inbound.messageId, inbound.replyToMsgId], 750);
     const currentTranscript = audioSections().find(section => section.source === 'current')?.audio
       .map(item => item.transcript).filter(Boolean).join('\n');
     const recallInput = currentTranscript && !meta.spokenTrigger
       ? { ...inbound, directText: [inbound.directText, currentTranscript].filter(Boolean).join('\n') }
       : inbound;
-    const recalledMemory = await this.resolveMemorySection(recallInput, actor.displayName, effectiveGroup);
+    const recalledMemory = groupMemory ? undefined
+      : await this.resolveMemorySection(recallInput, actor.displayName, effectiveGroup, permissions, focusedReply);
     const memorySection = isPrimary && !isNewSession && recalledMemory && this.primarySession?.lastMemorySection === recalledMemory
       ? undefined
       : recalledMemory;
@@ -914,9 +1009,9 @@ export class ConversationLoop {
         })
       : undefined;
 
-    const permissions = this.infra.permission?.resolvePermissions(actor);
-    const videoRefs = this.infra.getVideoHooks?.()?.enabled() && permissions?.chatCapabilities.memoryAccess && permissions.sandboxLevel !== 'none'
-      ? [...new Set([inbound.messageId, inbound.replyToMsgId, ...this.context.recentMessageIds()])]
+    await socialReady;
+    const videoRefs = this.infra.getVideoHooks?.()?.enabled() && allowAssets && permissions?.toolGroups.video && permissions.sandboxLevel !== 'none'
+      ? [...new Set([inbound.messageId, inbound.replyToMsgId, ...recentMessageIds])]
         .filter((id): id is string => Boolean(id))
         .flatMap(id => this.infra.contextStore?.getVideoRefs(this.scopeId, id).map(asset_ref => ({
           asset_ref,
@@ -927,25 +1022,47 @@ export class ConversationLoop {
 
     const { prompt, maxSeqIncluded } = this.context.formatInboundPrompt(inbound, {
       fullSnapshot: isNewSession || !isPrimary,
-      activeTaskIds: [...this.activeTasks.keys()],
+      focusedReply,
+      activeTaskIds: focusedReply ? undefined : [...this.activeTasks.keys()],
       awarenessSection: awarenessSnapshot?.formattedSection,
       memorySection,
+      privateGroupMemory: groupMemory,
       groupPrompt: resolvedGroupPrompt?.text,
+      repeatBreak: meta.repeatBreak && ![...meta.repeatBreak.ids].some(id => this.infra.contextStore?.isMessageRecalled(this.scopeId, id))
+        ? meta.repeatBreak : undefined,
       groupPromptHasMemberRefs: Boolean(resolvedGroupPrompt && resolvedGroupPrompt.resolvedMentions.length > 0),
       speakerLabel: actor.displayName,
       allowSilentSkip: meta.allowSilentSkip,
       nameMention: meta.nameMention,
       wakeWord: meta.wakeWord,
       riskNote: meta.riskNote,
-      assetRefs: meta.assetRefs,
+      assetRefs: allowAssets ? meta.assetRefs : undefined,
       videoRefs,
-      delegateVideo: hasSubagentTool(permissions?.allowedTools ?? []),
+      delegateVideo: canUseGroup(permissions, 'codex_agents'),
       attachedImageRefs: attachedImages.map(img => img.assetRef),
       audioContext: audioSections(),
+      socialContext: (() => {
+        if (!mapper || !social?.enabled(this.scopeId)) return [];
+        const ids = new Set([inbound.messageId, inbound.replyToMsgId, ...recentMessageIds]);
+        let remaining = 3200;
+        return [...ids].flatMap(id => {
+          if (!id || this.infra.contextStore?.isMessageRecalled(this.scopeId, id)) return [];
+          return social.list(this.scopeId, id, 4).map(link => {
+            const excerpt = link.content?.slice(0, Math.min(remaining, id === inbound.messageId || id === inbound.replyToMsgId ? 1600 : 400));
+            remaining -= excerpt?.length ?? 0;
+            return {
+              msg_ref: mapper.toMsgRef(id), link_ref: link.linkRef, platform: link.platform,
+              title: link.title, url: link.resolvedUrl ?? link.url, status: link.status,
+              author: link.author, description: link.description?.slice(0, 300), reason: link.reason,
+              duration_sec: link.duration, parts: link.parts?.slice(0, 4), excerpt: excerpt || undefined,
+            };
+          });
+        }).slice(0, 5);
+      })(),
       imageContext: (() => {
         const hooks = this.infra.getImageHooks?.();
-        if (!hooks || !mapper) return [];
-        const ids = new Set([...this.context.recentMessageIds(), ...(inbound.replyToMsgId ? [inbound.replyToMsgId] : []), ...(inbound.messageId ? [inbound.messageId] : [])]);
+        if (!allowMedia || !hooks || !mapper) return [];
+        const ids = new Set([...recentMessageIds, ...(inbound.replyToMsgId ? [inbound.replyToMsgId] : []), ...(inbound.messageId ? [inbound.messageId] : [])]);
         return [...ids].reverse().flatMap(id => {
           if (this.infra.contextStore?.isMessageRecalled(this.scopeId, id)) return [];
           const result = hooks.get(this.scopeId, id);
@@ -963,7 +1080,7 @@ export class ConversationLoop {
             botName: meta.humanlikeContext.botName,
             stateFacts: meta.humanlikeContext.stateFacts,
             effort: meta.humanlikeContext.effort,
-            fewShotSection: (
+            fewShotSection: !focusedReply && (
               isNewSession || !isPrimary || this.primarySession?.lastStyleClusterId !== meta.humanlikeContext.styleId
             )
               ? meta.humanlikeContext.fewShotSection
@@ -994,7 +1111,9 @@ export class ConversationLoop {
       triggerInbound: inbound,
       actor,
       allowSilentSkip: Boolean(meta.allowSilentSkip),
+      resolveReplyTarget,
       onFirstDelivery: meta.onFirstDelivery,
+      canReadPrivateGroupMemory: groupMemory?.canRead,
       nameMention: meta.nameMention,
       wakeWord: meta.wakeWord,
     });
@@ -1003,7 +1122,11 @@ export class ConversationLoop {
   private async promptChatTurn(
     sessionId: string,
     text: string,
-    turn: Parameters<ChatMcpServer['beginTurn']>[1] & { signal: AbortSignal; generatedImagePreview?: boolean },
+    turn: Parameters<ChatMcpServer['beginTurn']>[1] & {
+      signal: AbortSignal;
+      generatedImagePreview?: boolean;
+      canReadPrivateGroupMemory?: () => boolean;
+    },
     callbacks?: AcpPromptCallbacks,
     images?: readonly AcpPromptImage[],
   ): Promise<AcpPromptResult> {
@@ -1035,14 +1158,24 @@ export class ConversationLoop {
       }
       turn.signal.throwIfAborted();
       if (this.stopped) throw new Error('Conversation loop stopped.');
+      if (turn.canReadPrivateGroupMemory?.() === false) throw new Error('已失去群记忆召回权限。');
       if (primary) primary.boundRole = permissions?.role;
       this.infra.chatMcp?.beginTurn(token, turn);
       this.acp.setSessionActor?.(sessionId, turn.actor);
-      const instructions = turnInstructions(++this.instructionSeq, permissions, shell, Boolean(turn.queueImage));
+      const interaction = this.infra.chatMcp?.interactionContext(token);
+      const instructions = [
+        turnInstructions(++this.instructionSeq, permissions, shell, Boolean(turn.queueImage)),
+        ...(turn.resolveReplyTarget ? [
+          '本轮只处理触发消息提出的请求。引用、近期聊天和检索结果用于理解该请求。群里出现其他独立问题时交给各自的轮次。本轮答完后直接结束。',
+        ] : []),
+        ...(interaction?.hints ?? []),
+      ].join('\n');
+      // Model-derived labels stay in the user context, not in trusted developer instructions.
+      const prompt = interaction?.slots ? interaction.slots + '\n\n' + text : text;
       // Codex retains some user messages across compaction. Keep the reminder in developer context.
       const includeReview = turn.generatedImagePreview
         && primary?.imageReviewContext !== (this.acp.getSessionCompactionCount?.(sessionId) ?? 0);
-      const result = await this.acp.promptSession(sessionId, text, {
+      const result = await this.acp.promptSession(sessionId, prompt, {
         ...callbacks,
         turnInstructions: includeReview ? instructions + '\n\n' + GENERATED_IMAGE_REVIEW : instructions,
       }, turn.signal, images);
@@ -1079,10 +1212,11 @@ export class ConversationLoop {
       this.primarySession = undefined;
       this.context.resetPrimaryCursor();
       await this.closeAcpSession(sessionId);
-      return;
+    } else {
+      primary.busy = false;
+      primary.lastUsedAt = Date.now();
     }
-    primary.busy = false;
-    primary.lastUsedAt = Date.now();
+    this.kickPump();
   }
 
   private async runPromptWithAutoAsync(params: {
@@ -1093,7 +1227,9 @@ export class ConversationLoop {
     triggerInbound: QQInbound;
     actor: ActorIdentity;
     allowSilentSkip: boolean;
+    resolveReplyTarget?: (quotedId?: string) => string | undefined;
     onFirstDelivery?: () => void;
+    canReadPrivateGroupMemory?: () => boolean;
     nameMention?: boolean;
     wakeWord?: WakeWordMatch;
   }): Promise<void> {
@@ -1158,7 +1294,7 @@ export class ConversationLoop {
         return;
       }
       reactedMessageId = triggerInbound.messageId;
-      void this.infra.setPendingReaction!(this.scopeId, triggerInbound.messageId, true).catch(() => {});
+      void this.infra.setPendingReaction!(this.scopeId, triggerInbound.messageId, true, actor).catch(() => {});
     };
 
     const clearPendingReaction = async () => {
@@ -1234,6 +1370,8 @@ export class ConversationLoop {
       promptText,
       {
         actor, triggerInbound, onFirstDelivery: notifyFirstDelivery, signal: abortController.signal,
+        canReadPrivateGroupMemory: params.canReadPrivateGroupMemory,
+        resolveReplyTarget: params.resolveReplyTarget,
         queueImage: !allowSilentSkip || nameMention ? this.imageTaskSubmitter(actor, triggerInbound) : undefined,
       },
       {
@@ -1266,6 +1404,7 @@ export class ConversationLoop {
 
         if (detachedTaskId) {
           this.activeTasks.delete(detachedTaskId);
+          if (this.stopped) return;
           const handedOffReaction = reactedMessageId;
           reactedMessageId = undefined;
           this.queue.push({
@@ -1280,6 +1419,7 @@ export class ConversationLoop {
             onFirstDelivery: sentViaMcp === 0 ? notifyFirstDelivery : undefined,
             nameMention,
             wakeWord,
+            canReadPrivateGroupMemory: params.canReadPrivateGroupMemory,
             reactedMessageId: handedOffReaction,
             toolCalls: result.toolCalls.length > 0 ? result.toolCalls : [...toolCalls.values()],
             result,
@@ -1310,6 +1450,7 @@ export class ConversationLoop {
         const errorMessage = error instanceof Error ? error.message : String(error);
         if (detachedTaskId) {
           this.activeTasks.delete(detachedTaskId);
+          if (this.stopped) return;
           const handedOffReaction = reactedMessageId;
           reactedMessageId = undefined;
           this.queue.push({
@@ -1324,6 +1465,7 @@ export class ConversationLoop {
             onFirstDelivery: sentViaMcp === 0 ? notifyFirstDelivery : undefined,
             nameMention,
             wakeWord,
+            canReadPrivateGroupMemory: params.canReadPrivateGroupMemory,
             reactedMessageId: handedOffReaction,
             toolCalls: [...toolCalls.values()],
             errorMessage,
@@ -1399,9 +1541,13 @@ export class ConversationLoop {
     item: Extract<QueueItem, { kind: 'async_completed' }>,
   ): Promise<void> {
     try {
+      if (item.canReadPrivateGroupMemory?.() === false) return;
       if (item.imageGeneration && (!item.actor || !this.infra.imageGeneration?.enabled(item.actor)
         || this.isSourceRecalled(item.triggerInbound))) return;
-      if (this.infra.chatMcp && item.sentViaMcp > 0 && !item.errorMessage) {
+      // generate_image already schedules its own result (including failures). A slow tool
+      // on the submitting turn must not start a second continuation for the same request.
+      if (!item.imageGeneration && this.infra.chatMcp?.hasImageTask(item.triggerInbound)) return;
+      if (this.infra.chatMcp && item.sentViaMcp > 0) {
         return;
       }
 
@@ -1424,17 +1570,23 @@ export class ConversationLoop {
         return;
       }
 
-      const { sessionId, isPrimary } = await this.acquireSessionForTurn(item.actor, Boolean(item.wakeWord?.persona));
-      const primary = isPrimary && this.primarySession?.sessionId === sessionId ? this.primarySession : undefined;
-      const missedSinceDetach = this.context.sinceSeq(
-        item.imageGeneration?.contextSeq ?? this.context.currentSeq - interveningTurns,
-        item.triggerInbound.messageId,
-      );
-
       const imageOutcome = item.imageGeneration?.outcome;
       const preview = imageOutcome?.status === 'ready'
         ? await this.infra.contextStore?.readWorkspaceRasterImage(this.scopeId, imageOutcome.path).catch(() => undefined)
         : undefined;
+      const previewData = preview?.bytes.toString('base64');
+      if (previewData && await this.infra.chatMcp?.imageAlreadyDelivered(item.triggerInbound, previewData)) return;
+      if (this.stopped || (item.imageGeneration && this.isSourceRecalled(item.triggerInbound))) return;
+
+      const route = item.imageGeneration ? 'image' : item.canReadPrivateGroupMemory || item.wakeWord?.persona ? 'isolated' : 'chat';
+      const { sessionId, isPrimary } = await this.acquireSessionForTurn(item.actor, route);
+      const primary = isPrimary && this.primarySession?.sessionId === sessionId ? this.primarySession : undefined;
+      const resolveReplyTarget = this.groupReplyTarget(item.triggerInbound, true);
+      const missedSinceDetach = resolveReplyTarget ? [] : this.context.sinceSeq(
+        item.imageGeneration?.contextSeq ?? this.context.currentSeq - interveningTurns,
+        item.triggerInbound.messageId,
+      );
+
       const resultImage = imageOutcome?.status === 'ready' && !preview
         ? { status: 'failed' as const, error: '工作区图片无法预览' } : imageOutcome;
 
@@ -1447,6 +1599,7 @@ export class ConversationLoop {
           stopReason: result?.stopReason,
           errorMessage: resultImage?.status === 'failed' ? resultImage.error : item.errorMessage,
           imageGeneration: resultImage,
+          focusedReply: Boolean(resolveReplyTarget),
           missedSinceDetach,
           nameMention: item.nameMention,
           wakeWord: item.wakeWord,
@@ -1457,7 +1610,7 @@ export class ConversationLoop {
         primary.busy = true;
         primary.turnCount += 1;
         primary.lastUsedAt = Date.now();
-        this.context.markPrimaryDeliveredUpTo(this.context.currentSeq);
+        if (!resolveReplyTarget) this.context.markPrimaryDeliveredUpTo(this.context.currentSeq);
       }
       const controller = new AbortController();
       this.activeTurnControllers.add(controller);
@@ -1468,14 +1621,16 @@ export class ConversationLoop {
         const continuationResult = await this.promptChatTurn(sessionId, continuationPrompt, {
           actor: item.actor,
           triggerInbound: item.triggerInbound,
+          resolveReplyTarget,
           onFirstDelivery: item.onFirstDelivery,
+          canReadPrivateGroupMemory: item.canReadPrivateGroupMemory,
           signal: controller.signal,
           generatedImagePreview: Boolean(preview),
           queueImage: preview && item.actor && item.imageGeneration
             && item.imageGeneration.round < MAX_IMAGE_GENERATION_ROUNDS
             ? this.imageTaskSubmitter(item.actor, item.triggerInbound, item.imageGeneration.round + 1, item.imageGeneration.contextSeq)
             : undefined,
-        }, undefined, preview ? [{ data: preview.bytes.toString('base64'), mimeType: preview.mimeType }] : undefined);
+        }, undefined, preview && previewData ? [{ data: previewData, mimeType: preview.mimeType }] : undefined);
         controller.signal.throwIfAborted();
         if (!this.infra.chatMcp) {
           const reply = continuationResult.outputText.trim();

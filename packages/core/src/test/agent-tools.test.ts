@@ -168,14 +168,14 @@ test('AcpBridge reuses asynchronous audio for spoken wake, context and scoped MC
     const tool = (name: string, args: Record<string, unknown>) =>
       callMcpHttp(mcp.url!, mcp.headers!, 'tools/call', { name, arguments: args }, bridge?.chatMcp);
     statuses.set(clip.messageId!, { status: 'pending' });
-    const waitedResult = await tool('get_chat_audio', { msg_ref: clipRef, wait_ms: 100 });
+    const waitedResult = await tool('get_media_description', { msg_ref: clipRef, wait_ms: 100 });
     assert.ok(waited);
     assert.match(JSON.stringify(waitedResult.body), /稍后完成的录音/u);
     const download = await tool('download_chat_audio', { msg_ref: clipRef, segment_index: 0 });
     assert.match(JSON.stringify(download.body), /inbox\/m\d+-audio-0\.wav/u);
     assert.deepEqual(await readFile(await sandbox.resolveSafePath(scopeId, `inbox/${clipRef}-audio-0.wav`)), wav);
     onebot.emit('inbound', { ...clip, kind: 'recall' });
-    const denied = await tool('get_chat_audio', { msg_ref: clipRef });
+    const denied = await tool('get_media_description', { msg_ref: clipRef });
     assert.match(JSON.stringify(denied.body), /"isError":true/u);
   } finally {
     finishAudioTurn();
@@ -562,7 +562,9 @@ test('image description lookup stays in the current session and supports waiting
   const server = new ChatMcpServer(store, {
     getImageHooks: () => ({
       ingest: () => {}, forget: () => {},
-      get: (scope, id) => scope === '123' && id === '42' ? { status: 'ready', text: '图片里是一只猫' } : undefined,
+      get: (scope, id) => scope === '123' && id === '42'
+        ? waited ? { status: 'ready', text: '图片里是一只猫' } : { status: 'pending' }
+        : undefined,
       wait: async () => { waited = true; },
     }),
     canAccessAudio: (_scope, actor) => Boolean(actor),
@@ -577,9 +579,14 @@ test('image description lookup stays in the current session and supports waiting
     const declaration = server.getMcpDeclaration(token);
     const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
     const listed = await callMcpHttp(declaration.url, headers, 'tools/list', {}, server);
-    assert.match(JSON.stringify(listed.body), /get_chat_image_description/);
+    assert.match(JSON.stringify(listed.body), /get_media_description/);
+    const invalidWait = await callMcpHttp(declaration.url, headers, 'tools/call', {
+      name: 'get_media_description', arguments: { msg_ref: ref, wait_ms: 5001 },
+    }, server);
+    assert.match(JSON.stringify(invalidWait.body), /wait_ms.*0～5000/u);
+    assert.equal(waited, false);
     const result = await callMcpHttp(declaration.url, headers, 'tools/call', {
-      name: 'get_chat_image_description', arguments: { msg_ref: ref, wait_ms: 100 },
+      name: 'get_media_description', arguments: { msg_ref: ref, wait_ms: 100 },
     }, server);
     assert.equal(waited, true);
     assert.match(JSON.stringify(result.body), /图片里是一只猫/);
@@ -588,7 +595,7 @@ test('image description lookup stays in the current session and supports waiting
     const otherDecl = server.getMcpDeclaration(other);
     const otherHeaders = Object.fromEntries(otherDecl.headers.map(header => [header.name, header.value]));
     const denied = await callMcpHttp(otherDecl.url, otherHeaders, 'tools/call', {
-      name: 'get_chat_image_description', arguments: { msg_ref: ref },
+      name: 'get_media_description', arguments: { msg_ref: ref },
     }, server);
     assert.match(JSON.stringify(denied.body), /"isError":true/);
   } finally {
@@ -901,7 +908,95 @@ test('PermissionEngine permits built-in susuro_chat MCP for non-blocked roles wh
   }
 });
 
-test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, forward read, and rich outbound composition', async () => {
+test('members export files in memory with send_file, subject to current permissions and the outbound firewall', async t => {
+  const baseDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-file-export-'));
+  const configPath = path.join(baseDir, 'susuro.toml');
+  const scopeId = '100000001';
+  const config = new ConfigService({ baseDir, configPath, env: {
+    ONEBOT_URL: 'ws://127.0.0.1:3001/', QQ_BOT_ID: '100000005', QQ_GROUP_IDS: scopeId, QQ_PRIVATE_ENABLED: '1',
+  } });
+  const onebot = new MockOneBot();
+  const permission = new PermissionEngine(config);
+  const sandbox = new SandboxManager(() => config.get().sandbox);
+  const bridge = new AcpBridge(config, onebot as unknown as OneBotClient, {
+    async createSession() { return { sessionId: 'file-test' }; },
+    async promptSession() { throw new Error('unexpected model call'); },
+    async cancelSession() {}, async closeSession() {}, async stop() {},
+  }, new AwarenessEngine(config, onebot as unknown as OneBotClient), permission, sandbox);
+  const server = bridge.chatMcp;
+  t.after(async () => {
+    await bridge.stop();
+    await permission.audit.flush();
+    await rm(baseDir, { recursive: true, force: true });
+  });
+  await server.start();
+  const actor = { scopeId, userId: 20001 };
+  const token = server.registerSession(scopeId, actor);
+  const observed: Record<string, unknown>[] = [];
+  server.setToolCallObserver(event => observed.push(event.args));
+  const rpc = async (session: string, args?: Record<string, unknown>) => {
+    const decl = server.getMcpDeclaration(session);
+    const headers = Object.fromEntries(decl.headers.map(h => [h.name, h.value]));
+    const response = await callMcpHttp(decl.url, headers, args ? 'tools/call' : 'tools/list',
+      args ? { name: 'send_file', arguments: args } : {}, server);
+    return response.body.result as {
+      isError: boolean; content: { text: string }[];
+      tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[];
+    };
+  };
+  const canExport = async () => 'content' in (await rpc(token)).tools.find(tool => tool.name === 'send_file')!.inputSchema.properties;
+  const before = server.toolCatalogKey(token, actor);
+  assert.ok(await canExport());
+  const ws = await sandbox.workspaces.ensureWorkspace(scopeId);
+  const existing = path.join(ws.workspaceDir, 'outbox', '清单.csv');
+  await mkdir(path.dirname(existing), { recursive: true });
+  await writeFile(existing, '已有文件');
+  const csv = '  品名,数量\r\n' + '橙子,3\r\n'.repeat(1000);
+  const result = await rpc(token, { name: '清单.csv', content: csv });
+  assert.equal(result.isError, false, result.content[0]?.text);
+  assert.equal(JSON.parse(result.content[0]!.text).bytes, Buffer.byteLength(csv));
+  assert.deepEqual(onebot.sent[0]?.action, {
+    action: 'upload_group_file', params: { group_id: Number(scopeId), name: '清单.csv', file: 'base64://' + Buffer.from(csv).toString('base64') },
+  });
+  assert.equal(await readFile(existing, 'utf8'), '已有文件');
+  assert.deepEqual(await readdir(path.dirname(existing)), ['清单.csv']);
+  const priv = 'private:20001';
+  const privateToken = server.registerSession(priv, { ...actor, scopeId: priv, privateSubType: 'group', sourceGroupId: Number(scopeId) });
+  const data = Buffer.from([0, 255, 1, 2, 3]).toString('base64');
+  const binary = await rpc(privateToken, { name: 'data.bin', content: data, encoding: 'base64' });
+  assert.equal(binary.isError, false, binary.content[0]?.text);
+  assert.deepEqual(onebot.sent[1]?.action, {
+    action: 'upload_private_file', params: { user_id: actor.userId, name: 'data.bin', file: 'base64://' + data },
+  });
+  assert.ok(observed.length >= 2 && observed.every(event => event.content === '[附件内容已省略]'));
+  const stranger = server.registerSession('private:90909', { scopeId: 'private:90909', userId: 90909, privateSubType: 'friend' });
+  assert.ok((await rpc(stranger, { name: 'test.txt', content: 'test' })).isError);
+  for (const invalid of [
+    { content: '缺文件名' }, { name: '../x', content: 'x' }, { name: 'test', content: '' },
+    { name: 'test', content: 'a', workspace_path: 'outbox/清单.csv' }, { name: 'test', content: 'a', asset_ref: 'a1' },
+    { name: 'test', content: 'bad!', encoding: 'base64' }, { name: 'test', content: 'a', encoding: 'invalid' },
+    { name: 'test', content: 'a', group_id: 123 }, { name: 'test', content: false },
+    { name: 'test', content: 'a'.repeat(2 * 1024 * 1024 + 1) },
+  ]) assert.equal((await rpc(token, invalid)).isError, true);
+  for (const encoding of ['utf8', 'base64']) {
+    const raw = 'group_id=' + scopeId;
+    const content = encoding === 'base64' ? Buffer.from(raw).toString('base64') : raw;
+    const denied = await rpc(token, { name: 'private.txt', content, encoding });
+    assert.ok(denied.isError);
+    assert.match(denied.content[0]!.text, /firewall_outbound_identity_blocked/u);
+  }
+  const replay = server.registerVirtualSession({ scopeId, actor, mode: 'replay_readonly' });
+  assert.ok((await rpc(replay, { name: 'test.txt', content: 'test' })).isError);
+  await writeFile(configPath, '[permissions.roles.member]\nsandbox_level = "workspace-ro"\n');
+  assert.ok(config.reload().ok);
+  assert.equal(await canExport(), false);
+  assert.notEqual(server.toolCatalogKey(token, actor), before);
+  assert.ok((await rpc(token, { name: 'test.txt', content: 'test' })).isError);
+  assert.equal(onebot.sent.length, 2);
+  assert.equal(server.getTurnSentCount(token), 1);
+});
+
+test('Codex hides workspace MCP tools and keeps chat search, forwarded messages and rich outbound composition', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-bridge-mcp-'));
   let bridge: AcpBridge | undefined;
   let perm: PermissionEngine | undefined;
@@ -970,12 +1065,13 @@ test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, f
         const listed = await invokeMcp('tools/list');
         assert.equal(listed.status, 200);
         const tools = ((listed.body.result as Record<string, unknown>).tools as Array<{ name: string }>).map(t => t.name);
-        assert.equal(tools.length, 21);
+        assert.equal(tools.length, 14);
+        assert.ok(tools.includes('poke_member') && tools.includes('react_to_message'));
         assert.ok(tools.includes('send_message'));
         assert.ok(tools.includes('send_forward_bundle'));
         assert.ok(tools.includes('send_file'));
-        assert.ok(tools.includes('search_workspace_files'));
-        assert.ok(tools.includes('write_workspace_file'));
+        assert.ok(!tools.some(name => name.includes('workspace') || name === 'exec_sandbox_command'));
+        assert.doesNotMatch(createdSessionOpts?.systemPrompt ?? '', /write_workspace_file/u);
         assert.ok(tools.includes('get_chat_member_profile'));
         assert.ok(tools.includes('get_chat_group_info'));
         assert.ok(tools.includes('list_group_files'));
@@ -1021,20 +1117,13 @@ test('AcpBridge susuro_chat HTTP MCP handles context search, workspace safety, f
         assert.equal(readFwdText.includes('20002'), false);
         assert.ok(readFwdText.includes('[表情:吃瓜]'));
 
-        // 5. Workspace listing/reading + traversal rejection
-        const wsList = await invokeMcp('tools/call', {
-          name: 'list_workspace_files',
-          arguments: {},
-        });
-        const wsListText = (((wsList.body.result as Record<string, unknown>).content as Array<{ text: string }>)[0]!).text;
-        assert.ok(wsListText.includes('preview.png'));
-        assert.ok(wsListText.includes('report.txt'));
-
-        const traversalRead = await invokeMcp('tools/call', {
-          name: 'read_workspace_file',
-          arguments: { path: '../outside.txt' },
-        });
-        assert.equal((traversalRead.body.result as Record<string, unknown>).isError, true);
+        // 5. A cached tool name cannot restore access through tools/call.
+        for (const name of ['list_workspace_files', 'find_workspace_files', 'search_workspace_files', 'read_workspace_file',
+          'stat_workspace_file', 'write_workspace_file', 'edit_workspace_file', 'make_workspace_dir', 'delete_workspace_file']) {
+          const call = await invokeMcp('tools/call', { name, arguments: { path: 'report.txt' } });
+          assert.equal((call.body.result as Record<string, unknown>).isError, true);
+          assert.match(JSON.stringify(call.body), /原生工作区工具/u);
+        }
 
         // 6. Send custom rich message with @u1, face "微笑", image from workspace, explicit reply m1
         const sendRich = await invokeMcp('tools/call', {
@@ -1507,8 +1596,9 @@ test('AcpBridge enforces tool-only replies: plain assistant output stays silent 
   }
 });
 
-test('AcpBridge reacts with the configured QQ hourglass on slow tool detach, clears it on finish, and sends zero internal status text', async () => {
+test('AcpBridge reacts with the configured QQ learning face on slow tool detach, clears it on finish, and sends zero internal status text', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-hourglass-'));
+  await writeFile(path.join(tmpDir, 'susuro.toml'), '[humanlike]\nbusy_reaction_percent = 100\n');
   let bridge: AcpBridge | undefined;
   let perm: PermissionEngine | undefined;
   try {
@@ -1710,7 +1800,7 @@ test('AcpBridge reacts with the configured QQ hourglass on slow tool detach, cle
   }
 });
 
-test('AcpBridge provides workspace read/analysis & write MCP tools with sandbox isolation, RBAC enforcement, and automatic audit logging', async () => {
+test('Custom ACP adapters retain workspace read/analysis & write MCP tools with sandbox isolation, RBAC enforcement, and automatic audit logging', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-ws-rw-audit-'));
   let bridge: AcpBridge | undefined;
   let perm: PermissionEngine | undefined;
@@ -1737,6 +1827,8 @@ sandbox_level = "workspace-ro"
       baseDir: tmpDir,
       configPath: tomlPath,
       env: {
+        ACP_AGENT_PRESET: 'custom',
+        ACP_AGENT_COMMAND: process.execPath,
         ONEBOT_URL: 'ws://127.0.0.1:3001/',
         QQ_BOT_ID: '100000005',
         QQ_GROUP_IDS: '100000001',
@@ -1775,6 +1867,10 @@ sandbox_level = "workspace-ro"
         turnNo += 1;
         try {
           if (turnNo === 1) {
+            const available = await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/list', {}, bridge?.chatMcp);
+            const tools = (available.body.result as { tools: {name: string}[] }).tools.map(t => t.name);
+            assert.ok(tools.includes('list_workspace_files') && tools.includes('write_workspace_file'));
+
             // 1. mkdir + write_workspace_file (create_only & append)
             const mkdirRes = parseJsonResult(
               await callMcpHttp(capturedMcpUrl, capturedHeaders, 'tools/call', {
@@ -2091,7 +2187,7 @@ test('user-requested reminders use scoped tools and due sessions can only delive
   } finally { await server.stop(); }
 });
 
-test('AcpBridge shares one group thread, refreshes five admin tools and revokes them on downgrade', async () => {
+test('Codex shares one group thread, refreshes chat admin tools and revokes them on downgrade', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-admin-inject-'));
   let bridge: AcpBridge | undefined;
   let perm: PermissionEngine | undefined;
@@ -2209,7 +2305,6 @@ executor = "node-permission"
             assert.match(instructions, /高权限对话：是[\s\S]*已授权原生命令 exec_command/u);
             assert.match(text, /普通群友发消息/u);
             for (const toolName of [
-              'exec_sandbox_command',
               'get_runtime_status',
               'manage_group_mode',
               'recall_bot_message',
@@ -2218,15 +2313,13 @@ executor = "node-permission"
               assert.ok(listed.includes(toolName), `Expected admin session to list ${toolName}`);
             }
 
-            // 1) exec_sandbox_command via node-permission
+            // 1) Codex native command access never adds a second sandbox command endpoint.
+            assert.ok(!listed.includes('exec_sandbox_command'));
             const execRes = await call('tools/call', {
-              name: 'exec_sandbox_command',
-              arguments: { command: 'node', args: ['-e', 'console.log("ok-admin-exec")'] },
+              name: 'exec_sandbox_command', arguments: { command: 'node', args: ['--version'] },
             });
-            assert.equal(execRes.isError, false);
-            const execData = JSON.parse(execRes.content[0]!.text) as { ok: boolean; stdout: string };
-            assert.equal(execData.ok, true);
-            assert.ok(execData.stdout.includes('ok-admin-exec'));
+            assert.equal(execRes.isError, true);
+            assert.match(execRes.content[0]!.text, /原生工作区工具/u);
 
             // 2) get_runtime_status
             const statusRes = await call('tools/call', { name: 'get_runtime_status', arguments: {} });
@@ -2389,6 +2482,7 @@ test('ChatMcpServer enforces 3-tier stranger vs member gates in both tools/list 
     const sandbox = new SandboxManager(() => cfgSvc.get().sandbox, perm.audit);
     const store = new ChatContextStore({ botId: 100000005, sandbox });
     server = new ChatMcpServer(store, {
+      provideWorkspaceTools: () => true,
       resolvePermissions: (_scope, actor) => (actor ? perm!.resolvePermissions(actor) : undefined),
       canRecallMemory: () => true,
       recallMemory: async () => ({ formattedSection: 'secret-group-mem', hitCount: 1, mode: 'semantic' }),
@@ -2522,6 +2616,7 @@ test('ChatMcpServer search_chat_messages(source="onebot") pages real group & fri
       async query(action: string, params: Record<string, unknown> = {}) {
         if (action === 'get_group_msg_history') {
           if (params.message_id === undefined) return { messages: groupPageLatest };
+          if (Number(params.message_id) === 9004) return { messages: groupPageLatest };
           if (Number(params.message_id) === 9003) return { messages: groupPageOlder };
           if (Number(params.message_id) === 9001) return { messages: [groupPageOlder[0]!] };
           return { messages: [] };
@@ -2581,6 +2676,21 @@ test('ChatMcpServer search_chat_messages(source="onebot") pages real group & fri
     const groupDecl = server.getMcpDeclaration(groupToken);
     const groupHeaders = Object.fromEntries(groupDecl.headers.map(h => [h.name, h.value]));
 
+    const listed = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/list', {}, server)).body.result as {
+      tools: Array<{ name: string; inputSchema: { properties: Record<string, { description?: string }> } }>;
+    };
+    const search = listed.tools.find(tool => tool.name === 'search_chat_messages')!.inputSchema.properties;
+    assert.match(search.limit?.description ?? '', /1～50.*默认 20/u);
+    assert.match(search.offset?.description ?? '', /next_offset/u);
+    for (const [source, limit, hint] of [['recent', 0, 'before_msg_ref'], ['onebot', 2.5, 'next_before_msg_ref']] as const) {
+      const invalid = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/call', {
+        name: 'search_chat_messages', arguments: { source, limit },
+      }, server)).body.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(invalid.isError, true);
+      assert.match(invalid.content[0]!.text, /limit.*1～50.*整数/u);
+      assert.ok(invalid.content[0]!.text.includes(hint));
+    }
+
     const recentRes = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/call', {
       name: 'search_chat_messages',
       arguments: { source: 'recent', limit: 10 },
@@ -2609,6 +2719,12 @@ test('ChatMcpServer search_chat_messages(source="onebot") pages real group & fri
     assert.equal(page1Json.count, 2);
     assert.equal(page1Json.hasMore, true);
     assert.ok(page1Json.next_before_msg_ref);
+
+    // A small limit must not skip the unreturned messages in a larger OneBot page.
+    const single = await store.searchMessagesFromOneBot(groupActor.scopeId, { limit: 1 });
+    assert.equal(single.next_before_msg_ref, single.messages[0]!.msg_ref);
+    const older = await store.searchMessagesFromOneBot(groupActor.scopeId, { limit: 1, before_msg_ref: single.next_before_msg_ref });
+    assert.equal(older.messages[0]!.msg_ref, page1Json.messages[0]!.msg_ref);
 
     // Query older page filtering by query -> deduplicates 9003 cursor and reads 9001 & 9002
     const onebotPage2 = (await callMcpHttp(groupDecl.url, groupHeaders, 'tools/call', {
@@ -2691,4 +2807,230 @@ test('ChatMcpServer search_chat_messages(source="onebot") pages real group & fri
     await perm?.audit.flush();
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('get_media_description detects both media types, shares one wait deadline and rechecks recall', async t => {
+  const store = new ChatContextStore({ botId: 1 });
+  const scopeId = '123';
+  const id = '40001';
+  const msg_ref = store.getMapper(scopeId).toMsgRef(id);
+  const deadlines: AbortSignal[] = [];
+  let pending = true;
+  let recallDuringWait = false;
+  let recalled = false;
+  t.mock.method(store, 'isMessageRecalled', (scope: string, message: string) =>
+    recalled && scope === scopeId && message === id);
+  let granted = true;
+  const server = new ChatMcpServer(store, {
+    canAccessAudio: () => granted,
+    getImageHooks: () => ({
+      ingest() {}, forget() {},
+      get: () => pending ? { status: 'pending' } : { status: 'ready', text: '图片描述' },
+      async wait(_scope, _message, signal) {
+        deadlines.push(signal!);
+        if (recallDuringWait) recalled = true;
+      },
+    }),
+    getAudioHooks: () => ({
+      get: () => Array.from({ length: 17 }, (_, segmentIndex) => ({
+        segmentIndex, status: pending ? 'pending' : 'ready', text: pending ? undefined : '语音' + segmentIndex,
+      })),
+      async wait(_scope, _message, signal) { deadlines.push(signal!); pending = false; },
+      async download() { return undefined; },
+    }),
+    async sendSegments() { return { sent: false }; },
+    async sendForwardBundle() { return { sent: false }; },
+    async sendFile() { return { sent: false }; },
+  });
+  t.after(() => server.stop());
+  await server.start();
+  const token = server.registerSession(scopeId, { scopeId, userId: 2 });
+  const declaration = server.getMcpDeclaration(token);
+  const headers = Object.fromEntries(declaration.headers.map(header => [header.name, header.value]));
+  const rpc = (method: string, params: Record<string, unknown>) => callMcpHttp(declaration.url, headers, method, params, server);
+  const list = (await rpc('tools/list', {})).body.result as {
+    tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }>;
+  };
+  const descriptions = list.tools.filter(tool => tool.name === 'get_media_description');
+  assert.equal(descriptions.length, 1);
+  assert.deepEqual(Object.keys(descriptions[0]!.inputSchema.properties).sort(), ['msg_ref', 'offset', 'wait_ms']);
+  assert.ok(!list.tools.some(t => ['get_chat_audio', 'get_chat_image_description'].includes(t.name)));
+  const read = async (args: Record<string, unknown>, error = false) => {
+    const result = (await rpc('tools/call', {
+      name: 'get_media_description', arguments: { msg_ref, ...args },
+    })).body.result as { isError: boolean; content: { text: string }[] };
+    assert.equal(result.isError, error);
+    return error ? result.content[0]!.text : JSON.parse(result.content[0]!.text);
+  };
+  const first = await read({ wait_ms: 300 });
+  assert.equal(deadlines.length, 2);
+  assert.strictEqual(deadlines[0], deadlines[1]);
+  assert.equal(first.image.description, '图片描述');
+  assert.equal(first.audio.length, 16);
+  assert.equal(first.next_offset, 16);
+  const last = await read({ offset: first.next_offset });
+  assert.equal(last.audio[0].transcript, '语音16');
+  assert.equal(last.next_offset, undefined);
+  granted = false;
+  await read({}, true);
+  granted = true;
+  pending = true;
+  recallDuringWait = true;
+  await read({ wait_ms: 300 }, true);
+});
+
+test('group pokes, QQ reactions and sticker delivery honor current roles, scope, cooldown and receipts', { timeout: 8000 }, async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'susuro-interact-'));
+  const scopeId = '100000001';
+  const config = new ConfigService({ baseDir: dir, env: {
+    ONEBOT_URL: 'ws://127.0.0.1:1/', QQ_BOT_ID: '100000005', QQ_GROUP_IDS: scopeId, QQ_PRIVATE_ENABLED: '1',
+  } });
+  const onebot = new MockOneBot();
+  const permission = new PermissionEngine(config, undefined, uid => uid === 20001);
+  const awareness = new AwarenessEngine(config, onebot as unknown as OneBotClient);
+  const prompts: string[] = [];
+  const hints: string[] = [];
+  const bridge = new AcpBridge(config, onebot as unknown as OneBotClient, {
+    async createSession() { return { sessionId: 'poke-test' }; },
+    async promptSession(_id, prompt, options) {
+      prompts.push(prompt);
+      hints.push(options?.turnInstructions ?? '');
+      return { outputText: 'NO_REPLY', stopReason: 'end_turn', toolCalls: [] };
+    },
+    async cancelSession() {}, async closeSession() {}, async stop() {},
+  }, awareness, permission, new SandboxManager(() => config.get().sandbox));
+  const server = bridge.chatMcp;
+  const actor = { scopeId, userId: 20001 };
+  const refs = Array.from({ length: 5 }, (_, i) => ({ ref: 's_test' + i, label: '开心' + i }));
+  const sent: string[] = [];
+  const original = 'qq-native-face-id';
+  bridge.setStickerHooks({
+    slots: () => refs,
+    async browse() { return { total: 5, items: refs, jpeg: Buffer.from('sheet') }; },
+    nativeId: ref => ref === refs[0]!.ref ? original : undefined,
+    sent: ref => { sent.push(ref); },
+  });
+  t.after(async () => {
+    await bridge.stop();
+    await permission.audit.flush();
+    await rm(dir, { recursive: true, force: true });
+  });
+  bridge.start();
+  await server.start();
+  const token = server.registerSession(scopeId, actor);
+  server.beginTurn(token, { actor });
+  const rpc = async (name: string, args = {}, key = token) => {
+    const decl = server.getMcpDeclaration(key);
+    const headers = Object.fromEntries(decl.headers.map(h => [h.name, h.value]));
+    const res = await callMcpHttp(decl.url, headers, 'tools/call', { name, arguments: args }, server);
+    return res.body.result as { isError: boolean; content: { text: string; data: string }[] };
+  };
+  const mapper = bridge.contextStore.getMapper(scopeId);
+  const msg_ref = mapper.toMsgRef('9003');
+  const user_ref = mapper.toUserRef(20001);
+  const poke: QQInbound = {
+    ...parseMessageContent('', 100000005), text: '[戳了机器人]', kind: 'poke', groupId: scopeId, userId: 20001,
+    botId: 100000005, ts: Date.now(), trust: 'NORMAL',
+  };
+  onebot.emit('inbound', poke);
+  onebot.emit('inbound', poke);
+  for (let i = 0; i < 50 && !prompts.length; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0]!, /戳了机器人/u);
+  assert.equal(prompts[0]!.match(/s_test[0-4]/gu)?.length, 5);
+  assert.ok(!hints[0]!.includes('开心0'), 'labels must not be promoted to trusted instructions');
+  assert.match(hints[0]!, /poke_member.*\n.*react_to_message.*\n.*browse_stickers/u);
+  assert.equal(onebot.sent.length, 0);
+
+  assert.ok((await rpc('poke_member', { user_ref: '20001' })).isError);
+  assert.equal((await rpc('poke_member', { user_ref })).isError, false);
+  assert.ok((await rpc('poke_member', { user_ref })).isError);
+  server.beginTurn(token, { actor });
+  assert.match((await rpc('poke_member', { user_ref })).content[0]!.text, /冷却/u);
+  assert.equal((await rpc('react_to_message', { msg_ref, name: 'doge' })).isError, false);
+  const blessing = await rpc('list_qq_faces', { query: '祝' });
+  assert.equal(JSON.parse(blessing.content[0]!.text).reaction_only[0].name, '祝');
+  assert.equal(faceNameToId('祝'), undefined);
+  assert.ok(hints[0]!.includes('谐音') && hints[0]!.includes('㊗️'));
+  assert.ok((await rpc('react_to_message', { msg_ref, name: '不存在的表情' })).isError);
+  assert.deepEqual(onebot.sent.map(s => s.action), [
+    { action: 'send_poke', params: { group_id: Number(scopeId), user_id: 20001 } },
+    { action: 'set_msg_emoji_like', params: { message_id: 9003, emoji_id: '179', set: true } },
+  ]);
+  const sheet = await rpc('browse_stickers', { page: 1 });
+  assert.equal(sheet.isError, false);
+  assert.equal(JSON.parse(sheet.content[0]!.text).items[0].sticker_ref, refs[0]!.ref);
+  assert.equal(sheet.content[1]!.data, Buffer.from('sheet').toString('base64'));
+  assert.match((await rpc('browse_stickers', { page: 0 })).content[0]!.text, /1～100000/u);
+  const sticker = { sticker_ref: refs[0]!.ref };
+  assert.ok(server.inspectTools(actor).chat.includes('send_sticker'));
+  assert.ok(hints[0]!.includes('send_sticker'));
+  const invalid = [
+    { ...sticker, segments: [{ type: 'text', text: 'caption' }] }, { ...sticker, user_id: 3000 },
+    { ...sticker, reply_to_msg_ref: msg_ref }, { sticker_ref: [refs[0]!.ref] }, { sticker_ref: 'unknown' },
+  ];
+  for (const args of invalid) assert.ok((await rpc('send_sticker', args)).isError);
+  assert.ok((await rpc('send_message', { segments: [{ type: 'sticker', ...sticker }] })).isError);
+  assert.ok((await rpc('send_message', { segments: [{ type: 'text', text: 'caption' }, { type: 'sticker', ...sticker }] })).isError);
+  const deliveries = await Promise.all([rpc('send_sticker', sticker), rpc('send_sticker', sticker)]);
+  assert.ok(deliveries.every(row => !row.isError));
+  assert.deepEqual(deliveries[0], deliveries[1]);
+  assert.ok(!JSON.stringify(deliveries).includes(original));
+  assert.deepEqual(sent, [refs[0]!.ref]);
+  assert.deepEqual(onebot.sent[2]?.action, {
+    action: 'send_custom_face', params: { group_id: Number(scopeId), emoji_id: original },
+  });
+
+  const dm = 'private:20001';
+  const priv = server.registerSession(dm, { scopeId: dm, userId: 20001, privateSubType: 'friend' });
+  const shadow = server.registerVirtualSession({ scopeId, actor, mode: 'replay_readonly' });
+  const scheduled = server.registerScheduledSession(actor, { ...actor, id: 's', title: '任务', mode: 'agent_turn', dueAt: null }, () => true);
+  for (const id of [priv, shadow, scheduled]) {
+    assert.ok((await rpc('poke_member', { user_ref }, id)).isError);
+    assert.ok((await rpc('react_to_message', { msg_ref, name: 'doge' }, id)).isError);
+    if (id !== priv) assert.ok((await rpc('send_sticker', sticker, id)).isError);
+  }
+  server.beginTurn(priv, { actor: { scopeId: dm, userId: 20001, privateSubType: 'friend' } });
+  assert.equal(server.interactionContext(priv)?.slots, server.interactionContext(token)?.slots);
+  assert.equal((await rpc('browse_stickers', {}, priv)).isError, false);
+  assert.equal((await rpc('send_sticker', sticker, priv)).isError, false);
+  assert.deepEqual(sent, [refs[0]!.ref, refs[0]!.ref]);
+  assert.deepEqual(onebot.sent[3], { scopeId: dm, action: {
+    action: 'send_custom_face', params: { user_id: 20001, emoji_id: original },
+  } });
+  await writeFile(config.configPath, '[groups.private.permissions.roles.member.tool_groups]\nstickers = false\n');
+  assert.ok(config.reload().ok);
+  assert.equal(server.interactionContext(priv)?.slots, undefined);
+  assert.ok((await rpc('send_sticker', sticker, priv)).isError);
+  assert.equal((await rpc('browse_stickers', {}, token)).isError, false);
+  await writeFile(config.configPath, '[permissions.roles.member.tool_groups]\npoke = false\nreactions = false\nstickers = false\n');
+  assert.ok(config.reload().ok);
+  assert.deepEqual(server.interactionContext(token)?.hints, []);
+  assert.equal(server.interactionContext(token)?.slots, undefined);
+  assert.ok(!server.inspectTools(actor).chat.includes('browse_stickers'));
+  assert.ok((await rpc('send_sticker', sticker)).isError);
+  assert.ok((await rpc('browse_stickers')).isError);
+  assert.ok((await rpc('poke_member', { user_ref })).isError);
+  await writeFile(config.configPath, '[firewall]\nallowed_outbound_actions = ["send_group_msg"]\n');
+  assert.ok(config.reload().ok);
+  assert.ok(!server.inspectTools(actor).chat.includes('poke_member'));
+  assert.ok(!server.inspectTools(actor).chat.includes('react_to_message'));
+  assert.ok(!server.inspectTools(actor).chat.includes('send_sticker'));
+  assert.ok((await rpc('send_sticker', sticker)).isError);
+  await writeFile(config.configPath, '[firewall]\nallowed_outbound_actions = ["send_custom_face"]\n');
+  assert.ok(config.reload().ok);
+  assert.ok(!server.inspectTools(actor).chat.includes('send_sticker'));
+  assert.ok((await rpc('send_sticker', sticker)).isError);
+  await writeFile(config.configPath, '[firewall]\nallowed_outbound_actions = ["send_group_msg"]\n');
+  assert.ok(config.reload().ok);
+  assert.equal(onebot.sent.length, 4);
+  const caption = { type: 'text', text: '一张普通图' };
+  const data = Buffer.from('picture').toString('base64');
+  const mixed = await rpc('send_message', { segments: [caption, { type: 'image', base64: data }] });
+  assert.equal(mixed.isError, false);
+  assert.deepEqual(onebot.sent[4]?.action, {
+    action: 'send_group_msg', params: { group_id: Number(scopeId), message: [
+      { type: 'text', data: { text: caption.text } }, { type: 'image', data: { file: 'base64://' + data } },
+    ] },
+  });
 });

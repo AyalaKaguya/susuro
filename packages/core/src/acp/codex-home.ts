@@ -2,12 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parse, stringify } from 'smol-toml';
-import { z } from 'zod';
 import type { AcpConfig } from '../config.js';
 import {
   AcpBaseUrlSchema,
   AcpModelTomlSchema,
   AcpProviderIdSchema,
+  NativeCodexReasoningSchema,
   type AcpModelProvider,
   type RoleName,
   type SusuroConfig,
@@ -219,12 +219,11 @@ const DEFAULT_OPENAI_URL = 'https://api.openai.com/v1';
 const NativeCodexModelSchema = AcpModelTomlSchema.pick({
   model: true,
   model_provider: true,
-  reasoning_effort: true,
   model_context_window: true,
   model_auto_compact_token_limit: true,
   openai_base_url: true,
   chatgpt_base_url: true,
-}).extend({ reasoning_effort: z.enum(['minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'none']).optional() });
+}).extend({ reasoning_effort: NativeCodexReasoningSchema.optional() });
 
 const nativeFields = [
   'model', 'model_provider', 'reasoning_effort', 'openai_base_url', 'chatgpt_base_url',
@@ -232,7 +231,6 @@ const nativeFields = [
 ] as const;
 const safeInheritedEnvKey = /^(?:SUSURO_PROVIDER_[A-Z0-9_]+|OPENAI_API_KEY|CODEX_API_KEY|[A-Z][A-Z0-9_]*(?:_API_KEY|_ACCESS_TOKEN|_API_TOKEN))$/u;
 const excludedEnvKeys = new Set(['ONEBOT_ACCESS_TOKEN', 'CONSOLE_ADMIN_TOKEN', 'GITHUB_API_TOKEN', 'GH_API_TOKEN']);
-const allowedEfforts = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'ultra', 'none']);
 
 function parseSourceConfig(sourceToml: string): Record<string, unknown> {
   try {
@@ -292,8 +290,7 @@ function resolveModels(source: Record<string, unknown>, cfg: AcpConfig) {
   }
   const tokenLimit = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
     ? value : undefined;
-  const reasoning = typeof source.model_reasoning_effort === 'string' && allowedEfforts.has(source.model_reasoning_effort)
-    ? source.model_reasoning_effort : undefined;
+  const reasoning = NativeCodexReasoningSchema.safeParse(source.model_reasoning_effort).data;
   const configuredEffort = cfg.reasoningEffort !== 'inherit' && (cfg.modelSettingSources?.reasoning_effort || !cfg.modelSettingSources)
     ? cfg.reasoningEffort : undefined;
 
@@ -381,7 +378,7 @@ export async function inspectCodexNativeSettings(cfg: AcpConfig) {
   };
 }
 
-function usesBuiltinAcp(cfg: AcpConfig): boolean {
+export function usesBuiltinAcp(cfg: AcpConfig): boolean {
   return cfg.preset === 'codex' && !cfg.command;
 }
 

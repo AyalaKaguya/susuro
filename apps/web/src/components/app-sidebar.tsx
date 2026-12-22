@@ -14,6 +14,7 @@ import {
   FolderLock,
   KeyRound,
   Radio,
+  Globe2,
   ScrollText,
   ShieldAlert,
   Sparkles,
@@ -34,6 +35,7 @@ import {
 export const CONSOLE_NAV_ITEMS = [
   { href: '/', label: '总览', icon: Activity },
   { href: '/groups', label: '消息源', icon: Radio },
+  { href: '/social-media', label: '社交媒体增强', icon: Globe2 },
   { href: '/agent', label: 'Agent', icon: Terminal },
   { href: '/entities', label: '实体', icon: Contact },
   { href: '/permissions', label: '权限', icon: KeyRound },

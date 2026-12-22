@@ -15,7 +15,7 @@ import {
   resolveGroupPromptMentions,
   stripMarkdownFormatting,
 } from '../bridge/reply-format.js';
-import { DEFAULT_SYSTEM_PROMPT, resolveBridgeSystemPrompt } from '../infra/config/schema.js';
+import { DEFAULT_SYSTEM_PROMPT, LINK_RETRIEVAL_GUIDANCE, resolveBridgeSystemPrompt } from '../infra/config/schema.js';
 import { AwarenessEngine } from '../infra/awareness/engine.js';
 import { ConfigService } from '../infra/config/service.js';
 import { FirewallEngine } from '../infra/firewall/engine.js';
@@ -285,6 +285,11 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       assert.ok(capturedSystem.includes('recall_memory'));
       assert.ok(DEFAULT_SYSTEM_PROMPT.includes('get_person_profile'));
       assert.ok(DEFAULT_SYSTEM_PROMPT.includes('source="onebot"'));
+      assert.ok(DEFAULT_SYSTEM_PROMPT.includes('不要把 curl、wget、Python requests 或 exec_command 当作普通网页的默认入口'));
+      assert.ok(DEFAULT_SYSTEM_PROMPT.includes('优先调用 browser'));
+      assert.equal(resolveBridgeSystemPrompt(
+        DEFAULT_SYSTEM_PROMPT.replace(`\n${LINK_RETRIEVAL_GUIDANCE}`, ''),
+      ), DEFAULT_SYSTEM_PROMPT);
       assert.equal(resolveBridgeSystemPrompt(undefined), DEFAULT_SYSTEM_PROMPT);
       const v3Legacy = DEFAULT_SYSTEM_PROMPT.replace(
         /【上下文与工作区工具】[^\n]*/u,
@@ -300,6 +305,8 @@ group_prompt = "遇到技术问题优先联系 @{张三|20001} 或 @{李四}，�
       assert.match(sendToolDescription ?? '', /reply_to_msg_ref/u);
       assert.ok(capturedSystem.includes('严禁使用任何 Markdown 符号'));
       assert.ok(capturedSystem.includes('严禁主动发送链接'));
+      assert.ok(capturedSystem.includes('普通网页的默认入口'));
+      assert.ok(capturedSystem.includes('优先调用 browser'));
       assert.ok(capturedPrompt.includes('[群聊特定提示词]'));
       assert.ok(capturedPrompt.includes('@张三Dev(u1)'));
       assert.ok(capturedPrompt.includes('@李四(u2)'));
@@ -366,12 +373,14 @@ function configEnsure(cfgSvc: ConfigService): ConfigService {
   return cfgSvc;
 }
 
-test('write_workspace_file supports strict base64 binary payloads and send_message accepts inline base64 images', async () => {
+test('custom ACP write_workspace_file supports strict base64 binary payloads and send_message accepts inline base64 images', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'susuro-binary-gif-'));
   try {
     const cfgSvc = new ConfigService({
       baseDir: tmpDir,
       env: {
+        ACP_AGENT_PRESET: 'custom',
+        ACP_AGENT_COMMAND: process.execPath,
         ONEBOT_URL: 'ws://127.0.0.1:3001/',
         QQ_BOT_ID: '100000005',
         QQ_GROUP_IDS: '100000001',

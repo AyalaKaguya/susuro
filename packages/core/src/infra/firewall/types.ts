@@ -9,6 +9,7 @@ export type FirewallStageId =
   | 'user_blacklist'
   | 'inbound_fulltext'
   | 'inbound_semantic'
+  | 'social_media'
   | 'group_context'
   | 'protocol_match'
   | 'memory_ingest'
@@ -89,14 +90,24 @@ export interface InboundFirewallVerdict {
   readonly groupPrompt?: string;
 }
 
+export interface OutboundDeliveryReceipt {
+  readonly sentAt: number;
+  readonly messageId?: string;
+}
+
 export interface OutboundFirewallRequest {
   readonly scopeId: string;
   readonly action: QQAction['action'];
   readonly text: string;
+  /** Immutable text of a newly generated attachment. The upload's display name stays in text. */
+  readonly attachmentText?: string;
   readonly segments?: readonly QQSendSegment[];
   readonly forwardNodes?: readonly ForwardNode[];
   readonly forwardReferenceTexts?: Readonly<Record<string, string>>;
   readonly contextMessages?: readonly string[];
+  /** The caller will complete the reservation with the actual delivery outcome. */
+  readonly trackDelivery?: boolean;
+  readonly forceResend?: boolean;
   readonly dryRun?: boolean;
   readonly now?: number;
 }
@@ -111,4 +122,6 @@ export interface OutboundFirewallVerdict {
   readonly text: string;
   readonly segments?: readonly QQSendSegment[];
   readonly forwardNodes?: readonly ForwardNode[];
+  readonly previousDelivery?: OutboundDeliveryReceipt;
+  readonly finishDelivery?: (outcome: 'confirmed' | 'rejected' | 'unknown', at: number, messageId?: string) => void;
 }

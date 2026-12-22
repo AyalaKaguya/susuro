@@ -5,8 +5,10 @@ import {
   HttpCode,
   Inject,
   Post,
+  Put,
   UseGuards,
 } from '@nestjs/common';
+import { ModelConfigGuard } from '../auth/model-config.guard.js';
 import { ConsoleTokenGuard } from '../auth/console-token.guard.js';
 import { SusuroRuntimeService } from '../runtime/susuro-runtime.service.js';
 
@@ -21,6 +23,12 @@ export class PermissionsController {
   @Get()
   getPermissions() {
     return this.runtime.getPermissionsOverview();
+  }
+
+  @Put('tool-groups')
+  @UseGuards(ModelConfigGuard)
+  updateToolGroup(@Body() body: unknown) {
+    return this.runtime.updateToolGroup(body);
   }
 
   @Post('check')

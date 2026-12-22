@@ -280,7 +280,7 @@ export class ScheduledTaskService implements OnModuleInit, OnModuleDestroy {
     }
     const perms = this.runtime.permission.resolvePermissions?.({ scopeId, userId });
     if (perms) {
-      return !perms.isBlocked && perms.chatCapabilities.scheduledTasks;
+      return !perms.isBlocked && perms.canTrigger && perms.toolGroups.scheduled_tasks;
     }
     return !(firewall.blockedUsers ?? []).includes(userId)
       && !this.runtime.permission.isBlocked({ scopeId, userId });

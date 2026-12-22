@@ -327,6 +327,20 @@ test('persona MCP tools enforce self-or-admin permissions, block virtual session
     assert.equal(JSON.parse(forcedAvatarProf.content[0]!.text!).returned_image_source, 'qq_avatar');
     assert.equal(forcedAvatarProf.content[1]?.mimeType, 'image/jpeg');
 
+    await writeFile(cfgPath, '[permissions.roles.member.tool_groups]\npersonas = false\n');
+    assert.ok(cfgSvc.reload().ok);
+    const deniedPersona = await callMcp(server, memberToken, 'tools/call', {
+      name: 'get_member_persona', arguments: { user_ref: u1Ref },
+    });
+    assert.equal(deniedPersona.result?.isError, true);
+    const regular = await callMcp(server, memberToken, 'tools/call', {
+      name: 'get_chat_member_profile', arguments: { user_ref: u1Ref, image_source: 'persona' },
+    });
+    assert.match(JSON.stringify(regular), /qq_avatar/u);
+    assert.doesNotMatch(JSON.stringify(regular), /蓝色连帽衫少年|custom_persona/u);
+    await writeFile(cfgPath, '[permissions.user_roles]\n"20002" = "admin"\n');
+    assert.ok(cfgSvc.reload().ok);
+
     // Resolve member_persona reference image returns custom PNG + note (u1) and avatar fallback JPEG (u2)
     const refU1 = await store.resolveReferenceImage('100000001', { type: 'member_persona', userRef: u1Ref });
     assert.equal(refU1.image.mimeType, 'image/png');

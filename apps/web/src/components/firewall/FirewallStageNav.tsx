@@ -19,6 +19,7 @@ export const SHORT_STAGE_LABEL: Record<FirewallStageId, string> = {
   user_blacklist: '黑白名单',
   inbound_fulltext: '全文匹配',
   inbound_semantic: '语义匹配',
+  social_media: '社交解析',
   group_context: '上下文',
   protocol_match: '协议匹配',
   memory_ingest: '记忆',

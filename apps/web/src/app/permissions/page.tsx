@@ -32,12 +32,13 @@ import {
   asStr,
   useConfigEditor,
 } from '@/lib/use-config-editor';
+import { ToolGroupMatrix } from './ToolGroupMatrix';
 import { useLiveSync } from '@/lib/use-live-sync';
 
 const ROLE_DISPLAY: Record<string, { label: string; hint: string }> = {
-  admin: { label: 'admin · 管理员', hint: 'high_priv_qq_set 或显式 admin；群聊隔离注入 + 完整可执行工具' },
-  member: { label: 'member · 群友', hint: '受管群成员及群友单聊；群内常驻不切换，具备丰富聊天与工作区读写能力' },
-  stranger: { label: 'stranger · 陌生人', hint: '未入受管群的陌生私聊；仅基础纯文对话，无记忆与工作区能力' },
+  admin: { label: 'admin · 管理员', hint: '高权限名单或显式指定。原生命令还需本轮授权。' },
+  member: { label: 'member · 群友', hint: '受管群成员及群友私聊。以功能簇授权和沙箱等级为准。' },
+  stranger: { label: 'stranger · 陌生人', hint: '未确认受管群成员关系的私聊，默认仅开放基础功能。' },
 };
 
 const PRIVATE_SUBTYPE_ITEMS = [
@@ -65,19 +66,17 @@ const TOOL_KIND_ITEMS = [
   { label: 'subagent', value: 'subagent' },
 ];
 
-function formatCapabilities(caps: RolePolicyRow['chatCapabilities'] | undefined): string[] {
-  if (!caps) return [];
-  const tags: string[] = [];
-  if (caps.richOutbound) tags.push('富媒体/文件/语音');
-  if (caps.memoryAccess) tags.push('记忆/归档/画像');
-  if (caps.scheduledTasks) tags.push('定时提醒');
-  if (caps.adminActions) tags.push('沙箱执行与运维');
-  return tags;
+interface SimulationResult {
+  resolvedPermissions: { role: string; toolGroups: Record<string, boolean> };
+  trigger: { allowed: boolean; reason: string };
+  tools: { chat: string[]; native?: Record<string, boolean | string[]> };
+  toolDecision?: { allowed: boolean };
+  mcpDecision?: { allowed: boolean };
 }
 
 export default function PermissionsPage() {
-  const [overview] = useCachedApiState<PermissionsOverview>('/api/permissions');
-  const [tab, setTab] = useState('matrix');
+  const [overview, setOverview] = useCachedApiState<PermissionsOverview>('/api/permissions');
+  const [tab, setTab] = useState('tools');
   const [scopeId, setScopeId] = useState('');
   const [userId, setUserId] = useState('20001');
   const [privateSubType, setPrivateSubType] = useState<'auto' | 'friend' | 'group' | 'other'>('auto');
@@ -86,7 +85,7 @@ export default function PermissionsPage() {
     'read' | 'search' | 'view_image' | 'edit' | 'execute' | 'fetch' | 'web_search' | 'subagent'
   >('read');
   const [mcpServer, setMcpServer] = useState('');
-  const [checkResult, setCheckResult] = useState<unknown>(null);
+  const [checkResult, setCheckResult] = useState<SimulationResult | null>(null);
   const [newUserId, setNewUserId] = useState('');
   const [newUserRole, setNewUserRole] = useState<(typeof ROLE_NAMES)[number]>('admin');
   const [error, setError] = useState<string | null>(null);
@@ -109,7 +108,7 @@ export default function PermissionsPage() {
     }
   }, []);
 
-  useLiveSync(load, { enabled: tab === 'matrix', eventTypes: ['config'] });
+  useLiveSync(load, { enabled: tab !== 'config', eventTypes: ['config'] });
 
   const roleRows: RolePolicyRow[] = overview
     ? ROLE_NAMES
@@ -120,7 +119,7 @@ export default function PermissionsPage() {
   const runCheck = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const res = await apiFetch('/api/permissions/check', {
+      const res = await apiFetch<SimulationResult>('/api/permissions/check', {
         method: 'POST',
         body: JSON.stringify({
           scopeId: scopeId.trim() || undefined,
@@ -147,10 +146,11 @@ export default function PermissionsPage() {
     <Tabs value={tab} onValueChange={setTab} className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <TabsList>
-          <TabsTrigger value="matrix">三层矩阵与仿真</TabsTrigger>
-          <TabsTrigger value="config">权限配置</TabsTrigger>
+          <TabsTrigger value="tools">功能簇</TabsTrigger>
+          <TabsTrigger value="matrix">角色与仿真</TabsTrigger>
+          <TabsTrigger value="config">基础配置</TabsTrigger>
         </TabsList>
-        <Badge
+        {tab === 'config' && <Badge
           className={
             syncState === 'synced'
               ? 'status-badge-ok'
@@ -160,7 +160,7 @@ export default function PermissionsPage() {
           }
         >
           {syncState === 'synced' ? '已同步' : syncState === 'error' ? '校验失败' : '同步中'}
-        </Badge>
+        </Badge>}
       </div>
 
       {error || configError ? (
@@ -169,13 +169,19 @@ export default function PermissionsPage() {
         </Alert>
       ) : null}
 
+      <TabsContent value="tools" className="mt-0 min-w-0">
+        {overview?.scopes?.length
+          ? <ToolGroupMatrix overview={overview} onSave={value => { setOverview(value); setCheckResult(null); }} />
+          : !error && <p role="status" className="p-4 text-muted-foreground">正在读取角色授权…</p>}
+      </TabsContent>
+
       <TabsContent value="matrix" className="mt-0 flex flex-col gap-4">
         <Card>
           <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
             <div>
               <CardTitle>三层 RBAC 权限矩阵</CardTitle>
               <CardDescription>
-                群内日常聊天锁定为 member 会话，仅在管理员发言时动态隔离注入 admin 可执行能力
+                下表显示全局角色策略。仿真按实际会话、发送者和当前功能簇授权计算。
               </CardDescription>
             </div>
             {overview ? (
@@ -208,26 +214,16 @@ export default function PermissionsPage() {
                 },
                 { key: 'sandbox', label: '工作区沙箱', render: r => r.sandboxLevel },
                 {
-                  key: 'chatCapabilities',
-                  label: 'Chat MCP 能力',
+                  key: 'toolGroups',
+                  label: '已授权功能簇',
                   render: r => {
-                    const tags = formatCapabilities(r.chatCapabilities);
-                    return tags.length ? (
-                      <div className="flex flex-wrap gap-1">
-                        {tags.map(tag => (
-                          <Badge key={tag} variant="outline">
-                            {tag}
-                          </Badge>
-                        ))}
-                      </div>
-                    ) : (
-                      '仅纯文发送'
-                    );
+                    const grants = overview?.scopes?.[0]?.roles[r.role as (typeof ROLE_NAMES)[number]]?.grants;
+                    return grants ? Object.values(grants).filter(Boolean).length + ' / ' + overview?.toolGroups.length : '—';
                   },
                 },
                 {
                   key: 'tools',
-                  label: 'ACP 工具',
+                  label: 'ACP 基础列表',
                   render: r => (r.allowedTools.length ? r.allowedTools.join(', ') : '-'),
                 },
                 {
@@ -244,11 +240,11 @@ export default function PermissionsPage() {
           <CardHeader>
             <CardTitle id={simTitleId}>权限仿真</CardTitle>
             <CardDescription>
-              输入群号或 private:QQ号，验证身份识别（陌生人 / 群友 / 管理员）、工具与外部 MCP 判定
+              输入群号或 private:QQ号，查看角色、可见的聊天工具、原生授权和外部 MCP 判定。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
-            <form aria-labelledby={simTitleId} onSubmit={runCheck} className="flex flex-col gap-4">
+            <form aria-labelledby={simTitleId} onSubmit={runCheck} onChange={() => setCheckResult(null)} className="flex flex-col gap-4">
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor={`${baseId}-scope`}>会话（群号或 private:QQ号）</Label>
@@ -367,8 +363,28 @@ export default function PermissionsPage() {
             </form>
 
             {checkResult ? (
-              <div role="status" aria-live="polite">
-                <pre className="code-block">{JSON.stringify(checkResult, null, 2)}</pre>
+              <div role="status" aria-live="polite" className="grid min-w-0 gap-3 rounded-lg border p-4">
+                <div className="flex flex-wrap gap-2">
+                  <Badge>{ROLE_DISPLAY[checkResult.resolvedPermissions.role]?.label}</Badge>
+                  <Badge variant={checkResult.trigger.allowed ? 'secondary' : 'destructive'}>
+                    {checkResult.trigger.allowed ? '允许触发' : '触发受限 · ' + checkResult.trigger.reason}
+                  </Badge>
+                  {checkResult.toolDecision && <Badge variant="outline">ACP 检测 · {checkResult.toolDecision.allowed ? '允许' : '拒绝'}</Badge>}
+                  {checkResult.mcpDecision && <Badge variant="outline">外部 MCP · {checkResult.mcpDecision.allowed ? '允许' : '拒绝'}</Badge>}
+                </div>
+                <p className="text-sm font-medium">可见的苏苏洛工具 · {checkResult.tools.chat.length}</p>
+                <div className="flex flex-wrap gap-1.5">{checkResult.tools.chat.map(tool => (
+                  <code className="rounded bg-muted px-1.5 py-1 text-xs" key={tool}>{tool}</code>
+                ))}</div>
+                {checkResult.tools.native && <p className="text-xs leading-relaxed text-muted-foreground">
+                  Codex 已授权 {Object.entries(checkResult.tools.native).filter(([, v]) => Array.isArray(v) ? v.length : v)
+                    .map(([k]) => ({ shell: '命令', images: '看图', web: '网页搜索', agents: '子代理', goals: '线程目标', servers: '外部 MCP' }[k]))
+                    .join('、') || '0 项'}
+                </p>}
+                <details className="min-w-0">
+                  <summary className="cursor-pointer text-xs text-muted-foreground">查看各项权限与判定详情</summary>
+                  <pre className="code-block">{JSON.stringify(checkResult, null, 2)}</pre>
+                </details>
               </div>
             ) : null}
           </CardContent>
@@ -467,7 +483,6 @@ export default function PermissionsPage() {
             <div className="grid gap-4 lg:grid-cols-3">
               {ROLE_NAMES.map(role => {
                 const policy = asObj(roles[role]);
-                const chatCaps = asObj(policy.chat_capabilities);
                 const info = ROLE_DISPLAY[role];
                 return (
                   <Card key={role}>
@@ -493,42 +508,6 @@ export default function PermissionsPage() {
                         />
                       </div>
 
-                      <fieldset className="space-y-2 rounded-md border p-3">
-                        <legend className="px-1 text-xs font-medium text-muted-foreground">
-                          Chat MCP 内置能力
-                        </legend>
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          <SwitchField
-                            label="富媒体/文件/语音"
-                            checked={asBool(chatCaps.rich_outbound, role !== 'stranger')}
-                            onChange={v =>
-                              updateField(['permissions', 'roles', role, 'chat_capabilities', 'rich_outbound'], v, true)
-                            }
-                          />
-                          <SwitchField
-                            label="记忆/画像/归档"
-                            checked={asBool(chatCaps.memory_access, role !== 'stranger')}
-                            onChange={v =>
-                              updateField(['permissions', 'roles', role, 'chat_capabilities', 'memory_access'], v, true)
-                            }
-                          />
-                          <SwitchField
-                            label="定时提醒"
-                            checked={asBool(chatCaps.scheduled_tasks, role !== 'stranger')}
-                            onChange={v =>
-                              updateField(['permissions', 'roles', role, 'chat_capabilities', 'scheduled_tasks'], v, true)
-                            }
-                          />
-                          <SwitchField
-                            label="管理员可执行工具"
-                            checked={asBool(chatCaps.admin_actions, role === 'admin')}
-                            onChange={v =>
-                              updateField(['permissions', 'roles', role, 'chat_capabilities', 'admin_actions'], v, true)
-                            }
-                          />
-                        </div>
-                      </fieldset>
-
                       <div className="grid gap-3 sm:grid-cols-2">
                         <SelectField
                           label="sandbox_level"
@@ -552,13 +531,13 @@ export default function PermissionsPage() {
                         />
                       </div>
                       <ListField
-                        label="allowed_tools"
+                        label="ACP 基础授权（allowed_tools）"
                         values={asArr<string>(policy.allowed_tools)}
                         placeholder="read, search, web_search, edit, execute"
                         onChange={v => updateField(['permissions', 'roles', role, 'allowed_tools'], v)}
                       />
                       <ListField
-                        label="allowed_mcp_servers"
+                        label="外部 MCP 白名单"
                         values={asArr<string>(policy.allowed_mcp_servers)}
                         placeholder="* 或具体 MCP 名"
                         onChange={v =>

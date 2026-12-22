@@ -1,8 +1,7 @@
 diff --git a/dist/index.js b/dist/index.js
-index 589f10b30568d15692ee2ff80a926cfbf05ef025..fb43f3f4d573b76a1b61d28591a35baa9d04597f 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -44254,6 +44254,8 @@ function toV1SystemPrompt(value) {
+@@ -44254,6 +44254,8 @@
    return text === void 0 ? null : { mode: "append", content: [{ type: "text", text }] };
  }
  function changesSystemPrompt(request, previous) {
@@ -11,7 +10,83 @@ index 589f10b30568d15692ee2ff80a926cfbf05ef025..fb43f3f4d573b76a1b61d28591a35baa
    const text = clientSystemPromptText(request.systemPrompt);
    const air = airCustomInstructions(request._meta);
    return text !== void 0 && (text !== previous?.text || air !== void 0 && air !== previous?.airInstructions);
-@@ -45565,9 +45567,13 @@ var CodexAcpClient = class _CodexAcpClient {
+@@ -44914,7 +44916,7 @@
+     const instructions = await this.resolveSessionInstructions(request, previousInstructions);
+     const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
+     await this.refreshSkills(request.cwd, additionalDirectories);
+-    const { config: config2, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata } = await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
++    const { config: config2, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata } = await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? [], request._meta?.["susuro/nativeTools"]);
+     const response = await this.resumeThreadWithInstructions({
+       excludeTurns: true,
+       config: config2,
+@@ -44948,7 +44950,7 @@
+     return await forkSession(request, additionalDirectories, {
+       codexClient: this.codexClient,
+       refreshSkills: (cwd, directories) => this.refreshSkills(cwd, directories),
+-      createSessionConfig: (cwd, directories, mcpServers) => this.createSessionConfig(cwd, directories, mcpServers),
++      createSessionConfig: (cwd, directories, mcpServers) => this.createSessionConfig(cwd, directories, mcpServers, request._meta?.["susuro/nativeTools"]),
+       getResumeModelProvider: () => this.getResumeModelProvider(),
+       fetchAvailableModels: () => this.fetchAvailableModels(),
+       createCurrentModelId: (models, model, reasoningEffort) => this.createModelId(models, model, reasoningEffort).toString(),
+@@ -44964,7 +44966,7 @@
+     const instructions = await this.resolveSessionInstructions(request, previousInstructions);
+     const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
+     await this.refreshSkills(request.cwd, additionalDirectories);
+-    const { config: config2, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata } = await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
++    const { config: config2, skippedMcpServers, defaultPermissionProfileId, ...permissionProfileMetadata } = await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? [], request._meta?.["susuro/nativeTools"]);
+     const response = await this.resumeThreadWithInstructions({
+       excludeTurns: true,
+       config: config2,
+@@ -45139,7 +45141,7 @@
+     const additionalDirectories = readAdditionalDirectories(request.cwd, request.additionalDirectories, request._meta);
+     const developerInstructions = instructions?.developerInstructions;
+     await this.refreshSkills(request.cwd, additionalDirectories);
+-    const { config: config2, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata } = await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []);
++    const { config: config2, skippedMcpServers, defaultPermissionProfileId: _defaultPermissionProfileId, ...permissionProfileMetadata } = await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? [], request._meta?.["susuro/nativeTools"]);
+     const response = await this.codexClient.threadStart({
+       config: config2,
+       modelProvider: this.getModelProvider(),
+@@ -45346,7 +45348,7 @@
+   getMcpServerStartupVersion() {
+     return this.codexClient.mcpStartup.version();
+   }
+-  async createSessionConfig(projectPath, additionalDirectories, mcpServers) {
++  async createSessionConfig(projectPath, additionalDirectories, mcpServers, susuroTools) {
+     const sessionRoots = [projectPath, ...additionalDirectories];
+     const activeProvider = this.gatewayConfig ? {
+       apiType: gatewayApiTypeFromConfig(this.gatewayConfig),
+@@ -45371,7 +45373,29 @@
+     if (mcpServers.length === 0) {
+       return { config: configWithWorkspaceRoots, skippedMcpServers: [], ...permissionProfileMetadata };
+     }
+-    const localServers = overrides["mcp_servers"];
++    // The shared Codex process may have a wider tool set than this QQ speaker.
++    // Apply the role policy on both thread/start and idle thread/resume.
++    if (susuroTools) {
++      configWithWorkspaceRoots.web_search = susuroTools.web ? "live" : "disabled";
++      configWithWorkspaceRoots.features = {
++        ...configWithWorkspaceRoots.features,
++        shell_tool: !!susuroTools.shell,
++        view_image: !!susuroTools.images,
++        web_search_request: !!susuroTools.web,
++        multi_agent: !!susuroTools.agents,
++        multi_agent_v2: !!susuroTools.agents,
++        goals: !!susuroTools.goals,
++        image_generation: false
++      };
++    }
++    const localServers = { ...overrides["mcp_servers"] };
++    if (susuroTools && !susuroTools.servers.includes("*")) {
++      for (const name of Object.keys(effectiveConfig?.config?.mcp_servers ?? {})) {
++        if (name !== "susuro_chat" && !susuroTools.servers.includes(name)) {
++          localServers[name] = { ...localServers[name], enabled: false };
++        }
++      }
++    }
+     const requestedServers = normalizeMcpServers(mcpServers, this.verifiedMcpBridge);
+     let serversToConfigure = requestedServers;
+     if (shouldDeduplicateMcpConflicts()) {
+@@ -45565,9 +45589,13 @@
        return null;
      }
      const permissionProfileId = agentMode.permissionProfileId;
@@ -25,11 +100,12 @@ index 589f10b30568d15692ee2ff80a926cfbf05ef025..fb43f3f4d573b76a1b61d28591a35baa
        approvalPolicy: agentMode.approvalPolicy,
        approvalsReviewer: agentMode.approvalsReviewer,
        ...permissionProfileId ? {
-@@ -53308,6 +53314,7 @@ var CodexAcpServer = class {
+@@ -53308,6 +53336,8 @@
            sse: false
          },
          _meta: {
 +          "susuro/chat": 1,
++          "susuro/nativeTools": 1,
            // Presence means "this agent pushes `_auth/status_update`". It
            // never carries a payload, and the client never asks for one.
            [AUTH_STATUS_META_KEY]: authStatusCapability()

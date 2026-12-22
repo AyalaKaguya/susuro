@@ -1,3 +1,4 @@
+import { eligibleSocialLinks } from '../../onebot/social-links.js';
 import { createHash } from 'node:crypto';
 import type { QQInbound } from '../../onebot/protocol.js';
 import { asRecord, positiveId } from '../../onebot/protocol.js';
@@ -31,6 +32,7 @@ import type {
   FirewallStageTrace,
   InboundFirewallVerdict,
   InboundInspectOptions,
+  OutboundDeliveryReceipt,
   OutboundFirewallRequest,
   OutboundFirewallVerdict,
 } from './types.js';
@@ -53,11 +55,18 @@ const MAX_RATE_KEYS = 4096;
 const MAX_DECISION_LOGS = 200;
 const AT_ALL_PATTERN = /@全体成员|\[CQ:at,qq=all\]/iu;
 
+interface OutboundDedupEntry {
+  at: number;
+  state: 'checked' | 'pending' | 'confirmed' | 'unknown';
+  delivery?: OutboundDeliveryReceipt;
+}
+
 const INBOUND_STAGE_IDS: readonly FirewallStageId[] = [
   'admission',
   'user_blacklist',
   'inbound_fulltext',
   'inbound_semantic',
+  'social_media',
   'group_context',
   'protocol_match',
   'memory_ingest',
@@ -119,14 +128,15 @@ function escapeRegexLiteral(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
-function outboundDedupFingerprint(result: ReturnType<ReturnType<typeof prepareOutboundPayload>['build']>, body: string) {
+function outboundDedupFingerprint(result: ReturnType<ReturnType<typeof prepareOutboundPayload>['build']>) {
   if (result.forwardNodes?.length || result.segments?.some(segment => segment.type !== 'text')) {
     const hash = createHash('sha256');
     hash.update(result.forwardNodes ? 'forward' : 'segments');
     for (const part of result.forwardNodes ?? result.segments ?? []) hash.update(JSON.stringify(part)).update('\n');
-    return `structured:${hash.digest('hex').slice(0, 16)}`;
+    return `structured:${hash.digest('hex')}`;
   }
-  return body ? `text:${sha256Short(body)}` : undefined;
+  const text = result.segments?.map(segment => segment.data.text ?? '').join('') ?? result.text;
+  return text ? `text:${createHash('sha256').update(text).digest('hex')}` : undefined;
 }
 
 function statsBucketScope(scopeId: string): string {
@@ -190,7 +200,7 @@ interface CompiledFirewallRules {
 
 export class FirewallEngine {
   private readonly inboundDedup = new Map<string, number>();
-  private readonly outboundDedup = new Map<string, number>();
+  private readonly outboundDedup = new Map<string, OutboundDedupEntry>();
   private readonly inboundRateHits = new Map<string, number[]>();
   private readonly outboundRateHits = new Map<string, number[]>();
   private readonly outboundContextHistory = new Map<string, string[]>();
@@ -313,7 +323,7 @@ export class FirewallEngine {
         allowed: true,
         action: 'allow',
         reason: 'firewall_disabled',
-        inbound,
+        inbound: inbound.socialLinks?.length ? { ...inbound, socialLinks: [] } : inbound,
         stages: traces,
       };
     }
@@ -638,7 +648,24 @@ export class FirewallEngine {
         });
       }
 
-      // Stage 5: 群聊上下文规则（去抖、去高频、引用内容校验）
+      // Select destinations from the filtered message. Network and storage side effects
+      // are deferred until the entire inbound pipeline has accepted the message.
+      const socialStarted = Date.now();
+      const links = fw.socialMediaEnabled
+        ? eligibleSocialLinks(currentInbound, rootCfg.socialMedia.platforms)
+        : [];
+      currentInbound = { ...currentInbound, socialLinks: links };
+      traces.push({
+        stageId: 'social_media',
+        isFirewallStage: true,
+        status: fw.socialMediaEnabled && links.length ? 'pass' : 'skipped',
+        reason: !fw.socialMediaEnabled ? 'social_media_disabled' : !links.length ? 'no_supported_links'
+          : options.dryRun ? 'social_media_dry_run' : 'social_links_identified',
+        durationMs: Math.max(0, Date.now() - socialStarted),
+        detail: { count: links.length, platforms: [...new Set(links.map(link => link.platform))] },
+      });
+
+      // 群聊上下文规则（去抖、去高频、引用内容校验）
       const t5 = Date.now();
       let st5Status: FirewallStageStatus = 'pass';
       let st5Reason = 'ok';
@@ -722,7 +749,7 @@ export class FirewallEngine {
         durationMs: Math.max(0, Date.now() - t5),
       });
     } else {
-      for (const stageId of ['inbound_fulltext', 'inbound_semantic', 'group_context'] as const) {
+      for (const stageId of ['inbound_fulltext', 'inbound_semantic', 'social_media', 'group_context'] as const) {
         traces.push({
           stageId,
           isFirewallStage: true,
@@ -733,7 +760,7 @@ export class FirewallEngine {
       }
     }
 
-    // Stage 6: 协议匹配（OneBot API 其他字段：事件类型、时间偏差、时段窗口、合并转发、@人数）
+    // 协议匹配（OneBot API 其他字段：事件类型、时间偏差、时段窗口、合并转发、@人数）
     const t6 = Date.now();
     if (!fw.allowedInboundKinds.includes(currentInbound.kind)) {
       return finalizeBlock(
@@ -915,6 +942,10 @@ export class FirewallEngine {
       });
     }
 
+    if (currentInbound.socialLinks?.length && currentInbound.text !== inbound.text) {
+      const finalLinks = eligibleSocialLinks(currentInbound, rootCfg.socialMedia.platforms);
+      currentInbound = { ...currentInbound, socialLinks: finalLinks };
+    }
     const riskNote = riskNotes.length > 0 ? riskNotes.join(' ') : undefined;
 
     if (!options.dryRun) {
@@ -1249,11 +1280,18 @@ export class FirewallEngine {
     }
 
     const body = payload.text().trim();
-    const fingerprint = fw.outboundDedupWindowMs > 0 ? outboundDedupFingerprint(result, body) : undefined;
-    const dedupKey = fingerprint ? `${request.scopeId}:${fingerprint}` : undefined;
+    const fingerprint = fw.outboundDedupWindowMs > 0 ? outboundDedupFingerprint(result) : undefined;
+    const dedupKey = fingerprint ? `${request.scopeId}:${request.action}:${fingerprint}` : undefined;
     const previous = dedupKey !== undefined ? this.outboundDedup.get(dedupKey) : undefined;
-    if (previous !== undefined && now - previous < fw.outboundDedupWindowMs) {
-      return fail(processing, 'outbound_duplicate_blocked', 'outbound_dedup_window_ms');
+    const recent = previous && (previous.state === 'pending' || now - previous.at < fw.outboundDedupWindowMs)
+      ? previous : undefined;
+    if (recent && (recent.state === 'pending' || !request.forceResend)) {
+      const reason = recent.state === 'pending' ? 'outbound_duplicate_pending'
+        : recent.state === 'unknown' ? 'outbound_duplicate_unknown' : 'outbound_duplicate_blocked';
+      return {
+        ...fail(processing, reason, 'outbound_dedup_window_ms'),
+        ...(recent.delivery ? { previousDelivery: recent.delivery } : {}),
+      };
     }
     const rateKey = `out:${request.scopeId}`;
     const rate = this.consumeRateWindow(this.outboundRateHits, rateKey, fw.maxOutboundPerMinute, 60_000, now, Boolean(request.dryRun));
@@ -1262,8 +1300,26 @@ export class FirewallEngine {
     }
     traces.push(stageTrace(processing, matches.length ? 'redact' : 'pass', reason, started, matches.at(-1)?.rule, matches));
 
+    let finishDelivery: OutboundFirewallVerdict['finishDelivery'];
     if (!request.dryRun) {
-      if (dedupKey !== undefined) this.rememberDedup(this.outboundDedup, dedupKey, now);
+      if (dedupKey !== undefined) {
+        const entry: OutboundDedupEntry = { at: now, state: request.trackDelivery ? 'pending' : 'checked' };
+        this.rememberDedup(this.outboundDedup, dedupKey, entry);
+        if (request.trackDelivery) {
+          finishDelivery = (outcome, at, messageId) => {
+            if (this.outboundDedup.get(dedupKey) !== entry || entry.state !== 'pending') return;
+            if (outcome === 'rejected') {
+              if (recent) this.rememberDedup(this.outboundDedup, dedupKey, recent);
+              else this.outboundDedup.delete(dedupKey);
+              return;
+            }
+            entry.at = at;
+            entry.state = outcome;
+            entry.delivery = outcome === 'confirmed' ? { sentAt: at, messageId } : undefined;
+            this.rememberDedup(this.outboundDedup, dedupKey, entry);
+          };
+        }
+      }
       if (body) {
         const list = this.outboundContextHistory.get(request.scopeId) ?? [];
         list.push(body);
@@ -1284,6 +1340,7 @@ export class FirewallEngine {
       stageId: modified?.stageId ?? processing,
       stages: traces,
       ...result,
+      ...(finishDelivery ? { finishDelivery } : {}),
     };
   }
 
@@ -1426,9 +1483,9 @@ export class FirewallEngine {
     });
   }
 
-  private rememberDedup(store: Map<string, number>, key: string, ts: number): void {
+  private rememberDedup<T>(store: Map<string, T>, key: string, entry: T): void {
     store.delete(key);
-    store.set(key, ts);
+    store.set(key, entry);
     if (store.size > MAX_DEDUP_ENTRIES) {
       const oldest = store.keys().next().value;
       if (oldest !== undefined) store.delete(oldest);
