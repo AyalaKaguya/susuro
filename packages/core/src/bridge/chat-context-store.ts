@@ -56,6 +56,7 @@ import {
   downloadQqBoundedBytes,
   fetchQqAvatarBytes,
   formatEpochClock,
+  normalizeQqImageUrl,
   normalizeRawGroupFileSystemInfo,
   normalizeRawGroupHonors,
   normalizeRawGroupInfo,
@@ -499,6 +500,12 @@ export interface MakeWorkspaceDirResult {
   readonly created: true;
 }
 
+interface StoredImageSource {
+  readonly messageId?: string;
+  readonly position?: { readonly index: number; readonly count: number };
+  urls: string[];
+}
+
 interface StoredAsset {
   readonly assetRef: string;
   readonly assetKey: string;
@@ -513,6 +520,7 @@ interface StoredAsset {
   readonly busid?: number;
   readonly size?: number;
   readonly forwardId?: string;
+  readonly image?: StoredImageSource;
   readonly video?: { readonly segmentIndex: number; readonly source: QQSegment['data'] };
   readonly videoFileSegment?: number;
   readonly videoMessageId?: string;
@@ -577,18 +585,8 @@ function guessMimeFromExt(filePath: string): string {
   }
 }
 
-function extFromImageMime(mime: string | undefined, fallbackUrlOrFile?: string): string {
-  const lower = (mime ?? '').toLowerCase();
-  if (lower.includes('png')) return '.png';
-  if (lower.includes('jpeg') || lower.includes('jpg')) return '.jpg';
-  if (lower.includes('gif')) return '.gif';
-  if (lower.includes('webp')) return '.webp';
-  if (fallbackUrlOrFile) {
-    const clean = fallbackUrlOrFile.split('?')[0] ?? fallbackUrlOrFile;
-    const ext = path.extname(clean).toLowerCase();
-    if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext)) return ext;
-  }
-  return '.png';
+function rememberImageUrl(image: StoredImageSource, url: string): void {
+  image.urls = [url, ...image.urls.filter(known => known !== url)].slice(0, 2);
 }
 
 const AVATAR_CACHE_TTL_MS = 600_000;
@@ -756,6 +754,7 @@ export class ChatContextStore {
       busid?: number;
       size?: number;
       forwardId?: string;
+      image?: StoredAsset['image'];
       video?: StoredAsset['video'];
       videoFileSegment?: number;
       videoMessageId?: string;
@@ -763,7 +762,11 @@ export class ChatContextStore {
     },
   ): StoredAsset {
     const existing = archive.assetByKey.get(input.assetKey);
-    if (existing) return existing;
+    if (existing) {
+      const url = input.image?.urls[0];
+      if (url && existing.image && !existing.image.urls.includes(url)) rememberImageUrl(existing.image, url);
+      return existing;
+    }
 
     const assetRef = archive.mapper.toAssetRef(input.assetKey);
     const entry: StoredAsset = {
@@ -780,6 +783,7 @@ export class ChatContextStore {
       busid: input.busid,
       size: input.size,
       forwardId: input.forwardId,
+      image: input.image,
       video: input.video,
       videoFileSegment: input.videoFileSegment,
       videoMessageId: input.videoMessageId,
@@ -838,15 +842,21 @@ export class ChatContextStore {
     senderUserId: number | undefined,
     ts: number,
     content: {
+      imageCount?: number;
       images?: readonly QQInboundImage[];
       files?: readonly QQInboundFile[];
       forwards?: readonly QQInboundForward[];
     },
-    directMessageId?: string,
+    source?: { readonly messageId: string; readonly videoFileEvidence?: boolean },
   ): string[] {
     const refs: string[] = [];
-    (content.images ?? []).forEach((img, idx) => {
-      const key = `img:${msgRef}:${img.file ?? img.url ?? idx}`;
+    const images = content.images ?? [];
+    const imageCount = content.imageCount ?? images.length;
+    images.forEach((img, idx) => {
+      const position = source && imageCount === images.length ? { index: idx, count: imageCount } : undefined;
+      const key = position
+        ? `img-slot:${msgRef}:${position.count}:${position.index}:${img.file ?? ''}`
+        : `img:${msgRef}:${img.file ?? img.url ?? idx}`;
       const name = img.summary ? `图片 (${img.summary})` : `图片 #${idx + 1}`;
       const asset = this.registerAsset(archive, {
         assetKey: key,
@@ -855,16 +865,17 @@ export class ChatContextStore {
         senderUserId,
         msgRef,
         ts,
-        url: img.url,
         file: img.file,
+        image: { messageId: source?.messageId, position, urls: img.url ? [normalizeQqImageUrl(img.url)] : [] },
       });
       refs.push(asset.assetRef);
     });
 
+    const directVideoMessageId = source?.videoFileEvidence === false ? undefined : source?.messageId;
     (content.files ?? []).forEach((f, idx) => {
       const isVideo = Boolean(videoFileMime(f.name) || f.mimeType?.startsWith('video/'));
       const key = isVideo
-        ? `video-file:${directMessageId ?? msgRef}:${f.segmentIndex ?? idx}:${f.fileId ?? f.name ?? ''}`
+        ? `video-file:${directVideoMessageId ?? msgRef}:${f.segmentIndex ?? idx}:${f.fileId ?? f.name ?? ''}`
         : f.fileId ? `file:id:${f.fileId}` : `file:${msgRef}:${f.name ?? idx}`;
       const asset = this.registerAsset(archive, {
         assetKey: key,
@@ -878,7 +889,7 @@ export class ChatContextStore {
         fileId: f.fileId,
         busid: f.busid,
         size: f.size,
-        ...(isVideo && directMessageId ? { videoFileSegment: f.segmentIndex ?? idx, videoMessageId: directMessageId } : {}),
+        ...(isVideo && directVideoMessageId ? { videoFileSegment: f.segmentIndex ?? idx, videoMessageId: directVideoMessageId } : {}),
       });
       refs.push(asset.assetRef);
     });
@@ -961,10 +972,11 @@ export class ChatContextStore {
         ? parseMessageContent(inbound.segments, this.deps.botId)
         : undefined;
     const assetRefs = this.registerAssetsFromContent(archive, msgRef, inbound.userId, inbound.ts, {
+      imageCount: parsedFromSegs?.imageCount ?? inbound.imageCount,
       images: inbound.images ?? parsedFromSegs?.images,
       files: inbound.files ?? parsedFromSegs?.files,
       forwards: inbound.forwards ?? parsedFromSegs?.forwards,
-    }, inbound.messageId);
+    }, inbound.messageId ? { messageId: inbound.messageId } : undefined);
     if (inbound.messageId && !this.isMessageRecalled(inbound.groupId, inbound.messageId)) {
       assetRefs.push(...this.registerDirectVideos(archive, msgRef, inbound.messageId, inbound.userId, inbound.ts, inbound.segments));
     }
@@ -1121,8 +1133,9 @@ export class ChatContextStore {
     const confirmedVideoScope = privMatch
       ? (existing?.userId === uid || (uid === peerUserId && rawRes.message_type === 'private'))
       : String(sourceGroup) === scopeId || existing?.userId === uid;
-    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid > 0 ? uid : undefined, ts, parsed,
-      uid > 0 && confirmedVideoScope ? rawMessageId : undefined);
+    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid > 0 ? uid : undefined, ts, parsed, {
+      messageId: rawMessageId, videoFileEvidence: uid > 0 && confirmedVideoScope,
+    });
     if (confirmedVideoScope && parsed.socialLinks.length && !existing?.text.trim()) {
       this.social?.register(scopeId, rawMessageId, parsed.socialLinks);
     }
@@ -1256,7 +1269,7 @@ export class ChatContextStore {
       this.deps.awareness?.roster.observeSender(scopeId, uid, sender, ts);
     }
 
-    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid, ts, parsed, rawMessageId);
+    const assetRefs = this.registerAssetsFromContent(archive, msgRef, uid, ts, parsed, { messageId: rawMessageId });
     assetRefs.push(...this.registerDirectVideos(archive, msgRef, rawMessageId, uid, ts, parsed.segments));
     if (!parsed.text && assetRefs.length === 0) return existing;
     if (parsed.socialLinks.length && !existing?.text.trim()) {
@@ -1671,7 +1684,7 @@ export class ChatContextStore {
     const hit = previous?.scopeId === scopeId && previous.asset === asset && previous.expires > Date.now();
     const cachedBytes = cached && (!asset.videoMessageId || cached.evidence?.messageId === asset.videoMessageId)
       ? cached.bytes : undefined;
-    const bytes = cachedBytes ?? (hit ? previous.bytes : (await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_VIDEO_BYTES, signal)).buffer);
+    const bytes = cachedBytes ?? (hit ? previous.bytes : (await this.fetchFileBytesFromAsset(scopeId, asset, MAX_VIDEO_BYTES, signal)).buffer);
     signal.throwIfAborted();
     if (this.getVideoAsset(scopeId, assetRef)?.kind !== 'file') throw new Error('视频文件不存在或已撤回');
     const mimeType = detectVideoMime(bytes);
@@ -2002,7 +2015,101 @@ export class ChatContextStore {
     }
   }
 
-  private async fetchMediaBytesFromAsset(
+  private async fetchImageBytesFromAsset(scopeId: string, asset: StoredAsset, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const image = asset.image;
+    if (!image) throw new Error('Image asset is unavailable');
+    const onebot = this.deps.onebot;
+    const tried = new Set<string>();
+    let lastError: unknown;
+
+    const inspect = (buffer: Buffer) => {
+      if (!buffer.byteLength) throw new Error('Image is empty');
+      if (buffer.byteLength > MAX_IMAGE_DOWNLOAD_BYTES) throw new Error('Image exceeds size limit');
+      const format = detectAvatarImageMime(buffer);
+      if (!format) throw new Error('Unsupported image format');
+      return { buffer, ...format };
+    };
+
+    const fromUrl = async (rawUrl: string | undefined) => {
+      signal?.throwIfAborted();
+      if (!rawUrl) return;
+      const url = normalizeQqImageUrl(rawUrl);
+      if (tried.has(url)) return;
+      tried.add(url);
+      try {
+        const { buffer } = await downloadQqBoundedBytes(url, MAX_IMAGE_DOWNLOAD_BYTES, 15_000, true, signal);
+        signal?.throwIfAborted();
+        const result = inspect(buffer);
+        rememberImageUrl(image, url);
+        return result;
+      } catch (err) {
+        signal?.throwIfAborted();
+        lastError = err;
+      }
+    };
+
+    const fromFile = async (file: string | undefined) => {
+      if (!file || !onebot) return;
+      signal?.throwIfAborted();
+      const response = asRecord(await onebot.query('get_image', { file }, signal).catch(() => undefined));
+      signal?.throwIfAborted();
+      if (typeof response?.base64 === 'string' && response.base64) {
+        try {
+          if (response.base64.length > Math.ceil(MAX_IMAGE_DOWNLOAD_BYTES / 3) * 4) throw new Error('Image exceeds size limit');
+          return inspect(Buffer.from(response.base64, 'base64'));
+        } catch (err) {
+          lastError = err;
+        }
+      }
+      return fromUrl(typeof response?.url === 'string' ? response.url : undefined);
+    };
+
+    for (const url of image.urls) {
+      const result = await fromUrl(url);
+      if (result) return result;
+    }
+    const byFile = await fromFile(asset.file);
+    if (byFile) return byFile;
+
+    if (onebot && image.messageId) {
+      signal?.throwIfAborted();
+      const messageId = image.messageId;
+      const message = asRecord(await onebot.query('get_msg', {
+        message_id: numericId(messageId) ?? messageId,
+      }, signal).catch(() => undefined));
+      signal?.throwIfAborted();
+      const group = positiveId(message?.group_id);
+      const otherMessageType = scopeId.startsWith('private:') ? 'group' : 'private';
+      if (message && message.message_type !== otherMessageType && (group === undefined || String(group) === scopeId)
+        && (message.message_id == null || String(message.message_id) === messageId)) {
+        const parsed = parseMessageContent(message.message ?? message.raw_message, this.deps.botId);
+        const position = image.position;
+        const byPosition = position?.count === parsed.imageCount && parsed.images.length === parsed.imageCount
+          ? parsed.images[position.index] : undefined;
+        const matches = asset.file ? parsed.images.filter(candidate => candidate.file === asset.file) : [];
+        // A stable file ID can survive reordered segments. Position is safe only in a complete list without a conflicting ID.
+        let matched = matches.length === 1 ? matches[0] : undefined;
+        if (!matched && byPosition && (matches.includes(byPosition) || (!matches.length && (!asset.file || !byPosition.file)))) {
+          matched = byPosition;
+        }
+        if (matched) {
+          const result = await fromUrl(matched.url);
+          if (result) return result;
+          if (matched.file !== asset.file) {
+            const resolved = await fromFile(matched.file);
+            if (resolved) return resolved;
+          }
+        }
+      }
+    }
+
+    signal?.throwIfAborted();
+    if (lastError instanceof Error) throw new Error(`Failed to fetch media for ${asset.assetRef}: ${lastError.message}`);
+    throw new Error(`No downloadable URL available for ${asset.assetRef}`);
+  }
+
+  private async fetchFileBytesFromAsset(
     scopeId: string, asset: StoredAsset, maxBytes: number, signal?: AbortSignal,
   ): Promise<{ buffer: Buffer; contentType?: string }> {
     signal?.throwIfAborted();
@@ -2021,73 +2128,34 @@ export class ChatContextStore {
 
     if (this.deps.onebot) {
       signal?.throwIfAborted();
-      let freshUrl: string | undefined;
-      if (asset.kind === 'image') {
-        if (asset.file) {
-          const res = asRecord(await this.deps.onebot.query('get_image', { file: asset.file }, signal).catch(() => undefined));
-          if (typeof res?.base64 === 'string' && res.base64) {
-            if (res.base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error('Image exceeds size limit');
-            const buf = Buffer.from(res.base64, 'base64');
-            if (buf.byteLength > maxBytes) throw new Error('Image exceeds size limit');
-            return { buffer: buf, contentType: 'image/png' };
+      if (/^\d+$/u.test(scopeId) && asset.fileId) {
+        const res = asRecord(await this.deps.onebot.query('get_group_file_url', {
+          group_id: Number(scopeId),
+          file_id: asset.fileId,
+          ...(asset.busid !== undefined ? { busid: asset.busid } : {}),
+        }, signal).catch(() => undefined));
+        if (typeof res?.url === 'string' && res.url !== failedUrl) {
+          try { return await download(res.url); }
+          catch (error) {
+            signal?.throwIfAborted();
+            failedUrl = res.url;
+            lastError = error;
           }
-          if (typeof res?.url === 'string' && res.url !== failedUrl) {
-            freshUrl = res.url;
-          }
-        }
-        if (!freshUrl && asset.msgRef) {
-          const rawMsgId = this.getArchive(scopeId).mapper.resolveMessageId(asset.msgRef);
-          if (rawMsgId) {
-            const msgRes = asRecord(
-              await this.deps.onebot
-                .query('get_msg', { message_id: numericId(rawMsgId) ?? rawMsgId }, signal)
-                .catch(() => undefined),
-            );
-            const parsed = msgRes ? parseMessageContent(msgRes.message ?? msgRes.raw_message, this.deps.botId) : undefined;
-            const matchedImg = parsed?.images.find(img =>
-              (asset.file && img.file === asset.file && img.url && img.url !== failedUrl) ||
-              (img.url && img.url !== failedUrl),
-            );
-            if (matchedImg?.url) {
-              freshUrl = matchedImg.url;
-            }
-          }
-        }
-      } else if (asset.kind === 'file') {
-        if (/^\d+$/u.test(scopeId) && asset.fileId) {
-          const res = asRecord(await this.deps.onebot.query('get_group_file_url', {
-            group_id: Number(scopeId),
-            file_id: asset.fileId,
-            ...(asset.busid !== undefined ? { busid: asset.busid } : {}),
-          }, signal).catch(() => undefined));
-          if (typeof res?.url === 'string' && res.url !== failedUrl) {
-            try { return await download(res.url); }
-            catch (error) {
-              signal?.throwIfAborted();
-              failedUrl = res.url;
-              lastError = error;
-            }
-          }
-        }
-        const fileId = asset.fileId ?? (asset.videoFileSegment !== undefined ? asset.file : undefined);
-        if (fileId) {
-          signal?.throwIfAborted();
-          const res = asRecord(await this.deps.onebot.query('get_file', { file_id: fileId }, signal).catch(() => undefined));
-          if (typeof res?.base64 === 'string' && res.base64) {
-            if (res.base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error('File exceeds size limit');
-            const buf = decodeStrictBase64(res.base64);
-            if (buf.byteLength > maxBytes) throw new Error('File exceeds size limit');
-            return { buffer: buf };
-          }
-          if (typeof res?.url === 'string' && res.url !== failedUrl) freshUrl = res.url;
         }
       }
-
-      if (freshUrl) {
-        try {
-          return await download(freshUrl);
-        } catch (err) {
-          lastError = err;
+      const fileId = asset.fileId ?? (asset.videoFileSegment !== undefined ? asset.file : undefined);
+      if (fileId) {
+        signal?.throwIfAborted();
+        const res = asRecord(await this.deps.onebot.query('get_file', { file_id: fileId }, signal).catch(() => undefined));
+        if (typeof res?.base64 === 'string' && res.base64) {
+          if (res.base64.length > Math.ceil(maxBytes / 3) * 4) throw new Error('File exceeds size limit');
+          const buf = decodeStrictBase64(res.base64);
+          if (buf.byteLength > maxBytes) throw new Error('File exceeds size limit');
+          return { buffer: buf };
+        }
+        if (typeof res?.url === 'string' && res.url !== failedUrl) {
+          try { return await download(res.url); }
+          catch (err) { lastError = err; }
         }
       }
     }
@@ -2188,14 +2256,13 @@ export class ChatContextStore {
       };
     }
 
-    let cached = await this.readCachedAsset(scopeId, asset, asset.kind === 'file' ? MAX_FILE_DOWNLOAD_BYTES : undefined, signal);
+    let cached = await this.readCachedAsset(scopeId, asset, asset.kind === 'image' ? MAX_IMAGE_DOWNLOAD_BYTES : MAX_FILE_DOWNLOAD_BYTES, signal);
     if (asset.kind === 'image') {
       let mimeType = asset.mimeType ?? 'image/png';
       if (!cached) {
-        const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES, signal);
-        mimeType = downloaded.contentType?.split(';')[0]?.trim() || guessMimeFromExt(extFromImageMime(downloaded.contentType, asset.url ?? asset.file));
-        const ext = extFromImageMime(mimeType, asset.url ?? asset.file);
-        const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}${ext}`);
+        const downloaded = await this.fetchImageBytesFromAsset(scopeId, asset, signal);
+        mimeType = downloaded.mimeType;
+        const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}${downloaded.ext}`);
         await writeFile(target.absPath, downloaded.buffer);
         cached = { buffer: downloaded.buffer, relPath: target.relPath };
         asset.workspacePath = target.relPath;
@@ -2215,7 +2282,7 @@ export class ChatContextStore {
 
     // kind === 'file'
     if (!cached) {
-      const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_FILE_DOWNLOAD_BYTES, signal);
+      const downloaded = await this.fetchFileBytesFromAsset(scopeId, asset, MAX_FILE_DOWNLOAD_BYTES, signal);
       const target = await this.ensureWorkspaceInboxPath(scopeId, `${asset.assetRef}_${archive.mapper.sanitizeText(asset.name)}`);
       await writeFile(target.absPath, downloaded.buffer);
       cached = { buffer: downloaded.buffer, relPath: target.relPath };
@@ -2806,22 +2873,17 @@ export class ChatContextStore {
   }
 
   /** Read one image for the asynchronous vision service without writing a workspace file. */
-  async readImageForVision(scopeId: string, assetRef: string): Promise<{ readonly mimeType: string; readonly data: string }> {
+  async readImageForVision(scopeId: string, assetRef: string, signal?: AbortSignal): Promise<{ readonly mimeType: string; readonly data: string }> {
     const asset = this.getArchive(scopeId).assetByRef.get(assetRef);
     if (!asset || asset.kind !== 'image') throw new Error('Image asset is unavailable');
-    const cached = await this.readCachedAsset(scopeId, asset);
+    const cached = await this.readCachedAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES, signal);
     if (cached) {
       const { buffer, relPath } = cached;
       if (!buffer.length || buffer.length > MAX_IMAGE_DOWNLOAD_BYTES) throw new Error('Image exceeds size limit');
       return { mimeType: asset.mimeType ?? guessMimeFromExt(relPath), data: buffer.toString('base64') };
     }
-    const downloaded = await this.fetchMediaBytesFromAsset(scopeId, asset, MAX_IMAGE_DOWNLOAD_BYTES);
-    if (!downloaded.buffer.length) throw new Error('Image is empty');
-    const bytes = downloaded.buffer;
-    const mimeType = rasterImageMime(bytes)
-      ?? (['GIF87a', 'GIF89a'].includes(bytes.subarray(0, 6).toString('ascii')) ? 'image/gif' : undefined);
-    if (!mimeType) throw new Error('Unsupported image format');
-    return { mimeType, data: downloaded.buffer.toString('base64') };
+    const { buffer, mimeType } = await this.fetchImageBytesFromAsset(scopeId, asset, signal);
+    return { mimeType, data: buffer.toString('base64') };
   }
 
   async readWorkspaceRasterImage(scopeId: string, relativePath: string): Promise<WorkspaceRasterImage> {
@@ -2945,7 +3007,7 @@ export class ChatContextStore {
             throw new ImageGenerationError(`图片资源 ${ref.assetRef} 所在消息已撤回`);
           }
         }
-        const read = await this.readImageForVision(scopeId, asset.assetRef)
+        const read = await this.readImageForVision(scopeId, asset.assetRef, opts?.signal)
           .catch(() => { throw new ImageGenerationError(`无法读取群图片 ${ref.assetRef}`); });
         const bytes = Buffer.from(read.data, 'base64');
         const image = await toRaster(bytes, `群图片 ${ref.assetRef} 格式不受支持或超过大小限制`);

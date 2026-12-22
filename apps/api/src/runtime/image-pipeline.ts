@@ -386,8 +386,9 @@ export class ImagePipeline {
       const refs = this.runtime.bridge.contextStore.recordInbound(inbound).assetRefs;
       const descriptions: string[] = [];
       if (refs.length !== inbound.images?.length) throw new Error('Unable to retrieve images');
+      const signal = AbortSignal.any([this.stopped.signal, cancellation]);
       for (const [index, ref] of refs.entries()) {
-        const image = await this.runtime.bridge.contextStore.readImageForVision(job.scope, ref);
+        const image = await this.runtime.bridge.contextStore.readImageForVision(job.scope, ref, signal);
         if (cancellation.aborted) return false;
         if (this.runtime.bridge.contextStore.isMessageRecalled(job.scope, job.message)) {
           this.forget({ ...inbound, kind: 'recall', messageId: job.message });

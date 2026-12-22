@@ -682,10 +682,10 @@ test('pruned file and image caches redownload, including vision reads through a 
   const imageUrl = 'https://gchat.qpic.cn/sample.png';
   const fileUrl = 'https://down.ftn.qq.com/notes.txt';
   const fetches = t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0]) => String(input) === imageUrl
-    ? new Response(TINY_PNG, { headers: { 'content-type': 'image/png' } })
+    ? new Response(TINY_PNG, { headers: { 'content-type': 'application/octet-stream' } })
     : new Response('cached file contents'));
   const { assetRefs: [imageRef, fileRef] } = recordMedia(store, [
-    { type: 'image', data: { url: imageUrl } },
+    { type: 'image', data: { url: 'http://gchat.qpic.cn/sample.png' } },
     { type: 'file', data: { name: 'notes.txt', url: fileUrl } },
   ]);
   const image = await store.readAsset(testScope, imageRef!);

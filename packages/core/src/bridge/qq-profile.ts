@@ -214,6 +214,16 @@ export function isAllowedQqMediaUrl(rawUrl: string | undefined): URL | undefined
   }
 }
 
+export function normalizeQqImageUrl(rawUrl: string): string {
+  const url = URL.parse(rawUrl);
+  if (!url) return rawUrl;
+  // OneBot can report an HTTP address for a picture that the same QQ origin serves over HTTPS.
+  if (url.protocol === 'http:' && !url.username && !url.password && !url.port && ALLOWED_QQ_MEDIA_HOST_RE.test(url.hostname)) {
+    url.protocol = 'https:';
+  }
+  return url.href;
+}
+
 function isPublicMediaUrl(url: URL): boolean {
   if (url.username || url.password) return false;
   const hostname = url.hostname.replace(/\.$/u, '');

@@ -629,7 +629,7 @@ test('vision image reads use QQ media sources and identify the actual image form
   await assert.rejects(store.readImageForVision('123', other.assetRefs[0]!));
 });
 
-test('vision accepts QQ multimedia domain while rejecting similarly named hosts', async () => {
+test('vision upgrades legacy QQ image URLs to HTTPS and rejects similarly named hosts', async () => {
   const originalFetch = globalThis.fetch;
   const jpeg = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
   const visited: string[] = [];
@@ -647,13 +647,99 @@ test('vision accepts QQ multimedia domain while rejecting similarly named hosts'
     };
     const ref = store.recordInbound(inbound).assetRefs[0]!;
     assert.equal((await store.readImageForVision('123', ref)).mimeType, 'image/jpeg');
-    assert.equal(visited.length, 1);
-    const bad = store.recordInbound({ ...inbound, messageId: '43', images: [{ url: 'https://qq.com.cn.example.org/download' }] });
+    const legacy = store.recordInbound({ ...inbound, messageId: '43', images: [{ url: 'http://gchat.qpic.cn/pic?term=2&file=abc%2B123' }] });
+    assert.equal((await store.readImageForVision('123', legacy.assetRefs[0]!)).mimeType, 'image/jpeg');
+    const bad = store.recordInbound({ ...inbound, messageId: '44', images: [{ url: 'http://gchat.qpic.cn.example.org/download' }] });
     await assert.rejects(store.readImageForVision('123', bad.assetRefs[0]!));
-    assert.equal(visited.length, 1);
+    assert.deepEqual(visited, [
+      'https://multimedia.nt.qq.com.cn/download?id=1', 'https://gchat.qpic.cn/pic?term=2&file=abc%2B123',
+    ]);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('image recovery tries every source and matches the requested file in a multi-image message', async t => {
+  const jpeg = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
+  const cdn = 'https://multimedia.nt.qq.com.cn/';
+  const query = t.mock.fn(async (action: OneBotQueryAction, _params: RecordData) => {
+    if (action === 'get_image') return { base64: Buffer.from('not an image').toString('base64'), url: cdn + 'still-expired' };
+    if (action === 'get_msg') return { group_id: 123, message: [
+      { type: 'image', data: { file: 'first.jpg', url: cdn + 'first' } },
+      { type: 'image', data: { file: 'second.jpg', url: cdn + 'second-renewed' } },
+    ] };
+    return undefined;
+  });
+  const downloads = t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0]) => {
+    switch (String(input)) {
+      case cdn + 'second-old': return Response.json({ retcode: -5503010 });
+      case cdn + 'still-expired': return new Response(null, { status: 403 });
+      case cdn + 'second-renewed': return new Response(jpeg);
+      default: assert.fail('Downloaded an image for a different attachment');
+    }
+  });
+  const store = new ChatContextStore({ botId: 1, onebot: { query } as unknown as OneBotClient });
+  const { assetRefs } = store.recordInbound({
+    ...parseMessageContent([
+      { type: 'image', data: { file: 'first.jpg', url: cdn + 'first' } },
+      { type: 'text', data: { text: '第二张' } },
+      { type: 'image', data: { file: 'second.jpg', url: cdn + 'second-old' } },
+    ], 1),
+    kind: 'message', groupId: '123', userId: 2, botId: 1, messageId: '42', ts: Date.now(), trust: 'NORMAL',
+  });
+  const expected = { mimeType: 'image/jpeg', data: jpeg.toString('base64') };
+  assert.deepEqual(await store.readImageForVision('123', assetRefs[1]!), expected);
+  assert.deepEqual(await store.readImageForVision('123', assetRefs[1]!), expected);
+  assert.deepEqual(query.mock.calls.map(call => call.arguments.slice(0, 2)), [
+    ['get_image', { file: 'second.jpg' }], ['get_msg', { message_id: 42 }],
+  ]);
+  assert.deepEqual(downloads.mock.calls.map(call => String(call.arguments[0])), [
+    cdn + 'second-old', cdn + 'still-expired', cdn + 'second-renewed', cdn + 'second-renewed',
+  ]);
+});
+
+test('image recovery uses position only when the full image list is available and file IDs agree', async t => {
+  const jpeg = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
+  const cdn = 'https://gchat.qpic.cn/';
+  const photo = (url: string, file?: string) => ({ type: 'image', data: { url: cdn + url, file } });
+  let history = [photo('first'), photo('second-fresh')];
+  const store = new ChatContextStore({ botId: 1, onebot: {
+    async query(action: OneBotQueryAction) { return action === 'get_msg' ? { group_id: 123, message: history } : undefined; },
+  } as unknown as OneBotClient });
+  const downloads = t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0]) => String(input) === cdn + 'second-fresh'
+    ? new Response(jpeg) : new Response(null, { status: 404 }));
+  const record = (id: string, file?: string) => store.recordInbound({
+    ...parseMessageContent([photo('first'), photo('second-old', file)], 1),
+    kind: 'message', groupId: '123', userId: 2, botId: 1, messageId: id, ts: Date.now(), trust: 'NORMAL',
+  }).assetRefs[1]!;
+  assert.deepEqual(await store.readImageForVision('123', record('42')), { mimeType: 'image/jpeg', data: jpeg.toString('base64') });
+  history = [photo('first'), photo('second-fresh', 'different.jpg')];
+  await assert.rejects(store.readImageForVision('123', record('43', 'original.jpg')), /404/u);
+  history = [photo('second-fresh')];
+  await assert.rejects(store.readImageForVision('123', record('44')), /404/u);
+  assert.deepEqual(downloads.mock.calls.map(call => String(call.arguments[0])), [
+    cdn + 'second-old', cdn + 'second-fresh', cdn + 'second-old', cdn + 'second-old',
+  ]);
+});
+
+test('image registration retains a refreshed URL when an older job is replayed', async t => {
+  const jpeg = Buffer.from([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
+  const expired = 'https://gchat.qpic.cn/pic?old=1';
+  const fresh = 'https://gchat.qpic.cn/pic?fresh=1';
+  const downloads = t.mock.method(globalThis, 'fetch', async (input: Parameters<typeof fetch>[0]) => String(input) === fresh
+    ? new Response(jpeg) : new Response(null, { status: 403 }));
+  const store = new ChatContextStore({ botId: 1 });
+  for (const [messageId, file] of [['42', 'pic.jpg'], ['43', undefined]] as const) {
+    const record = (url: string) => store.recordInbound({
+      ...parseMessageContent([{ type: 'image', data: { file, url } }], 1),
+      kind: 'message', groupId: '123', userId: 2, botId: 1, messageId, ts: Date.now(), trust: 'NORMAL',
+    }).assetRefs[0]!;
+    const ref = record(expired);
+    assert.equal(record(fresh), ref);
+    assert.equal(record(expired), ref);
+    assert.deepEqual(await store.readImageForVision('123', ref), { mimeType: 'image/jpeg', data: jpeg.toString('base64') });
+  }
+  assert.deepEqual(downloads.mock.calls.map(call => String(call.arguments[0])), [fresh, fresh]);
 });
 
 test('recall_memory is restricted to its enabled group and validates each call', async () => {
